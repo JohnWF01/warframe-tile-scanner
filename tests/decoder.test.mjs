@@ -1,0 +1,558 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import path from "node:path";
+import zlib from "node:zlib";
+import { fileURLToPath } from "node:url";
+
+import { extractLayoutEntry, extractNodeId, parseLogFile, parseLogText } from "../src/log-parser.js";
+import { decodeCustomBase64, decodeLpCode, solveSpatialLayout, computeMainPath } from "../src/lp-decoder.js";
+import { StaticMapStore } from "../src/data-store.js";
+import { hexToRgba, RoomLabelStore } from "../src/room-labels.js";
+import { buildOrthoViewProjectionMatrix, computeCameraBasis, projectPoint3D, wrapAngleDelta } from "../src/renderer.js";
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const ROOT = path.resolve(__dirname, "..");
+const DATA_DIR = path.join(ROOT, "data");
+
+function readGzJson(filePath) {
+  return JSON.parse(zlib.gunzipSync(fs.readFileSync(filePath)).toString("utf8"));
+}
+
+test("extractNodeId & extractLayoutEntry parse EE.log lines cleanly", () => {
+  const nodeLine = "142.100 Sys [Info]: launching level for SolNode232 (/Lotus/Levels/Proc/Zariman/ZarimanDirectionalSurvival)";
+  assert.equal(extractNodeId(nodeLine), "SolNode232");
+
+  const lpLine = "143.250 Sys [Info]: /Lotus/Levels/Proc/Zariman/ZarimanDirectionalSurvival/ABC123def.lp";
+  const parsed = extractLayoutEntry(lpLine);
+  assert.deepEqual(parsed, {
+    fullPath: "/Lotus/Levels/Proc/Zariman/ZarimanDirectionalSurvival/ABC123def.lp",
+    levelPath: "/Lotus/Levels/Proc/Zariman/ZarimanDirectionalSurvival",
+    region: "Zariman",
+    mission: "ZarimanDirectionalSurvival",
+    code: "ABC123def",
+  });
+
+  // Ignores PlayerShip
+  assert.equal(
+    extractLayoutEntry("10.000 Sys [Info]: /Lotus/Levels/Proc/PlayerShip/Liset/ABC.lp"),
+    null
+  );
+});
+
+test("parseLogFile streams chunked Blob identically to parseLogText", async () => {
+  const sample = [
+    "10.100 Sys [Info]: launching level for SolNode232 (/Lotus/Levels/Proc/Zariman/ZarimanDirectionalSurvival)",
+    "11.200 Sys [Info]: /Lotus/Levels/Proc/Zariman/ZarimanDirectionalSurvival/TestCodeOne.lp",
+    "11.201 Sys [Info]: /Lotus/Levels/Proc/Zariman/ZarimanDirectionalSurvival/TestCodeOne.lp",
+    "50.000 Sys [Info]: /Lotus/Levels/Proc/Orokin/OrokinTowerDarkSector/TestCodeNoNode.lp",
+    "95.500 Sys [Info]: launching level for SolNode100 (/Lotus/Levels/Proc/Grineer/GrineerGalleonSurvival)",
+    "96.000 Sys [Info]: /Lotus/Levels/Proc/Grineer/GrineerGalleonSurvival/TestCodeTwo.lp",
+  ].join("\r\n");
+
+  const syncRes = parseLogText(sample);
+  const asyncRes = await parseLogFile(new Blob([sample]));
+  assert.equal(syncRes.runs.length, 3);
+  assert.deepEqual(asyncRes.runs, syncRes.runs);
+  assert.equal(syncRes.runs[0].nodeId, "SolNode232");
+  assert.equal(syncRes.runs[1].nodeId, "");
+  assert.equal(syncRes.runs[2].nodeId, "SolNode100");
+});
+
+test("decodeCustomBase64 handles unpadded Warframe alphabet", () => {
+  const bytes = decodeCustomBase64("AB+-");
+  assert.ok(bytes instanceof Uint8Array);
+  assert.equal(bytes.length, 3);
+  assert.equal(decodeCustomBase64("A"), null);
+  assert.equal(decodeCustomBase64("A!BC"), null);
+});
+
+test("RoomLabelStore supports Cascade callout defaults, local overrides, and JSON export/import", () => {
+  const defaults = JSON.parse(fs.readFileSync(path.join(DATA_DIR, "room-defaults.json"), "utf8"));
+  const mem = new Map();
+  const fakeStorage = {
+    getItem: (k) => mem.get(k) ?? null,
+    setItem: (k, v) => mem.set(k, v),
+  };
+
+  const store = new RoomLabelStore(defaults, fakeStorage);
+  const lp = "/Lotus/Levels/Proc/Zariman/ZarimanDirectionalSurvival";
+
+  const hangar = store.getRoomInfo(lp, "IntShuttleBay");
+  assert.equal(hangar.callout, "Hangar");
+  assert.equal(hangar.exos, 5);
+  assert.equal(hangar.isCustomized, false);
+
+  // Override default room & name/color an unnamed room
+  store.setRoomOverride(lp, "IntShuttleBay", { callout: "Big Hangar", color: "#22C55E" });
+  store.setRoomOverride("/Lotus/Levels/Proc/Grineer/GrineerGalleonSurvival", "GrnIntBigRoom", {
+    callout: "Main Arena",
+    color: "#f43f5e",
+  });
+
+  const updated = store.getRoomInfo(lp, "IntShuttleBay");
+  assert.equal(updated.callout, "Big Hangar");
+  assert.equal(updated.color, "#22c55e");
+  assert.equal(updated.isCustomized, true);
+
+  const customGrn = store.getRoomInfo("/Lotus/Levels/Proc/Grineer/GrineerGalleonSurvival", "GrnIntBigRoom");
+  assert.equal(customGrn.callout, "Main Arena");
+  assert.equal(customGrn.color, "#f43f5e");
+
+  // Export -> Reset -> Import round-trip
+  const exported = store.exportJson();
+  store.resetAll();
+  assert.equal(store.getRoomInfo(lp, "IntShuttleBay").callout, "Hangar");
+  assert.equal(store.getRoomInfo(lp, "IntShuttleBay").color, null);
+  const importedCount = store.importJson(exported, false);
+  assert.equal(importedCount, 2);
+  assert.equal(store.getRoomInfo(lp, "IntShuttleBay").callout, "Big Hangar");
+  assert.equal(store.getRoomInfo(lp, "IntShuttleBay").color, "#22c55e");
+});
+
+test("packed static manifest & level/nav packs are valid and self-consistent", () => {
+  const manifest = JSON.parse(fs.readFileSync(path.join(DATA_DIR, "manifest.json"), "utf8"));
+  assert.ok(manifest.levelCount > 500);
+  assert.ok(manifest.navCount > 1000);
+  assert.ok(manifest.regions.Zariman);
+
+  const zariman = readGzJson(path.join(DATA_DIR, "levels", manifest.regions.Zariman));
+  const cascade = zariman["/Lotus/Levels/Proc/Zariman/ZarimanDirectionalSurvival"];
+  assert.ok(cascade);
+  assert.ok(Array.isArray(cascade.pl) && cascade.pl[0].length > 0);
+});
+
+test("cascade-spawns.json supplies automatic Exo counts & points only on Cascade levels", () => {
+  const defaults = JSON.parse(fs.readFileSync(path.join(DATA_DIR, "room-defaults.json"), "utf8"));
+  const cascadeSpawns = JSON.parse(fs.readFileSync(path.join(DATA_DIR, "cascade-spawns.json"), "utf8"));
+  const mem = new Map();
+  const fakeStorage = {
+    getItem: (k) => mem.get(k) ?? null,
+    setItem: (k, v) => mem.set(k, v),
+  };
+
+  const store = new RoomLabelStore(defaults, fakeStorage, cascadeSpawns);
+  const zarimanCascade = "/Lotus/Levels/Proc/Zariman/ZarimanDirectionalSurvival";
+  const tauCasino = "/Lotus/Levels/Proc/TauFornax/CasinoToDocksCascade";
+  const tauJunkyard = "/Lotus/Levels/Proc/TauFornax/JunkyardToDocksCascade";
+  const tauSurvival = "/Lotus/Levels/Proc/TauFornax/CasinoToJunkyardSurvival";
+  const zarimanExt = "/Lotus/Levels/Proc/Zariman/ZarimanDirectionalExterminate";
+
+  // Zariman starter room gets automatic Exo count & points; connectors must NOT get automatic Exos
+  const hangar = store.getRoomInfo(zarimanCascade, "IntShuttleBay", "/Lotus/Levels/Zariman/IntShuttleBay", "I");
+  assert.equal(hangar.exos, 5);
+  assert.equal(hangar.exoPoints.length, 5);
+  assert.equal(hangar.hasAutoExos, true);
+
+  const tanks = store.getRoomInfo(zarimanCascade, "ConNSJunction02TanksRoom", "/Lotus/Levels/Zariman/ConNSJunction02TanksRoom", "C");
+  assert.equal(tanks, null);
+
+  // Even if a room name matches a Cascade spawn entry, connector category ("C") is excluded from auto Exos
+  const connGuard = store.getRoomInfo(tauCasino, "IntSkyGangway", "/Lotus/Levels/TauFornax/IntSkyGangway", "C");
+  assert.equal(connGuard, null);
+
+  // TauFornax Cascade tilesets automatically receive Exo counts & points
+  const docks = store.getRoomInfo(tauCasino, "LandmarkDocks", "/Lotus/Levels/TauFornax/LandmarkDocks");
+  assert.equal(docks.exos, 7);
+  assert.equal(docks.exoPoints.length, 7);
+  assert.equal(docks.isCustomized, false);
+
+  const junkyard = store.getRoomInfo(tauJunkyard, "LandmarkJunkyard", "/Lotus/Levels/TauFornax/LandmarkJunkyard");
+  assert.equal(junkyard.exos, 3);
+  assert.equal(junkyard.exoPoints.length, 3);
+
+  // Prefab fallback works when levelPath is a Cascade level
+  const byPrefab = store.getRoomInfo(tauCasino, "AliasRoomName", "/Lotus/Levels/TauFornax/IntSkyGangway");
+  assert.equal(byPrefab.exos, 3);
+  assert.equal(byPrefab.exoPoints.length, 3);
+
+  // Non-Cascade levels must NOT receive cascade-spawns.json data (even with matching room names/prefabs)
+  const survRoom = store.getRoomInfo(tauSurvival, "IntSkyGangway", "/Lotus/Levels/TauFornax/IntSkyGangway");
+  assert.equal(survRoom, null);
+
+  const extHangar = store.getRoomInfo(zarimanExt, "IntShuttleBay", "/Lotus/Levels/Zariman/IntShuttleBay");
+  assert.equal(extHangar.callout, "Hangar"); // region sibling callout still works
+  assert.equal(extHangar.exos, null);        // Exolizer count does NOT leak onto Exterminate
+  assert.equal(extHangar.exoPoints, null);
+
+  // Custom callout overrides keep automatic Exo counts intact from data
+  store.setRoomOverride(tauCasino, "LandmarkDocks", { callout: "Docks" });
+  assert.equal(store.overrides[tauCasino].LandmarkDocks.exos, undefined);
+  assert.equal(store.getRoomInfo(tauCasino, "LandmarkDocks").callout, "Docks");
+  assert.equal(store.getRoomInfo(tauCasino, "LandmarkDocks").exos, 7);
+
+  // Reset restores default callout while retaining automatic Exo count
+  store.resetRoom(tauCasino, "LandmarkDocks");
+  assert.equal(store.getRoomInfo(tauCasino, "LandmarkDocks").callout, "");
+  assert.equal(store.getRoomInfo(tauCasino, "LandmarkDocks").exos, 7);
+  assert.equal(store.getRoomInfo(tauCasino, "LandmarkDocks").isCustomized, false);
+
+  // End-to-end summarizeLayout check on real decoded layouts
+  const summary = store.summarizeLayout({
+    levelPath: tauCasino,
+    mission: "CasinoToDocksCascade",
+    rooms: [
+      { idx: 0, cat: "O", name: "LandmarkCasino", prefab: "/Lotus/Levels/TauFornax/LandmarkCasino" },
+      { idx: 1, cat: "I", name: "IntSkyGangway", prefab: "/Lotus/Levels/TauFornax/IntSkyGangway" },
+      { idx: 2, cat: "O", name: "LandmarkDocks", prefab: "/Lotus/Levels/TauFornax/LandmarkDocks" },
+    ],
+    caps: [],
+    mainPathOrder: [0, 1, 2],
+  });
+  assert.equal(summary.totalExos, 13);
+  assert.equal(summary.hasExoSpawns, true);
+  assert.equal(summary.exoSpawnCount, 13);
+  assert.equal(summary.isCascadeLevel, true);
+});
+
+test("cascade-spawns.json obeys allowedCategories allowlist (zero connectors/links/caps/spawn/extraction)", () => {
+  const manifest = JSON.parse(fs.readFileSync(path.join(DATA_DIR, "manifest.json"), "utf8"));
+  const cascadeSpawns = JSON.parse(fs.readFileSync(path.join(DATA_DIR, "cascade-spawns.json"), "utf8"));
+  const defaults = JSON.parse(fs.readFileSync(path.join(DATA_DIR, "room-defaults.json"), "utf8"));
+  const navBounds = readGzJson(path.join(DATA_DIR, "nav-bounds.json.gz"));
+
+  const catNames = ["S", "O", "B", "I", "E", "C", "D", "L", "F", "Eg", "Bg", "Og", "Lg", "P", "Sb", "Cm"];
+
+  // 1. Cross-check every room in cascade-spawns.json against the packed level pools
+  for (const [levelPath, rooms] of Object.entries(cascadeSpawns.levels)) {
+    const allowedCats = cascadeSpawns.allowedCategories?.[levelPath];
+    assert.ok(Array.isArray(allowedCats) && allowedCats.length > 0, `Missing allowedCategories for ${levelPath}`);
+    for (const forbidden of ["C", "L", "Lg", "P", "S", "E"]) {
+      assert.ok(!allowedCats.includes(forbidden), `Forbidden category ${forbidden} in allowedCategories for ${levelPath}`);
+    }
+
+    const region = levelPath.split("/")[4];
+    const regionData = readGzJson(path.join(DATA_DIR, "levels", manifest.regions[region]));
+    const levelDef = regionData[levelPath];
+    assert.ok(levelDef, `Missing level definition for ${levelPath}`);
+
+    const allowedRoomNames = new Set();
+    for (let pi = 0; pi < levelDef.pl.length; pi++) {
+      if (!allowedCats.includes(catNames[pi])) continue;
+      for (const it of levelDef.pl[pi]) allowedRoomNames.add(it.s);
+    }
+
+    for (const roomName of Object.keys(rooms)) {
+      assert.ok(
+        allowedRoomNames.has(roomName),
+        `Room ${roomName} in cascade-spawns.json (${levelPath}) is not in allowed category pools [${allowedCats.join(",")}]`
+      );
+    }
+  }
+
+  // 2. Regression test on real Zariman Cascade layout containing ConNSJunction02TanksRoom (connector)
+  const zarimanData = readGzJson(path.join(DATA_DIR, "levels", manifest.regions.Zariman));
+  const lp = "/Lotus/Levels/Proc/Zariman/ZarimanDirectionalSurvival";
+  const lvl = zarimanData[lp];
+  const dec = decodeLpCode("LHIY24AVdiCs6FQZsHnMRFgZUAyIQABAAAQBAA", lp, lvl);
+  assert.ok(dec.layout, `Decode failed: ${dec.error}`);
+  const sp = solveSpatialLayout(dec.layout, lvl, (pf) => navBounds[pf] || null);
+  assert.ok(sp.spatial, `Spatial solve failed: ${sp.error}`);
+
+  const store = new RoomLabelStore(defaults, null, cascadeSpawns);
+  const sum = store.summarizeLayout(sp.spatial);
+  assert.equal(sum.totalExos, 10);
+
+  const tanksIdx = sp.spatial.rooms.findIndex((r) => r.name === "ConNSJunction02TanksRoom");
+  assert.ok(tanksIdx >= 0, "Expected ConNSJunction02TanksRoom connector in regression layout");
+  assert.equal(sp.spatial.rooms[tanksIdx].cat, "C");
+  assert.equal(sum.roomInfos[tanksIdx], null);
+
+  // 3. Runtime allowlist blocks disallowed categories (C/L/Lg/P/S/E) even if a room name matches
+  for (const disallowedCat of ["C", "L", "Lg", "P", "S", "E"]) {
+    assert.equal(store.getRoomSpawnData(lp, "IntShuttleBay", "/Lotus/Levels/Zariman/IntShuttleBay", disallowedCat), null);
+  }
+});
+
+test("manifest.navAliases resolves inherited variant room navmeshes to packed base rooms", () => {
+  const manifest = JSON.parse(fs.readFileSync(path.join(DATA_DIR, "manifest.json"), "utf8"));
+  const navBounds = readGzJson(path.join(DATA_DIR, "nav-bounds.json.gz"));
+  assert.ok(manifest.navAliases && Object.keys(manifest.navAliases).length >= 200);
+
+  const expectedSamples = [
+    ["/Lotus/Levels/TauFornax/CapRoomSkyCradleCascade", "/Lotus/Levels/TauFornax/CapRoomSkyCradle"],
+    ["/Lotus/Levels/EntratiLab/CapRoomNarrow01DeadEnd", "/Lotus/Levels/EntratiLab/CapRoomNarrow01"],
+    ["/Lotus/Levels/CorpusShipRemastered/SpawnDefenseWindow", "/Lotus/Levels/CorpusShipRemastered/CapLargeWindow"],
+    ["/Lotus/Levels/CorpusShipRemastered/DeadEndDefenseShrine", "/Lotus/Levels/CorpusShipRemastered/CapLargeShrine"],
+    ["/Lotus/Levels/1999/CapAlleyAlcoveWinterSnow", "/Lotus/Levels/1999/CapAlleyAlcove"],
+  ];
+
+  for (const [variant, base] of expectedSamples) {
+    assert.equal(manifest.navAliases[variant], base);
+    assert.ok(Array.isArray(navBounds[base]) && navBounds[base].length === 4, `Missing navBounds for alias target ${base}`);
+  }
+});
+
+test("3D camera basis is orthonormal across full -90..+90 pitch and 360 yaw", () => {
+  const yaws = [0, 35, 90, 145, 180, 270, -45, 415];
+  const pitches = [-90, -60, -20, 0, 20, 46, 89, 90];
+
+  for (const y of yaws) {
+    for (const p of pitches) {
+      const b = computeCameraBasis(y, p);
+      const lenR = Math.hypot(b.rx, b.ry, b.rz);
+      const lenU = Math.hypot(b.ux, b.uy, b.uz);
+      const lenF = Math.hypot(b.fx, b.fy, b.fz);
+      assert.ok(Math.abs(lenR - 1) < 1e-9, `right not unit at (${y},${p})`);
+      assert.ok(Math.abs(lenU - 1) < 1e-9, `up not unit at (${y},${p})`);
+      assert.ok(Math.abs(lenF - 1) < 1e-9, `camFwd not unit at (${y},${p})`);
+
+      const dotRU = b.rx * b.ux + b.ry * b.uy + b.rz * b.uz;
+      const dotRF = b.rx * b.fx + b.ry * b.fy + b.rz * b.fz;
+      const dotUF = b.ux * b.fx + b.uy * b.fy + b.uz * b.fz;
+      assert.ok(Math.abs(dotRU) < 1e-9, `right·up != 0 at (${y},${p}): ${dotRU}`);
+      assert.ok(Math.abs(dotRF) < 1e-9, `right·fwd != 0 at (${y},${p}): ${dotRF}`);
+      assert.ok(Math.abs(dotUF) < 1e-9, `up·fwd != 0 at (${y},${p}): ${dotUF}`);
+    }
+  }
+
+  // Shortest-path angle wrap checks
+  assert.equal(wrapAngleDelta(350, 10), 20);
+  assert.equal(wrapAngleDelta(10, 350), -20);
+  assert.equal(wrapAngleDelta(0, 180), 180);
+});
+
+test("WebGL 3D Orthographic View-Projection matrix preserves scale, orders depth, and is invariant along view ray", () => {
+  const target = [10, 5, -20];
+  const w = 1000, h = 600;
+  const zoom = 2.5; // pixels per meter
+  const vp = buildOrthoViewProjectionMatrix(target, 0, 0, zoom, w, h);
+
+  // Target itself projects to exact viewport center at ndcZ == 0
+  const center = projectPoint3D(target[0], target[1], target[2], vp.mvp, w, h);
+  assert.ok(Math.abs(center[0] - w * 0.5) < 1e-4, `center X off: ${center[0]}`);
+  assert.ok(Math.abs(center[1] - h * 0.5) < 1e-4, `center Y off: ${center[1]}`);
+  assert.ok(Math.abs(center[3]) < 1e-6, `center ndcZ off: ${center[3]}`);
+
+  // +10m in X shifts exactly +25px right, +10m in Y shifts exactly -25px up
+  const rightUp = projectPoint3D(20, 15, -20, vp.mvp, w, h);
+  assert.ok(Math.abs((rightUp[0] - w * 0.5) - 25) < 1e-4, "+X screen scale mismatch");
+  assert.ok(Math.abs((h * 0.5 - rightUp[1]) - 25) < 1e-4, "+Y screen scale mismatch");
+
+  // Parallel orthographic projection: closer point (-Z) has smaller ndcZ but IDENTICAL screen X/Y
+  const nearPt = projectPoint3D(20, 15, -60, vp.mvp, w, h);
+  const farPt = projectPoint3D(20, 15, 20, vp.mvp, w, h);
+  assert.ok(nearPt[3] < center[3] && farPt[3] > center[3], "closer point must have smaller ndcZ");
+  assert.ok(Math.abs(nearPt[0] - farPt[0]) < 1e-4, "ortho screen X must be depth-invariant");
+  assert.ok(Math.abs(nearPt[1] - farPt[1]) < 1e-4, "ortho screen Y must be depth-invariant");
+
+  // Shifting target along viewDir (auto-pivot recenter) moves 0.000px on screen!
+  const vpShifted = buildOrthoViewProjectionMatrix(
+    [target[0] + vp.viewDir[0] * 75, target[1] + vp.viewDir[1] * 75, target[2] + vp.viewDir[2] * 75],
+    0, 0, zoom, w, h
+  );
+  const pBefore = projectPoint3D(20, 15, -60, vp.mvp, w, h);
+  const pAfter = projectPoint3D(20, 15, -60, vpShifted.mvp, w, h);
+  assert.ok(Math.abs(pBefore[0] - pAfter[0]) < 1e-4, "view-ray pivot shift moved X");
+  assert.ok(Math.abs(pBefore[1] - pAfter[1]) < 1e-4, "view-ray pivot shift moved Y");
+});
+
+test("log-parser handles nested .lp paths, ignores [Warning] lines, and clears stale nodes on Orbiter/non-Proc launches", () => {
+  const log = [
+    "10.000 Sys [Info]: launching level for SolNode228 (/Lotus/Levels/Proc/TheNewWar/PartOne/PostWarEidolonLandscape)",
+    "11.000 Sys [Info]: /Lotus/Levels/Proc/TheNewWar/PartOne/PostWarEidolonLandscape/S0nAEk1JbXiggCBBgA.lp",
+    "12.000 Sys [Warning]: Ignoring dep to transient type: /Lotus/Levels/Proc/Orokin/OrokinTowerDarkSector/SpuriousWarn.lp from /Regions/X",
+    "15.000 Sys [Info]: /Lotus/Levels/Proc/PlayerShip/Liset/OrbiterCode1234.lp",
+    "20.000 Sys [Info]: /Lotus/Levels/Proc/TheNewWar/PartOne/PostWarEidolonLandscape/SecondLoadNoLaunch.lp",
+    "25.000 Net [Info]: launching level for ClanNode21 (/Lotus/Levels/Proc/Corpus/CorpusShip.lp)",
+    "26.000 Sys [Info]: /Lotus/Levels/Proc/Corpus/CorpusShip/CorpCode1234.lp",
+    "30.000 Sys [Info]: launching level for SolNode802 (/Lotus/Levels/DarkSectors/DarkSectorSpawn.level)",
+    "31.000 Sys [Info]: /Lotus/Levels/Proc/Corpus/CorpusShip/AfterNonProcLaunch.lp",
+  ].join("\r\n");
+
+  const { runs } = parseLogText(log);
+  assert.equal(runs.length, 4);
+  assert.equal(runs[0].nodeId, "SolNode228");
+  assert.equal(runs[0].region, "TheNewWar");
+  assert.equal(runs[0].mission, "PostWarEidolonLandscape");
+  assert.equal(runs[0].levelPath, "/Lotus/Levels/Proc/TheNewWar/PartOne/PostWarEidolonLandscape");
+  assert.equal(runs[1].nodeId, "", "PlayerShip must clear previous activeNode");
+  assert.equal(runs[2].nodeId, "ClanNode21", ".lp suffix in launch line must normalize cleanly");
+  assert.equal(runs[3].nodeId, "", "non-Proc launch must clear previous activeNode");
+});
+
+test("RoomLabelStore & StaticMapStore block prototype pollution and unsafe keys", () => {
+  const mem = new Map();
+  const fakeStorage = {
+    getItem: (k) => mem.get(k) ?? null,
+    setItem: (k, v) => mem.set(k, v),
+  };
+  const defaults = {
+    tilesets: {
+      "/Lotus/Levels/Proc/Zariman/ZarimanDirectionalSurvival": {
+        rooms: { SharedRoom: { callout: "Hangar" } },
+      },
+    },
+  };
+  const store = new RoomLabelStore(defaults, fakeStorage);
+
+  // Prototype pollution attempts via importJson & setRoomOverride must be ignored
+  store.importJson('{"tilesets":{"__proto__":{"rooms":{"pollutedProp":{"callout":"BAD"}}},"constructor":{"rooms":{"pollutedCtor":{"callout":"BAD"}}}}}', false);
+  store.setRoomOverride("__proto__", "pollutedSet", { callout: "BAD" });
+  assert.equal(Object.prototype.hasOwnProperty.call(Object.prototype, "pollutedProp"), false);
+  assert.equal(Object.prototype.hasOwnProperty.call(Object.prototype, "pollutedSet"), false);
+  assert.equal(Object.prototype.hasOwnProperty.call(Object, "pollutedCtor"), false);
+
+  // Non-boolean clearCallout ("false") must not wipe a valid callout
+  store.importJson('{"tilesets":{"/Lotus/Levels/Proc/Zariman/ZarimanDirectionalSurvival":{"rooms":{"SharedRoom":{"callout":"Custom","clearCallout":"false"}}}}}', false);
+  assert.equal(store.getRoomInfo("/Lotus/Levels/Proc/Zariman/ZarimanDirectionalSurvival", "SharedRoom")?.callout, "Custom");
+
+  // Clearing a sibling-inherited callout persists clearCallout cleanly
+  const siblingLp = "/Lotus/Levels/Proc/Zariman/ZarimanDirectionalExterminate";
+  assert.equal(store.getRoomInfo(siblingLp, "SharedRoom")?.callout, "Custom");
+  store.setRoomOverride(siblingLp, "SharedRoom", { callout: "" });
+  assert.equal(store.getRoomInfo(siblingLp, "SharedRoom")?.callout, "");
+  assert.equal(store.getRoomInfo(siblingLp, "SharedRoom")?.isCustomized, true);
+
+  // hexToRgba supports 3-digit shorthand and rejects invalid hex
+  assert.equal(hexToRgba("#abc", 0.5), "rgba(170, 187, 204, 0.5)");
+  assert.equal(hexToRgba("#-1-2-3", 1), "rgba(148, 163, 184, 1)");
+
+  // StaticMapStore rejects Object.prototype keys
+  const mapStore = new StaticMapStore("./data");
+  mapStore.nodes = { SolNode232: { name: "Tuvul Commons", planet: "Zariman" } };
+  assert.equal(mapStore.getNodeInfo("toString"), null);
+  assert.equal(mapStore.getNodeInfo("constructor"), null);
+  assert.equal(mapStore.getNodeInfo("SolNode232")?.name, "Tuvul Commons");
+});
+
+test("solveSpatialLayout parses doorway width after /Portals/ segment and computes tilted yRange", () => {
+  const idMat = [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1];
+  // 90-degree X rotation maps local Y -> world Z and local Z -> -world Y
+  const tiltedPortal = [1, 0, 0, 0, 0, 0, 1, 0, 0, -1, 0, 0, 0, 0, 10, 1];
+  const levelDef = {
+    cl: 0,
+    pl: Array.from({ length: 16 }, () => []),
+  };
+  levelDef.pl[0].push({
+    s: "StartRoom",
+    pf: "/Lotus/Levels/Test/StartRoom",
+    bb: [-5, -2, -5, 0, 5, 2, 5],
+    pt: [
+      ["/Lotus/Levels/Guild/Portals/Portal9x3m", 0, tiltedPortal],
+      ["/Lotus/Levels/Guild/Portals/Portal3x3mInaccessible", 0, idMat],
+    ],
+  });
+  levelDef.pl[4].push({
+    s: "EndRoom",
+    pf: "/Lotus/Levels/Test/EndRoom",
+    bb: [-4, -1, -20, 0, 4, 1, 20],
+    pt: [["/Lotus/Levels/Guild/Portals/Portal9x3m", 0, idMat]],
+  });
+  levelDef.pl[13].push({ s: "Cap3x3", pf: "/Lotus/Levels/Test/Cap3x3", bb: null, pt: [] });
+
+  const decoded = {
+    levelPath: "/Lotus/Levels/Proc/Test/TestMission",
+    rooms: [
+      { idx: 0, pool: 0, cat: "S", name: "StartRoom", parentIdx: -1, parentPortal: -1, childPortal: -1 },
+      { idx: 1, pool: 1, cat: "E", name: "EndRoom", parentIdx: 0, parentPortal: 0, childPortal: 0 },
+    ],
+    caps: [{ room: 0, portal: 1, cap: "Cap3x3" }],
+    doors: [{ from: 0, to: 1, fitting: "NONE" }],
+  };
+
+  const solved = solveSpatialLayout(decoded, levelDef);
+  assert.ok(!solved.error, solved.error);
+  assert.equal(solved.spatial.doors[0].width, 9);
+  assert.equal(solved.spatial.caps[0].width, 3);
+  // Tilted EndRoom local Z [-20, 20] rotates into world Y [-20, 20] (not flat [-1, 1])
+  const endY = solved.spatial.rooms[1].yRange;
+  assert.ok(endY[1] - endY[0] > 35, `Expected tilted yRange span ~40, got ${JSON.stringify(endY)}`);
+  // Tilted EndRoom local Y [-1, 1] rotates into world Z, so footprint must not collapse to zero depth
+  assert.ok(solved.spatial.rooms[1].sizeM[1] >= 1.9, `Expected non-zero tilted Z footprint, got ${JSON.stringify(solved.spatial.rooms[1].sizeM)}`);
+});
+
+test("log-parser accepts suffixed node IDs, resets dedupe across Orbiter, strips BOM, and resists slash ReDoS", () => {
+  const slashes = "/".repeat(30000);
+  const t0 = performance.now();
+  const log = [
+    "\uFEFF10.500 Sys [Info]: launching level for SolNode177_EliteAlert (/Lotus/Levels/Proc/Grineer/GrineerGalleonDisruption)",
+    "11.500 Sys [Info]: /Lotus/Levels/Proc/Grineer/GrineerGalleonDisruption/Aeg.lp",
+    "15.000 Sys [Info]: /Lotus/Levels/Proc/PlayerShip/Liset/Orbiter1234.lp",
+    "20.000 Sys [Info]: launching level for SolNode177_EliteAlert (/Lotus/Levels/Proc/Grineer/GrineerGalleonDisruption)",
+    "21.000 Sys [Info]: /Lotus/Levels/Proc/Grineer/GrineerGalleonDisruption/Aeg.lp",
+    `22.000 Sys [Info]: launching level for SolNode408_Hard (/Lotus/Levels/Proc/${slashes}x)`,
+    "23.000 Sys [Info]: launching level for ClanNode2_Alert (/Lotus/Levels/Proc/Orokin/OrokinTowerDefense)",
+    "24.000 Sys [Info]: /Lotus/Levels/Proc/Orokin/OrokinTowerDefense/Bcd.lp",
+  ].join("\n");
+  const { runs } = parseLogText(log);
+  const elapsedMs = performance.now() - t0;
+  assert.ok(elapsedMs < 500, `Expected linear launch-path trim without ReDoS, took ${elapsedMs.toFixed(1)}ms`);
+  assert.equal(runs.length, 3);
+  assert.equal(runs[0].nodeId, "SolNode177");
+  assert.equal(runs[1].nodeId, "SolNode177", "Same layout after PlayerShip must emit a second run");
+  assert.equal(runs[1].logTimeSec, 21);
+  assert.equal(runs[2].nodeId, "ClanNode2");
+});
+
+test("RoomLabelStore preserves sibling defaults on color-only edits, supports clearColor, and supports partial patches", () => {
+  const mem = new Map();
+  const fakeStorage = {
+    getItem: (k) => mem.get(k) ?? null,
+    setItem: (k, v) => mem.set(k, v),
+  };
+  const defaults = {
+    tilesets: {
+      "/Lotus/Levels/Proc/Zariman/ZarimanDirectionalSurvival": {
+        rooms: { IntShuttleBay: { callout: "Hangar" } },
+      },
+    },
+  };
+  const store = new RoomLabelStore(defaults, fakeStorage);
+  const surv = "/Lotus/Levels/Proc/Zariman/ZarimanDirectionalSurvival";
+  const ext = "/Lotus/Levels/Proc/Zariman/ZarimanDirectionalExterminate";
+  const corr = "/Lotus/Levels/Proc/Zariman/ZarimanCorruption";
+
+  // Coloring an inherited-default room on a sibling mission keeps the inherited callout
+  store.setRoomOverride(ext, "IntShuttleBay", { callout: "Hangar", color: "#ff0000" });
+  assert.equal(store.getRoomInfo(ext, "IntShuttleBay")?.callout, "Hangar");
+  assert.equal(store.getRoomInfo(ext, "IntShuttleBay")?.color, "#ff0000");
+
+  // A third sibling mission still inherits BOTH the default callout and sibling color
+  assert.equal(store.getRoomInfo(corr, "IntShuttleBay")?.callout, "Hangar");
+  assert.equal(store.getRoomInfo(corr, "IntShuttleBay")?.color, "#ff0000");
+
+  // Clicking Default color on the third sibling overrides inherited sibling color back to null
+  store.setRoomOverride(corr, "IntShuttleBay", { callout: "Hangar", color: null });
+  assert.equal(store.getRoomInfo(corr, "IntShuttleBay")?.color, null);
+  assert.equal(store.getRoomInfo(corr, "IntShuttleBay")?.callout, "Hangar");
+
+  // Clearing callout locally on Exterminate does not wipe callout on Survival or Corruption
+  store.setRoomOverride(ext, "IntShuttleBay", { callout: "", color: "#ff0000" });
+  assert.equal(store.getRoomInfo(ext, "IntShuttleBay")?.callout, "");
+  assert.equal(store.getRoomInfo(surv, "IntShuttleBay")?.callout, "Hangar");
+  assert.equal(store.getRoomInfo(corr, "IntShuttleBay")?.callout, "Hangar");
+
+  // Partial patch updates only the provided field
+  store.setRoomOverride(surv, "IntShuttleBay", { callout: "Bay" });
+  store.setRoomOverride(surv, "IntShuttleBay", { color: "#22c55e" });
+  assert.equal(store.getRoomInfo(surv, "IntShuttleBay")?.callout, "Bay");
+  assert.equal(store.getRoomInfo(surv, "IntShuttleBay")?.color, "#22c55e");
+});
+
+test("computeMainPath finds nearest reachable extraction and decodeLpCode retries alternate fitting mode", () => {
+  const { pathOrder } = computeMainPath([
+    { idx: 0, cat: "S", parentIdx: -1 },
+    { idx: 1, cat: "I", parentIdx: 0 },
+    { idx: 2, cat: "E", parentIdx: -1 }, // disconnected first E
+    { idx: 3, cat: "I", parentIdx: 1 },
+    { idx: 4, cat: "E", parentIdx: 3 },
+    { idx: 5, cat: "E", parentIdx: 1 }, // shorter reachable E
+  ]);
+  assert.deepEqual(pathOrder, [0, 1, 5]);
+
+  const tauPack = readGzJson(path.join(DATA_DIR, "levels", "TauFornax.json.gz"));
+  const levelPath = "/Lotus/Levels/Proc/TauFornax/CasinoToDocksNightWalk";
+  const levelDef = tauPack[levelPath];
+  assert.ok(levelDef, "Expected TauFornax CasinoToDocksNightWalk level definition");
+  const decoded = decodeLpCode("BBwvGxEoTLEEMAnoAJHkehoHlEAIABAAIBA", levelPath, levelDef);
+  assert.ok(!decoded.error, decoded.error);
+  assert.equal(decoded.layout.rooms.length, 12);
+
+  // GrineerGalleonRescue has 16 intro cinematics encoded in 4 bits (exact power-of-2 width)
+  const grineerPack = readGzJson(path.join(DATA_DIR, "levels", "Grineer.json.gz"));
+  const rescuePath = "/Lotus/Levels/Proc/Grineer/GrineerGalleonRescue";
+  const rescueDec = decodeLpCode("coEIBFUrlXQSkywECJBBy2srkdFF8gAAQUIKEBlAgAIIAA", rescuePath, grineerPack[rescuePath]);
+  assert.ok(!rescueDec.error, rescueDec.error);
+  assert.equal(rescueDec.layout.rooms.length, 16);
+});

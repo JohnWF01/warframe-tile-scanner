@@ -1,0 +1,62 @@
+{
+  "schemaVersion": 1,
+  "tilesets": {
+    "/Lotus/Levels/Proc/Zariman/ZarimanDirectionalSurvival": {
+      "label": "Zariman · Void Cascade",
+      "rooms": {
+        "IntShuttleBay": {
+          "callout": "Hangar",
+          "exos": 5
+        },
+        "IntPark": {
+          "callout": "Park",
+          "exos": 4
+        },
+        "IntParkB": {
+          "callout": "Serenity",
+          "exos": 4
+        },
+        "IntParkC": {
+          "callout": "Roost",
+          "exos": 4
+        },
+        "IntSchool": {
+          "callout": "Schoolyard",
+          "exos": 4
+        },
+        "IntCellBlockA": {
+          "callout": "Brig",
+          "exos": 3
+        },
+        "IntCargoBay": {
+          "callout": "Cargo",
+          "exos": 3
+        },
+        "IntLivingQuarters": {
+          "callout": "Habitat",
+          "exos": 3
+        },
+        "IntIndoctrinationHall": {
+          "callout": "Hall",
+          "exos": 3
+        },
+        "IntMelicaLab": {
+          "callout": "Melica",
+          "exos": 3
+        },
+        "IntHydroponics": {
+          "callout": "Agri",
+          "exos": 3
+        },
+        "IntLunaroCourt": {
+          "callout": "Lunaro",
+          "exos": 3
+        },
+        "IntAmphitheatre": {
+          "callout": "Amphi",
+          "exos": 3
+        }
+      }
+    }
+  }
+}
