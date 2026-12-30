@@ -1,0 +1,4 @@
+User-agent: *
+Allow: /
+
+Sitemap: https://johnwf01.github.io/warframe-tile-scanner/sitemap.xml
