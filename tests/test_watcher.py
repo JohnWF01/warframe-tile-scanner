@@ -318,6 +318,41 @@ class TestWatcherSecurity(unittest.TestCase, WatcherTestMixin):
             lw2.poll_once()
             self.assertTrue(st2.lp and st2.lp.endswith("SplitCode9999.lp"))
 
+            # 3. Pending launch line before EOF is preserved across scan_initial -> poll_once
+            launch_log = os.path.join(td, "EE_pending_launch.log")
+            with open(launch_log, "wb") as f:
+                f.write(
+                    b"10.000 Sys [Info]: launching level for SolNode100 (/Lotus/Levels/Proc/Grineer/GrineerGalleonDisruption)\r\n"
+                    b"11.000 Sys [Info]: /Lotus/Levels/Proc/Grineer/GrineerGalleonDisruption/FirstCode1234.lp\r\n"
+                    b"20.000 Sys [Info]: launching level for SolNode232 (/Lotus/Levels/Proc/Zariman/ZarimanDirectionalSurvival)\r\n"
+                )
+            st3 = watcher.LiveState(ev)
+            lw3 = watcher.LogWatcher(launch_log, st3, ev, quiet=True)
+            lw3.scan_initial()
+            self.assertEqual(st3.node, "SolNode100")
+            self.assertTrue(st3.lp and st3.lp.endswith("FirstCode1234.lp"))
+            with open(launch_log, "ab") as f:
+                f.write(b"21.000 Sys [Info]: /Lotus/Levels/Proc/Zariman/ZarimanDirectionalSurvival/NextCode5678.lp\r\n")
+            lw3.poll_once()
+            self.assertEqual(st3.node, "SolNode232")
+            self.assertTrue(st3.lp and st3.lp.endswith("NextCode5678.lp"))
+
+            # 4. Pending launch on a fresh log with no prior .lp still attaches node once .lp arrives
+            fresh_log = os.path.join(td, "EE_fresh_launch.log")
+            with open(fresh_log, "wb") as f:
+                f.write(
+                    b"5.000 Sys [Info]: launching level for TauNode42 (/Lotus/Levels/Proc/TauFornax/CasinoToDocksCascade)\r\n"
+                )
+            st4 = watcher.LiveState(ev)
+            lw4 = watcher.LogWatcher(fresh_log, st4, ev, quiet=True)
+            lw4.scan_initial()
+            self.assertIsNone(st4.lp)
+            with open(fresh_log, "ab") as f:
+                f.write(b"6.000 Sys [Info]: /Lotus/Levels/Proc/TauFornax/CasinoToDocksCascade/FreshTau1234.lp\r\n")
+            lw4.poll_once()
+            self.assertEqual(st4.node, "TauNode42")
+            self.assertTrue(st4.lp and st4.lp.endswith("FreshTau1234.lp"))
+
 
 class TestWatcherLogWatching(unittest.TestCase, WatcherTestMixin):
     def setUp(self):

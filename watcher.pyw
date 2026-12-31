@@ -330,8 +330,8 @@ class LogWatcher(threading.Thread):
                 return
             kind = ev[0]
             if kind == "launch":
+                collected.append(ev)
                 if target_dir is not None:
-                    collected.append(ev)
                     stopped = True
             elif kind == "playership":
                 if target_dir is not None:
