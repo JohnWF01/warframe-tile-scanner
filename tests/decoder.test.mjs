@@ -750,3 +750,94 @@ test("decodeLpCode handles quest EOF exit fittings, zero-padded tails, pl[14] va
   const entratiSpatial = solveSpatialLayout(entratiDec.layout, entratiPack[entratiLp], getNavBounds).spatial;
   assert.ok(entratiSpatial.doors.some((d) => d.width === 8), "Expected 8m doorway width from HubRearChamber8x13m / StreamToLandscape8x16m");
 });
+
+test("renderer supports dynamic open-world zHalf, focus+wheel zoom interruption, far-plane pick cap, and low-DPR resize", async () => {
+  // 1. Dynamic zHalf keeps large open-world coordinates inside [-1, 1] ndcZ
+  const vpLarge = buildOrthoViewProjectionMatrix([0, 2200, 0], 35, 44, 0.3, 1280, 720, 6800);
+  const proj = projectPoint3D(1600, 0, 1600, vpLarge.mvp, 1280, 720);
+  assert.ok(Math.abs(proj[3]) < 1, `Expected |ndcZ| < 1 with expanded zHalf, got ${proj[3]}`);
+  assert.equal(vpLarge.zHalf, 6800);
+
+  // 2. Unit-test MapCanvasRenderer methods with a minimal headless DOM/canvas shim
+  const { MapCanvasRenderer } = await import("../src/renderer.js");
+  const listeners = new Map();
+  const fakeCanvas = {
+    width: 0,
+    height: 0,
+    style: {},
+    parentElement: {
+      clientWidth: 0,
+      clientHeight: 0,
+      insertBefore() {},
+    },
+    getContext() { return null; },
+    addEventListener(type, fn) { listeners.set(type, fn); },
+    getBoundingClientRect() { return { left: 0, top: 0, width: 1280, height: 720 }; },
+    setPointerCapture() {},
+  };
+  const prevWin = globalThis.window;
+  const prevDoc = globalThis.document;
+  const prevRO = globalThis.ResizeObserver;
+  const prevRAF = globalThis.requestAnimationFrame;
+  const prevPerf = globalThis.performance;
+  let selectedRoomCalls = 0;
+  try {
+    globalThis.window = { innerWidth: 1280, innerHeight: 720, devicePixelRatio: 0.25 };
+    globalThis.document = {
+      createElement: () => ({
+        width: 0,
+        height: 0,
+        style: {},
+        className: "",
+        setAttribute() {},
+        getContext: () => null,
+      }),
+    };
+    globalThis.ResizeObserver = class { observe() {} disconnect() {} };
+    globalThis.requestAnimationFrame = () => 1;
+
+    const r = new MapCanvasRenderer(fakeCanvas, {
+      onSelectRoom: () => { selectedRoomCalls++; },
+    });
+    // Low DPR (0.25) on hidden 0x0 stage still clamps backing stores to >= 1x1
+    assert.ok(fakeCanvas.width >= 1 && fakeCanvas.height >= 1);
+    assert.ok(r.overlay.width >= 1 && r.overlay.height >= 1);
+
+    // _frameSphere uses MIN_ZOOM (0.2) instead of 0.5 for huge open-world rooms
+    r.width = 1280;
+    r.height = 720;
+    r.layoutRadius = 1700;
+    r._frameSphere(0, 0, 0, 1600);
+    assert.ok(r.goal.zoom < 0.5 && r.goal.zoom >= 0.2, `Expected zoom in [0.2, 0.5), got ${r.goal.zoom}`);
+
+    // Wheel-out right after _frameSphere zooms out from cam.zoom instead of jumping toward uncommitted goal.zoom
+    r.cam = { tx: 0, ty: 0, tz: 0, yaw: 35, pitch: 44, zoom: 2.2 };
+    r.goal = { ...r.cam };
+    r._frameSphere(200, 0, 200, 20);
+    assert.ok(r.goal.zoom > 10);
+    r._zoomAtScreen(640, 360, 0.95, false);
+    assert.ok(r.goal.zoom < 2.2, `Expected wheel-out to decrease zoom below 2.2, got ${r.goal.zoom}`);
+
+    // _pick3D rejects far-clipped geometry beyond 2 * _effectiveZHalf()
+    r.cam = { tx: 0, ty: 0, tz: 0, yaw: 0, pitch: 90, zoom: 1.0 };
+    r.layoutRadius = 100; // _effectiveZHalf() = 2500 -> far clip at y = -2500
+    r.spatial = { rooms: [{ idx: 0, portalCenter: [0, -3000, 0] }], caps: [] };
+    r.gpuMeshes.set("r:0", {
+      bounds3d: [-10, -3001, -10, 10, -2999, 10],
+      pickTris: new Float32Array([-10, -3000, -10, 10, -3000, -10, 0, -3000, 10]),
+      triCount: 1,
+    });
+    assert.equal(r._pick3D(640, 360, r.cam), null);
+
+    // pointercancel does not fire room selection click
+    r.drag = { pointerId: 1, mode: "pan", startX: 10, startY: 10, lastX: 10, lastY: 10, moved: false, button: 0 };
+    listeners.get("pointercancel")({ type: "pointercancel", pointerId: 1, clientX: 10, clientY: 10 });
+    assert.equal(selectedRoomCalls, 0);
+  } finally {
+    globalThis.window = prevWin;
+    globalThis.document = prevDoc;
+    globalThis.ResizeObserver = prevRO;
+    globalThis.requestAnimationFrame = prevRAF;
+    globalThis.performance = prevPerf;
+  }
+});

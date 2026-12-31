@@ -155,13 +155,14 @@ export function wrapAngleDelta(fromDeg, toDeg) {
  * Builds column-major WebGL 4x4 Orthographic View-Projection matrix centered on `target`.
  * `zoom` is CSS pixels per world meter. Larger dot(p - target, fwd) = closer to viewer (smaller ndcZ).
  */
-export function buildOrthoViewProjectionMatrix(target, yawDeg, pitchDeg, zoom, width, height) {
+export function buildOrthoViewProjectionMatrix(target, yawDeg, pitchDeg, zoom, width, height, zHalf = Z_HALF) {
   const b = computeCameraBasis(yawDeg, pitchDeg);
   const tx = target[0], ty = target[1], tz = target[2];
+  const halfDepth = Math.max(Z_HALF, Number.isFinite(zHalf) ? zHalf : Z_HALF);
 
   const sx = (2 * zoom) / Math.max(1, width);
   const sy = (2 * zoom) / Math.max(1, height);
-  const sz = -1 / Z_HALF;
+  const sz = -1 / halfDepth;
 
   const dotR = -(b.rx * tx + b.ry * ty + b.rz * tz);
   const dotU = -(b.ux * tx + b.uy * ty + b.uz * tz);
@@ -194,7 +195,7 @@ export function buildOrthoViewProjectionMatrix(target, yawDeg, pitchDeg, zoom, w
     viewDir: [b.fx, b.fy, b.fz],
     target: [tx, ty, tz],
     zoom,
-    zHalf: Z_HALF,
+    zHalf: halfDepth,
   };
 }
 
@@ -289,25 +290,37 @@ function buildLineVertices(loops, wx, wy, wz) {
  * Encodes `bottomFrac` (0 at top, 1 at bottom) in `normal.y` for smooth slab AO in shader,
  * and also emits the matching bottom rim line segments for crisp dark underside separation.
  */
-function buildTopologicalSlabGeometry(triIndices, wx, wy, wz, depth = SLAB_DEPTH) {
+function buildTopologicalSlabGeometry(triIndices, wx, wy, wz, depth = SLAB_DEPTH, triCentroidsXZ = null) {
   const edgeMap = new Map();
-  const addEdge = (u, v, opp) => {
+  const addEdge = (u, v, ox, oz) => {
     const a = u < v ? u : v;
     const b = u < v ? v : u;
     const key = a * 1048576 + b;
     const cur = edgeMap.get(key);
     if (!cur) {
-      edgeMap.set(key, { u, v, opp, count: 1 });
+      edgeMap.set(key, { u, v, ox, oz, count: 1 });
     } else {
       cur.count++;
     }
   };
 
-  for (let i = 0; i < triIndices.length; i += 3) {
+  for (let i = 0, ti = 0; i < triIndices.length; i += 3, ti += 2) {
     const a = triIndices[i], b = triIndices[i + 1], c = triIndices[i + 2];
-    addEdge(a, b, c);
-    addEdge(b, c, a);
-    addEdge(c, a, b);
+    const area2 = Math.abs(
+      (wx[b] - wx[a]) * (wz[c] - wz[a]) - (wz[b] - wz[a]) * (wx[c] - wx[a])
+    );
+    if (area2 > 1e-4 || !triCentroidsXZ) {
+      addEdge(a, b, wx[c], wz[c]);
+      addEdge(b, c, wx[a], wz[a]);
+      addEdge(c, a, wx[b], wz[b]);
+    } else {
+      // Collinear fan triangle: use parent polygon centroid so outward slab normal never flips
+      const cx = triCentroidsXZ[ti];
+      const cz = triCentroidsXZ[ti + 1];
+      addEdge(a, b, cx, cz);
+      addEdge(b, c, cx, cz);
+      addEdge(c, a, cx, cz);
+    }
   }
 
   let segCount = 0;
@@ -333,9 +346,9 @@ function buildTopologicalSlabGeometry(triIndices, wx, wy, wz, depth = SLAB_DEPTH
 
     let nx = ez / len;
     let nz = -ex / len;
-    // Flip normal if it points toward the triangle's interior vertex `opp`
-    const ix = wx[e.opp] - (x0 + x1) * 0.5;
-    const iz = wz[e.opp] - (z0 + z1) * 0.5;
+    // Flip normal if it points toward the interior reference point (opposite vertex or polygon centroid)
+    const ix = e.ox - (x0 + x1) * 0.5;
+    const iz = e.oz - (z0 + z1) * 0.5;
     if (nx * ix + nz * iz > 0) {
       nx = -nx;
       nz = -nz;
@@ -457,12 +470,15 @@ function buildWorldMesh(nav, xform3d) {
   // Fan-triangulate nav.p into raw (all tris) and clean (major islands only) GPU buffers
   const rawTriVerts = new Float32Array(triCount * 18);
   const rawTriIdx = new Int32Array(triCount * 3);
+  const rawTriCentroidsXZ = new Float32Array(triCount * 2);
   const cleanTriList = [];
   const cleanTriIdxList = [];
+  const cleanTriCentroidList = [];
   const cleanPickList = [];
   const pickTris = new Float32Array(triCount * 9);
   let vPtr = 0;
   let iPtr = 0;
+  let cPtr = 0;
   let pPtr = 0;
 
   for (let i = 0; i < polys.length; i++) {
@@ -471,6 +487,13 @@ function buildWorldMesh(nav, xform3d) {
     const i0 = poly[0];
     const keepInClean = (compArea.get(ufFind(i0)) || 0) >= cleanIslandThresh;
     const x0 = wx[i0], y0 = wy[i0], z0 = wz[i0];
+    let polySumX = 0, polySumZ = 0;
+    for (let m = 0; m < poly.length; m++) {
+      polySumX += wx[poly[m]];
+      polySumZ += wz[poly[m]];
+    }
+    const polyCx = polySumX / poly.length;
+    const polyCz = polySumZ / poly.length;
 
     for (let k = 1; k + 1 < poly.length; k++) {
       const i1 = poly[k];
@@ -498,6 +521,7 @@ function buildWorldMesh(nav, xform3d) {
       rawTriVerts[vPtr++] = x2; rawTriVerts[vPtr++] = y2; rawTriVerts[vPtr++] = z2;
       rawTriVerts[vPtr++] = nx; rawTriVerts[vPtr++] = ny; rawTriVerts[vPtr++] = nz;
       rawTriIdx[iPtr++] = i0; rawTriIdx[iPtr++] = i1; rawTriIdx[iPtr++] = i2;
+      rawTriCentroidsXZ[cPtr++] = polyCx; rawTriCentroidsXZ[cPtr++] = polyCz;
 
       if (keepInClean) {
         cleanTriList.push(
@@ -506,6 +530,7 @@ function buildWorldMesh(nav, xform3d) {
           x2, y2, z2, nx, ny, nz
         );
         cleanTriIdxList.push(i0, i1, i2);
+        cleanTriCentroidList.push(polyCx, polyCz);
         cleanPickList.push(x0, y0, z0, x1, y1, z1, x2, y2, z2);
       }
 
@@ -518,6 +543,7 @@ function buildWorldMesh(nav, xform3d) {
   const hasCleanDiff = cleanTriList.length > 0 && cleanTriList.length < rawTriVerts.length;
   const cleanTriVerts = hasCleanDiff ? new Float32Array(cleanTriList) : rawTriVerts;
   const cleanTriIdx = hasCleanDiff ? cleanTriIdxList : rawTriIdx;
+  const cleanTriCentroidsXZ = hasCleanDiff ? cleanTriCentroidList : rawTriCentroidsXZ;
   const cleanPickTris = hasCleanDiff ? new Float32Array(cleanPickList) : pickTris;
   const cleanTriCount = hasCleanDiff ? cleanPickList.length / 9 : triCount;
 
@@ -534,9 +560,9 @@ function buildWorldMesh(nav, xform3d) {
   }
   const effectiveClean = cleanBordersSrc.length > 0 ? cleanBordersSrc : rawBordersSrc;
 
-  const cleanSlab = buildTopologicalSlabGeometry(cleanTriIdx, wx, wy, wz, SLAB_DEPTH);
+  const cleanSlab = buildTopologicalSlabGeometry(cleanTriIdx, wx, wy, wz, SLAB_DEPTH, cleanTriCentroidsXZ);
   const rawSlab = hasCleanDiff
-    ? buildTopologicalSlabGeometry(rawTriIdx, wx, wy, wz, SLAB_DEPTH)
+    ? buildTopologicalSlabGeometry(rawTriIdx, wx, wy, wz, SLAB_DEPTH, rawTriCentroidsXZ)
     : cleanSlab;
 
   return {
@@ -869,7 +895,7 @@ void main() {
     col = albedo * lit;
 
     // Subtle Fresnel rim & hover/selection highlight
-    float rim = pow(1.0 - max(dot(n, viewDir), 0.0), 2.3);
+    float rim = pow(max(0.0, 1.0 - clamp(dot(n, viewDir), 0.0, 1.0)), 2.3);
     col += vColor * (rim * 0.12 + vStyle.y * 0.22);
     col += vec3(0.06, 0.09, 0.10) * vStyle.y;
   }
@@ -1063,6 +1089,7 @@ export class MapCanvasRenderer {
     this.savedIsoPitch = 44;
     this._lastNotifiedTop = false;
     this._userMovedSinceLayout = false;
+    this._autoTransition = false;
     this.zoomAnchor = null;
     this._lastWheelAnchor = null;
     this._lastWheelMs = 0;
@@ -1456,21 +1483,27 @@ export class MapCanvasRenderer {
     this.altHeld = false;
   }
 
+  _effectiveZHalf() {
+    return Math.max(Z_HALF, (this.layoutRadius || 0) * 4);
+  }
+
   /**
    * Constructs a parallel world-space 3D orthographic picking ray from CSS pixel (sx, sy).
    */
   _screenToRay(sx, sy, state = this.cam) {
     const b = computeCameraBasis(state.yaw, state.pitch);
+    const zHalf = this._effectiveZHalf();
     const invZ = 1 / Math.max(0.05, state.zoom);
     const offR = (sx - this.width * 0.5) * invZ;
     const offU = -(sy - this.height * 0.5) * invZ;
     return {
-      ox: state.tx + offR * b.rx + offU * b.ux + b.fx * Z_HALF,
-      oy: state.ty + offR * b.ry + offU * b.uy + b.fy * Z_HALF,
-      oz: state.tz + offR * b.rz + offU * b.uz + b.fz * Z_HALF,
+      ox: state.tx + offR * b.rx + offU * b.ux + b.fx * zHalf,
+      oy: state.ty + offR * b.ry + offU * b.uy + b.fy * zHalf,
+      oz: state.tz + offR * b.rz + offU * b.uz + b.fz * zHalf,
       dx: -b.fx,
       dy: -b.fy,
       dz: -b.fz,
+      zHalf,
       basis: b,
     };
   }
@@ -1547,7 +1580,7 @@ export class MapCanvasRenderer {
   _pick3D(sx, sy, state = this.cam) {
     if (!this.spatial) return null;
     const ray = this._screenToRay(sx, sy, state);
-    let bestT = Infinity;
+    let bestT = 2 * ray.zHalf;
     let bestHit = null;
 
     const useClean = this.options.clean;
@@ -1626,6 +1659,7 @@ export class MapCanvasRenderer {
       }
 
       // Stop any lingering preset/zoom ease right where the viewport is (zero jump on grab)
+      this._autoTransition = false;
       this.goal = { ...this.cam };
       this._clearZoomGesture(true);
 
@@ -1735,6 +1769,7 @@ export class MapCanvasRenderer {
       const dragInfo = this.drag;
       this.drag = null;
       this.canvas.style.cursor = this.hoveredHit ? "pointer" : "grab";
+      if (e.type === "pointercancel") return;
 
       const wasClick = !dragInfo.moved && dragInfo.button === 0;
       const wasMiddleClick = !dragInfo.moved && dragInfo.button === 1;
@@ -1871,6 +1906,17 @@ export class MapCanvasRenderer {
    */
   _zoomAtScreen(mx, my, zoomFactor, direct = false) {
     if (!Number.isFinite(zoomFactor) || zoomFactor <= 0) return;
+    if (this._autoTransition) {
+      this._autoTransition = false;
+      this.goal.tx = this.cam.tx;
+      this.goal.ty = this.cam.ty;
+      this.goal.tz = this.cam.tz;
+      this.goal.zoom = this.cam.zoom;
+      this.zoomLogVel = 0;
+    } else if (direct && !this.zoomAnchor) {
+      this.goal.zoom = this.cam.zoom;
+      this.zoomLogVel = 0;
+    }
     const nextGoalZoom = clamp(this.goal.zoom * zoomFactor, MIN_ZOOM, MAX_ZOOM);
     if (Math.abs(nextGoalZoom - this.goal.zoom) < 1e-6 &&
         Math.abs(this.cam.zoom - nextGoalZoom) < 1e-6) {
@@ -2001,10 +2047,10 @@ export class MapCanvasRenderer {
     this.height = Math.max(1, h);
     this._clearZoomGesture(false);
 
-    const glW = Math.round(this.width * this.glDpr);
-    const glH = Math.round(this.height * this.glDpr);
-    const ovW = Math.round(this.width * this.dpr);
-    const ovH = Math.round(this.height * this.dpr);
+    const glW = Math.max(1, Math.round(this.width * this.glDpr));
+    const glH = Math.max(1, Math.round(this.height * this.glDpr));
+    const ovW = Math.max(1, Math.round(this.width * this.dpr));
+    const ovH = Math.max(1, Math.round(this.height * this.dpr));
 
     this.canvas.width = glW;
     this.canvas.height = glH;
@@ -2200,12 +2246,13 @@ export class MapCanvasRenderer {
     this._clearZoomGesture(false);
     const availW = Math.max(160, this.width - 140);
     const availH = Math.max(160, this.height - 140);
-    const desiredZoom = clamp(Math.min(availW, availH) / Math.max(18, radiusMeters * 2.4), 0.5, 16);
+    const desiredZoom = clamp(Math.min(availW, availH) / Math.max(18, radiusMeters * 2.4), MIN_ZOOM, 16);
 
     this.goal.tx = cx;
     this.goal.ty = cy;
     this.goal.tz = cz;
     this.goal.zoom = desiredZoom;
+    this._autoTransition = true;
     this.scheduleRender();
   }
 
@@ -2360,8 +2407,11 @@ export class MapCanvasRenderer {
     this.goal.zoom = nextZoom;
 
     if (instant) {
+      this._autoTransition = false;
       this.cam = { ...this.goal };
       this._syncTargetArray();
+    } else {
+      this._autoTransition = true;
     }
     this._notifyViewChange();
     this.scheduleRender();
@@ -2421,7 +2471,10 @@ export class MapCanvasRenderer {
       moved = true;
     }
 
-    if (moved) this._clampTargetToBounds();
+    if (moved) {
+      this._autoTransition = false;
+      this._clampTargetToBounds();
+    }
     return moved;
   }
 
@@ -2479,6 +2532,7 @@ export class MapCanvasRenderer {
       Math.abs(c.pitch - g.pitch) < 0.012;
 
     if (settled) {
+      this._autoTransition = false;
       c.zoom = g.zoom;
       this.zoomLogVel = 0;
       c.yaw = g.yaw;
@@ -2524,7 +2578,8 @@ export class MapCanvasRenderer {
       this.cam.pitch,
       this.cam.zoom,
       this.width,
-      this.height
+      this.height,
+      this._effectiveZHalf()
     );
     this._frameVP = vp;
 
