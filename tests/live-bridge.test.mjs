@@ -195,10 +195,11 @@ test("LiveBridge enters error on unreachable dead session and forget clears stor
     },
     storage,
     tabStorage,
+    initialRetryMs: [10, 15],
   });
 
   bridge.connect(deadCreds, { persist: false, silentOnFail: false });
-  await new Promise((r) => setTimeout(r, 30));
+  await new Promise((r) => setTimeout(r, 80));
 
   assert.equal(bridge.status, "error");
   assert.equal(bridge.isActive, false);
@@ -273,4 +274,96 @@ test("LiveBridge silent background probe forgets dead watcher without error and 
   bridge.disconnect({ forget: true });
   assert.equal(bridge.canReconnect, false);
   assert.equal(loadLiveSession(storage), null);
+});
+
+test("LiveBridge auto-retries initial Local Network Access hiccup without flashing error", async () => {
+  const storage = createFakeStorage();
+  const tabStorage = createFakeStorage();
+  const statuses = [];
+  let calls = 0;
+
+  const bridge = new LiveBridge({
+    onStatus: (s) => statuses.push(s.status),
+    fetchImpl: async () => {
+      calls++;
+      if (calls === 1) {
+        // Simulate first fetch failing right as browser LNA prompt resolves
+        throw new TypeError("Failed to fetch");
+      }
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({
+          v: LATEST_WATCHER_VERSION,
+          seq: 1,
+          lp: "/Lotus/Levels/Proc/Zariman/ZarimanDirectionalSurvival/Code1234.lp",
+          node: "SolNode232",
+        }),
+      };
+    },
+    storage,
+    tabStorage,
+    initialRetryMs: [15, 25],
+  });
+
+  bridge.connect({ port: 55222, token: "LnaToken_12345678901" });
+  await new Promise((r) => setTimeout(r, 80));
+
+  assert.equal(bridge.status, "connected");
+  assert.ok(calls >= 2);
+  assert.equal(statuses.includes("error"), false);
+  bridge.disconnect({ forget: true });
+});
+
+test("LiveBridge auto-retries immediately when browser local-network permission changes to granted", async () => {
+  const storage = createFakeStorage();
+  const tabStorage = createFakeStorage();
+  let allow = false;
+
+  const listeners = [];
+  const fakePermStatus = {
+    state: "prompt",
+    addEventListener(type, fn) {
+      if (type === "change") listeners.push(fn);
+    },
+  };
+  const fakePermissions = {
+    async query({ name }) {
+      if (name === "loopback-network") return fakePermStatus;
+      throw new TypeError("Unsupported permission");
+    },
+  };
+
+  const bridge = new LiveBridge({
+    fetchImpl: async () => {
+      if (!allow) throw new TypeError("Failed to fetch");
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({
+          v: LATEST_WATCHER_VERSION,
+          seq: 1,
+          lp: "/Lotus/Levels/Proc/Zariman/ZarimanDirectionalSurvival/Code1234.lp",
+          node: "SolNode232",
+        }),
+      };
+    },
+    storage,
+    tabStorage,
+    permissions: fakePermissions,
+    initialRetryMs: [10],
+  });
+
+  bridge.connect({ port: 55333, token: "PermToken_1234567890" });
+  await new Promise((r) => setTimeout(r, 60));
+  assert.equal(bridge.status, "error");
+
+  // User clicks Allow later -> permission flips to granted -> bridge auto-connects without manual Retry
+  allow = true;
+  fakePermStatus.state = "granted";
+  for (const fn of listeners) fn();
+  await new Promise((r) => setTimeout(r, 40));
+
+  assert.equal(bridge.status, "connected");
+  bridge.disconnect({ forget: true });
 });

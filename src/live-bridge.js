@@ -17,7 +17,9 @@ const NODE_RAW_RE = /^[A-Za-z0-9_]{1,64}$/;
 const NODE_BASE_RE = /^((?:SolNode|ClanNode|SettlementNode)\d{1,6})(?:_[A-Za-z0-9_]+)?$/;
 const CRED_PAIR_RE = /^(\d{4,5})\.([A-Za-z0-9_-]{16,64})$/;
 const MAX_LP_LEN = 4096;
+const INITIAL_RETRY_MS = [350, 1000];
 const BACKOFF_MS = [1000, 2000, 4000, 5000];
+const LOCAL_NET_PERM_NAMES = ["loopback-network", "local-network-access"];
 
 function defaultIsFramed() {
   try {
@@ -38,6 +40,14 @@ function defaultCredsStorage() {
 function defaultTabStorage() {
   try {
     return typeof sessionStorage !== "undefined" ? sessionStorage : null;
+  } catch {
+    return null;
+  }
+}
+
+function defaultPermissions() {
+  try {
+    return typeof navigator !== "undefined" && navigator.permissions ? navigator.permissions : null;
   } catch {
     return null;
   }
@@ -244,6 +254,8 @@ export class LiveBridge {
    *   fetchImpl?: typeof fetch,
    *   storage?: Storage | null,
    *   tabStorage?: Storage | null,
+   *   permissions?: { query: (desc: { name: string }) => Promise<any> } | null,
+   *   initialRetryMs?: number[],
    * }} [options]
    */
   constructor(options = {}) {
@@ -252,6 +264,8 @@ export class LiveBridge {
     this.fetchImpl = options.fetchImpl || ((...args) => fetch(...args));
     this.storage = options.storage !== undefined ? options.storage : defaultCredsStorage();
     this.tabStorage = options.tabStorage !== undefined ? options.tabStorage : defaultTabStorage();
+    this.permissions = options.permissions !== undefined ? options.permissions : defaultPermissions();
+    this.initialRetryMs = Array.isArray(options.initialRetryMs) ? options.initialRetryMs : INITIAL_RETRY_MS;
 
     this.status = "idle";
     this.detail = "";
@@ -263,11 +277,15 @@ export class LiveBridge {
     this.seq = -1;
     this.everConnected = false;
     this.silentOnFail = false;
+    this.initialRetryIdx = 0;
+    this.retryableError = false;
     this.backoffIdx = 0;
     this.lastDeliveredSeq = -1;
     this.runId = 0;
     this.controller = null;
     this.retryTimer = null;
+    this._permStatuses = [];
+    this._permWatching = false;
   }
 
   get isActive() {
@@ -308,6 +326,45 @@ export class LiveBridge {
     }
   }
 
+  _ensurePermissionWatch() {
+    if (this._permWatching || !this.permissions || typeof this.permissions.query !== "function") return;
+    this._permWatching = true;
+    for (const name of LOCAL_NET_PERM_NAMES) {
+      Promise.resolve()
+        .then(() => this.permissions.query({ name }))
+        .then((ps) => {
+          if (!ps) return;
+          this._permStatuses.push(ps);
+          const onChange = () => this._onPermissionChange(ps);
+          if (typeof ps.addEventListener === "function") {
+            ps.addEventListener("change", onChange);
+          } else {
+            ps.onchange = onChange;
+          }
+        })
+        .catch(() => {
+          // Permission name unsupported in this browser
+        });
+    }
+  }
+
+  _onPermissionChange(ps) {
+    if (!ps || ps.state !== "granted") return;
+    if (this.status === "error" && this.retryableError && this.port && this.token) {
+      this.retry();
+      return;
+    }
+    if (this.status === "connecting" && this.retryTimer !== null && this.port && this.token) {
+      clearTimeout(this.retryTimer);
+      this.retryTimer = null;
+      this._poll(this.runId);
+    }
+  }
+
+  _isPermissionDenied() {
+    return this._permStatuses.some((ps) => ps && ps.state === "denied");
+  }
+
   setAvailableCreds(creds) {
     const valid = creds ? parseCredPair(`${creds.port}.${creds.token}`) : null;
     this.lastCreds = valid;
@@ -332,6 +389,8 @@ export class LiveBridge {
     this.lastDeliveredSeq = -1;
     this.everConnected = false;
     this.silentOnFail = Boolean(silentOnFail);
+    this.initialRetryIdx = 0;
+    this.retryableError = false;
     this.backoffIdx = 0;
     this.watcherVersion = null;
     this.updateAvailable = false;
@@ -340,6 +399,7 @@ export class LiveBridge {
       saveLiveSession(valid, this.storage);
     }
     if (!this.silentOnFail) {
+      this._ensurePermissionWatch();
       setLiveTabMode("live", this.tabStorage);
       this._emit("connecting", "Connecting to local watcher…");
     }
@@ -371,6 +431,8 @@ export class LiveBridge {
     this.lastDeliveredSeq = -1;
     this.everConnected = false;
     this.silentOnFail = false;
+    this.initialRetryIdx = 0;
+    this.retryableError = false;
     this.backoffIdx = 0;
     this.watcherVersion = null;
     this.updateAvailable = false;
@@ -465,6 +527,8 @@ export class LiveBridge {
       this.updateAvailable = payload.v < LATEST_WATCHER_VERSION;
       this.everConnected = true;
       this.silentOnFail = false;
+      this.initialRetryIdx = 0;
+      this.retryableError = false;
       this.backoffIdx = 0;
       this.seq = payload.seq;
       setLiveTabMode("live", this.tabStorage);
@@ -496,6 +560,20 @@ export class LiveBridge {
           this._emit("idle", "");
           return;
         }
+        if (this._isPermissionDenied()) {
+          this.retryableError = true;
+          this._emit(
+            "error",
+            "Local network access was blocked — allow it in your browser's site settings, then click Retry."
+          );
+          return;
+        }
+        if (this.initialRetryIdx < this.initialRetryMs.length) {
+          const delay = this.initialRetryMs[this.initialRetryIdx++];
+          this._scheduleNext(myRun, delay);
+          return;
+        }
+        this.retryableError = true;
         this._emit(
           "error",
           "Cannot reach watcher — make sure watcher.py is running and click Allow if your browser asks for local network access."

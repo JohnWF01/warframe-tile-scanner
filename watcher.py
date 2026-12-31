@@ -30,7 +30,7 @@ DEV_ORIGIN_RE = re.compile(r"^http://(127\.0\.0\.1|localhost)(?::(\d{1,5}))?$")
 
 POLL_INTERVAL_S = 0.4
 LONG_POLL_TIMEOUT_S = 20.0
-SOCKET_TIMEOUT_S = 5.0
+SOCKET_TIMEOUT_S = 20.0
 MAX_CONCURRENT_REQUESTS = 8
 MAX_READ_CHUNK_BYTES = 2 * 1024 * 1024
 REVERSE_CHUNK_BYTES = 1024 * 1024
@@ -427,17 +427,32 @@ class LiveRequestHandler(http.server.BaseHTTPRequestHandler):
             return None
         return origins[0]
 
+    def _drain_small_buffered_body(self):
+        try:
+            self.connection.setblocking(False)
+            self.rfile.read1(1024)
+        except OSError:
+            pass
+        finally:
+            try:
+                self.connection.settimeout(SOCKET_TIMEOUT_S)
+            except OSError:
+                pass
+
     def _has_body(self, origin):
         if self.headers.get_all("Transfer-Encoding"):
+            self._drain_small_buffered_body()
             self._send(400, b"", allow_origin=origin)
             return True
         cls = self.headers.get_all("Content-Length")
         if cls:
             try:
                 if len(cls) != 1 or int(cls[0].strip()) != 0:
+                    self._drain_small_buffered_body()
                     self._send(400, b"", allow_origin=origin)
                     return True
             except ValueError:
+                self._drain_small_buffered_body()
                 self._send(400, b"", allow_origin=origin)
                 return True
         return False
