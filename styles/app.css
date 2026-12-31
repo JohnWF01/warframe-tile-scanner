@@ -447,18 +447,36 @@ button.active {
 }
 
 .contact-link {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  vertical-align: -2px;
   color: var(--text);
   text-decoration: none;
+  transition: color 120ms var(--ds-ease);
+}
+
+.contact-link-icon {
+  width: 13px;
+  height: 13px;
+  flex-shrink: 0;
+}
+
+.contact-link-label {
   border-bottom: 1px solid var(--border-hi);
   padding-bottom: 1px;
-  transition: color 120ms var(--ds-ease), border-color 120ms var(--ds-ease);
+  transition: border-color 120ms var(--ds-ease);
 }
 
 .contact-link:hover,
 .contact-link:focus-visible {
   color: var(--gold-hi);
-  border-bottom-color: var(--gold-hi);
   outline: none;
+}
+
+.contact-link:hover .contact-link-label,
+.contact-link:focus-visible .contact-link-label {
+  border-bottom-color: var(--gold-hi);
 }
 
 /* =========================================================================
