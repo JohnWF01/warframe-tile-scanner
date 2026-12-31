@@ -10,12 +10,6 @@
 
 **Live Mode (auto-update):** Download [`watcher.py`](./watcher.py) (requires Python 3.8+, no extra packages) and open it with Python (Right-click → **Open with** → **Python**, or `python watcher.py`). It watches `EE.log` locally over a token-authenticated `127.0.0.1` bridge (no raw logs or PII ever leave your PC) and opens the scanner automatically. First time: click **Allow** if your browser asks for local network access.
 
-**Local:**
-```bash
-python -m http.server 8080
-```
-Then open `http://127.0.0.1:8080/`.
-
 ## Feedback
 
 Found a bug or have feedback? Contact `memati212121` on Discord.
