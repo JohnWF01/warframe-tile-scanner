@@ -99,6 +99,14 @@ export class RoomLabelStore {
   }
 
   /**
+   * Hydrates bundled default room callouts and Cascade spawn tables once async init completes.
+   */
+  setDefaults(defaultData = null, cascadeSpawns = null) {
+    this.defaults = (defaultData && defaultData.tilesets) ? defaultData.tilesets : {};
+    this.cascadeSpawns = cascadeSpawns && typeof cascadeSpawns === "object" ? cascadeSpawns : null;
+  }
+
+  /**
    * Returns true if the given level path is a Void Cascade tileset with bundled Exo spawns.
    */
   isCascadeLevel(levelPath) {

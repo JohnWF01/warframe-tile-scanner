@@ -508,6 +508,7 @@ async function parseLogFileReverse(file, onProgress, signal, chunkBytes) {
   };
 
   let offset = total;
+  let curChunk = Math.min(chunkBytes, 256 * 1024);
   let rightTail = EMPTY_U8;
   let rightTailOversized = false;
   let newlineCount = 0;
@@ -516,14 +517,13 @@ async function parseLogFileReverse(file, onProgress, signal, chunkBytes) {
 
   while (offset > 0 && !stopped) {
     checkAborted(signal);
-    const start = Math.max(0, offset - chunkBytes);
+    const start = Math.max(0, offset - curChunk);
     const chunk = new Uint8Array(await file.slice(start, offset).arrayBuffer());
     checkAborted(signal);
 
     if (offset === total && chunk.length > 0) {
       lastByteOfFile = chunk[chunk.length - 1];
     }
-    newlineCount += countNewlines(chunk);
 
     const lastNl = chunk.lastIndexOf(10);
     if (lastNl === -1) {
@@ -576,7 +576,12 @@ async function parseLogFileReverse(file, onProgress, signal, chunkBytes) {
       }
     }
 
+    if (!stopped) {
+      newlineCount += countNewlines(chunk);
+    }
+
     offset = start;
+    curChunk = Math.min(chunkBytes, curChunk * 2);
     if (onProgress) {
       const pct = stopped ? 100 : Math.min(100, Math.round(((total - offset) / total) * 100));
       onProgress(pct);

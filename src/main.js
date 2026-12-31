@@ -31,6 +31,7 @@ import {
 } from "./ui.js";
 
 const PREFS_KEY = "wf_layout_scanner_prefs_v1";
+const NAV_GRACE_MS = 1400;
 
 function loadPrefs() {
   try {
@@ -58,31 +59,25 @@ async function bootstrap() {
     history.replaceState(null, "", cleanUrl);
   }
 
-  // Prevent accidental browser file-open navigation if a user drops an EE.log while data initializes
-  let pendingDropFile = null;
-  const earlyDragOver = (e) => {
-    if (e.dataTransfer?.types?.includes("Files")) {
-      e.preventDefault();
-      e.dataTransfer.dropEffect = "copy";
-    }
-  };
-  const earlyDrop = (e) => {
-    if (e.dataTransfer?.files?.length) {
-      e.preventDefault();
-      pendingDropFile = e.dataTransfer.files[0];
-    }
-  };
-  window.addEventListener("dragover", earlyDragOver);
-  window.addEventListener("drop", earlyDrop);
-
   const store = new StaticMapStore("./data");
-  await store.init();
+  const roomLabels = new RoomLabelStore(null, undefined, null);
 
-  const roomLabels = new RoomLabelStore(
-    store.roomDefaults,
-    undefined,
-    store.cascadeSpawns
-  );
+  let storeInitPromise = null;
+  const ensureStoreReady = () => {
+    if (store.manifest) return Promise.resolve();
+    if (!storeInitPromise) {
+      storeInitPromise = store.init().then(
+        () => {
+          roomLabels.setDefaults(store.roomDefaults, store.cascadeSpawns);
+        },
+        (err) => {
+          storeInitPromise = null;
+          throw err;
+        }
+      );
+    }
+    return storeInitPromise;
+  };
 
   // Elements
   const landingView = document.getElementById("landingView");
@@ -90,6 +85,14 @@ async function bootstrap() {
   const landingDrop = document.getElementById("landingDrop");
   const fileInput = document.getElementById("fileInput");
   const landingStatus = document.getElementById("landingStatus");
+
+  // Kick off static data init immediately without blocking renderer creation or UI listeners
+  ensureStoreReady().catch((err) => {
+    if (landingStatus && !landingView.classList.contains("hidden") && !landingStatus.textContent) {
+      landingStatus.textContent = `Initialization error: ${err.message || err}`;
+      landingStatus.className = "landing-status error";
+    }
+  });
   const landingProgress = document.getElementById("landingProgress");
   const landingProgressFill = document.getElementById("landingProgressFill");
   const pasteLpInput = document.getElementById("pasteLpInput");
@@ -171,6 +174,9 @@ async function bootstrap() {
   let toastTimer = null;
   let resolveSeq = 0;
   let activeScanAbort = null;
+  let pendingRunKey = "";
+  let manualLoadInitiated = false;
+  let capLoadSeq = 0;
 
   function cancelActiveScan() {
     if (activeScanAbort) {
@@ -193,10 +199,12 @@ async function bootstrap() {
     toastTimer = setTimeout(() => toastEl.classList.remove("show"), 2400);
   }
 
+  let lastTopbarH = 0;
   function syncTopbarHeight() {
     if (!topbarEl) return;
     const h = Math.ceil(topbarEl.getBoundingClientRect().height);
-    if (h > 0) {
+    if (h > 0 && h !== lastTopbarH) {
+      lastTopbarH = h;
       document.documentElement.style.setProperty("--topbar-h", `${h}px`);
     }
   }
@@ -206,10 +214,13 @@ async function bootstrap() {
       livePop.classList.add("hidden");
       livePop.classList.remove("live-pop-centered");
     }
+    const wasLanding = !landingView.classList.contains("hidden");
+    if (!wasLanding) return false;
     landingView.classList.add("hidden");
     appShell.classList.remove("hidden");
     syncTopbarHeight();
     renderer.resize();
+    return true;
   }
 
   if (topbarEl && typeof ResizeObserver !== "undefined") {
@@ -385,11 +396,13 @@ async function bootstrap() {
   }
   refreshSettings();
 
-  function refreshPanels(skipEditorRebuild = false) {
+  function refreshPanels(skipEditorRebuild = false, reuseSummary = false) {
     lastTooltipKey = null;
     if (activeSpatial) {
-      activeSummary = roomLabels.summarizeLayout(activeSpatial);
-      renderer.updateSummary(activeSummary);
+      if (!reuseSummary || !activeSummary) {
+        activeSummary = roomLabels.summarizeLayout(activeSpatial);
+        renderer.updateSummary(activeSummary);
+      }
 
       const nodeInfo = store.getNodeInfo(activeRun?.nodeId);
       renderBreakdownHud(hudEl, activeRun, activeSpatial, activeSummary, nodeInfo, {
@@ -440,20 +453,62 @@ async function bootstrap() {
   async function loadRun(run, { updateHash = true, successToast = "", mySeq = ++resolveSeq } = {}) {
     if (!run) return false;
     cancelActiveScan();
+    const isCurrent = () => mySeq === resolveSeq;
     const isOnLanding = () => !landingView.classList.contains("hidden");
+    const runKey = `${run.fullPath}|${run.nodeId || ""}`;
+    pendingRunKey = runKey;
     let targetSpatial = null;
+    let committed = false;
 
     if (isOnLanding()) {
       landingStatus.textContent = "Decoding layout…";
       landingStatus.className = "landing-status";
+      landingProgress.classList.add("hidden");
+      landingProgressFill.style.width = "0%";
     } else {
       loadingPill.textContent = "Decoding layout…";
       loadingPill.classList.remove("hidden");
     }
 
+    const commitLayout = (initialNavMap) => {
+      committed = true;
+      activeRun = run;
+      selection = null;
+      activeSpatial = targetSpatial;
+      activeSummary = roomLabels.summarizeLayout(activeSpatial);
+
+      const revealedFromLanding = showWorkspace();
+      if (revealedFromLanding
+          && roomNamesModal.classList.contains("hidden")
+          && (!document.activeElement || !["INPUT", "TEXTAREA", "SELECT"].includes(document.activeElement.tagName))) {
+        canvas.focus({ preventScroll: true });
+      }
+      lastTooltipKey = null;
+      tooltipEl.classList.add("hidden");
+      renderer.setLayout(activeSpatial, activeSummary, initialNavMap);
+      refreshPanels(false, true);
+      if (!renderer.gl) {
+        showToast("WebGL2 is unavailable — 3D geometry cannot render.");
+      } else if (successToast) {
+        showToast(successToast);
+      }
+
+      if (updateHash) {
+        const params = new URLSearchParams();
+        params.set("lp", run.fullPath);
+        if (run.nodeId) params.set("node", run.nodeId);
+        history.replaceState(null, "", `#${params.toString()}`);
+      }
+    };
+
     try {
+      await ensureStoreReady();
+      if (!isCurrent()) return false;
+
+      // Start guaranteed-needed nav pack download in parallel with region level pool
+      store.prefetchNavForRun(run);
       const res = await store.resolveRun(run);
-      if (mySeq !== resolveSeq) return false;
+      if (!isCurrent()) return false;
 
       if (res.error) {
         if (isOnLanding()) {
@@ -467,45 +522,69 @@ async function bootstrap() {
         return false;
       }
 
-      activeRun = run;
-      selection = null;
-      activeSpatial = res.spatial;
-      targetSpatial = activeSpatial;
-      activeSummary = roomLabels.summarizeLayout(activeSpatial);
-
-      showWorkspace();
-      if (roomNamesModal.classList.contains("hidden")
-          && (!document.activeElement || !["INPUT", "TEXTAREA", "SELECT"].includes(document.activeElement.tagName))) {
-        canvas.focus({ preventScroll: true });
-      }
-      lastTooltipKey = null;
-      tooltipEl.classList.add("hidden");
-      renderer.setLayout(activeSpatial, activeSummary, new Map());
-      renderer.fitView(true);
-      refreshPanels();
-      if (!renderer.gl) {
-        showToast("WebGL2 is unavailable — 3D geometry cannot render.");
-      } else if (successToast) {
-        showToast(successToast);
+      targetSpatial = res.spatial;
+      const includeCaps = Boolean(renderer.options.caps);
+      const cachedNav = store.peekNavmeshesForSpatial(targetSpatial, { includeCaps });
+      if (cachedNav !== null) {
+        commitLayout(cachedNav);
+        return true;
       }
 
-      if (updateHash) {
-        const params = new URLSearchParams();
-        params.set("lp", run.fullPath);
-        if (run.nodeId) params.set("node", run.nodeId);
-        history.replaceState(null, "", `#${params.toString()}`);
+      if (isOnLanding()) {
+        landingStatus.textContent = "Loading 3D geometry…";
+        landingStatus.className = "landing-status";
+      } else {
+        loadingPill.textContent = "Loading 3D geometry…";
+        loadingPill.classList.remove("hidden");
       }
 
+      let latestNav = null;
+      let packErrNotified = false;
+      const navPromise = store.loadNavmeshesForSpatial(targetSpatial, {
+        includeCaps,
+        onProgress(partialNav) {
+          latestNav = partialNav;
+          if (committed && activeSpatial === targetSpatial) {
+            renderer.setNavmeshes(partialNav);
+          }
+        },
+        onPackError() {
+          if (!packErrNotified && (isCurrent() || activeSpatial === targetSpatial)) {
+            packErrNotified = true;
+            showToast("Some 3D geometry packs failed to load — showing simplified blocks");
+          }
+        },
+      });
+
+      const GRACE = Symbol("navGrace");
+      let graceTimer = null;
+      const raced = await Promise.race([
+        navPromise,
+        new Promise((resolve) => {
+          graceTimer = setTimeout(() => resolve(GRACE), NAV_GRACE_MS);
+        }),
+      ]);
+      clearTimeout(graceTimer);
+      if (!isCurrent()) return false;
+
+      if (raced !== GRACE) {
+        commitLayout(raced);
+        return true;
+      }
+
+      // Grace window elapsed (slow network or huge multi-pack): reveal workspace with boxes/partial nav
+      commitLayout(latestNav || new Map());
       loadingPill.textContent = "Loading 3D geometry…";
       loadingPill.classList.remove("hidden");
-      const navMap = await store.loadNavmeshesForSpatial(targetSpatial);
-      // Apply navmeshes as long as this layout is still the active displayed layout,
-      // even if a subsequent empty/failed file drop bumped resolveSeq in the meantime.
+
+      const finalNav = await navPromise;
       if (activeSpatial !== targetSpatial) return true;
-      renderer.setNavmeshes(navMap);
+      if (finalNav.size > 0 || (latestNav && latestNav.size > 0)) {
+        renderer.setNavmeshes(finalNav);
+      }
       return true;
     } catch (err) {
-      if (mySeq !== resolveSeq && (!targetSpatial || activeSpatial !== targetSpatial)) return false;
+      if (!isCurrent() && (!committed || activeSpatial !== targetSpatial)) return false;
       const msg = `Error: ${err.message || err}`;
       if (isOnLanding()) {
         landingStatus.textContent = msg;
@@ -516,7 +595,10 @@ async function bootstrap() {
       }
       return false;
     } finally {
-      if (mySeq === resolveSeq || (!activeScanAbort && targetSpatial && activeSpatial === targetSpatial)) {
+      if (pendingRunKey === runKey && isCurrent()) {
+        pendingRunKey = "";
+      }
+      if (isCurrent()) {
         loadingPill.classList.add("hidden");
       }
     }
@@ -524,6 +606,7 @@ async function bootstrap() {
 
   async function handleLogFile(file) {
     if (!file) return;
+    manualLoadInitiated = true;
     if (liveBridge.status !== "idle" || liveBridge.isProbing) {
       liveBridge.disconnect({ forget: liveBridge.status === "error" });
     }
@@ -706,7 +789,9 @@ async function bootstrap() {
     },
     async onMission({ lp, node }) {
       const cleanNode = node || "";
-      if (activeRun && activeRun.fullPath === lp && activeRun.nodeId === cleanNode) {
+      const key = `${lp}|${cleanNode}`;
+      if ((activeRun && activeRun.fullPath === lp && activeRun.nodeId === cleanNode)
+          || pendingRunKey === key) {
         return;
       }
       const parsed = extractLayoutEntry(lp);
@@ -722,8 +807,11 @@ async function bootstrap() {
 
   const loadManualDirectLp = () => {
     const raw = pasteLpInput.value;
-    if ((liveBridge.status !== "idle" || liveBridge.isProbing) && extractLayoutEntry(raw)) {
-      liveBridge.disconnect({ forget: liveBridge.status === "error" });
+    if (extractLayoutEntry(raw)) {
+      manualLoadInitiated = true;
+      if (liveBridge.status !== "idle" || liveBridge.isProbing) {
+        liveBridge.disconnect({ forget: liveBridge.status === "error" });
+      }
     }
     loadDirectLp(raw);
   };
@@ -752,8 +840,6 @@ async function bootstrap() {
   }
 
   // Global drag-and-drop (works on both Landing AND active Map workspace)
-  window.removeEventListener("dragover", earlyDragOver);
-  window.removeEventListener("drop", earlyDrop);
   let dragDepth = 0;
   const resetDragUi = () => {
     dragDepth = 0;
@@ -857,7 +943,43 @@ async function bootstrap() {
 
   bindToggle(chkClean, "clean");
   bindToggle(chkDoors, "doors");
-  bindToggle(chkCaps, "caps");
+  chkCaps.addEventListener("change", async () => {
+    const enabled = chkCaps.checked;
+    savePrefs({ caps: enabled });
+    if (!enabled || !activeSpatial) {
+      renderer.setOptions({ caps: enabled });
+      return;
+    }
+    const targetSpatial = activeSpatial;
+    const cachedFull = store.peekNavmeshesForSpatial(targetSpatial, { includeCaps: true });
+    if (cachedFull !== null) {
+      renderer.setOptions({ caps: true });
+      renderer.setNavmeshes(cachedFull);
+      return;
+    }
+    renderer.setOptions({ caps: true });
+    const myCapSeq = ++capLoadSeq;
+    const seqAtStart = resolveSeq;
+    loadingPill.textContent = "Loading cap geometry…";
+    loadingPill.classList.remove("hidden");
+    try {
+      const fullNav = await store.loadNavmeshesForSpatial(targetSpatial, {
+        includeCaps: true,
+        onPackError() {
+          if (activeSpatial === targetSpatial) {
+            showToast("Some cap geometry packs failed to load — showing simplified blocks");
+          }
+        },
+      });
+      if (activeSpatial === targetSpatial && chkCaps.checked) {
+        renderer.setNavmeshes(fullNav);
+      }
+    } finally {
+      if (myCapSeq === capLoadSeq && seqAtStart === resolveSeq) {
+        loadingPill.classList.add("hidden");
+      }
+    }
+  });
   bindToggle(chkExos, "exos");
 
   // Floating Settings, Help & Live popovers
@@ -1213,13 +1335,12 @@ async function bootstrap() {
   window.addEventListener("hashchange", () => {
     loadFromHash({ isBoot: false });
   });
-  if (pendingDropFile) {
-    const file = pendingDropFile;
-    pendingDropFile = null;
-    await handleLogFile(file);
-  } else {
-    const hasInitialLp = Boolean(parseHashParams(window.location.hash).lp);
-    await loadFromHash({ isBoot: true });
+  const hasInitialLp = Boolean(parseHashParams(window.location.hash).lp);
+  if (hasInitialLp) {
+    // Do not block Live Mode startup behind #lp navmesh download
+    loadFromHash({ isBoot: true });
+  }
+  if (!manualLoadInitiated) {
     if (bootLive) {
       liveBridge.connect({ port: bootLive.port, token: bootLive.token }, { persist: false, silentOnFail: false });
     } else {
@@ -1235,6 +1356,9 @@ async function bootstrap() {
         }
       }
     }
+  } else {
+    const avail = bootLive || loadLiveSession();
+    if (avail && !liveBridge.isActive) liveBridge.setAvailableCreds(avail);
   }
 }
 
