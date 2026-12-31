@@ -7,6 +7,13 @@ import { StaticMapStore } from "./data-store.js";
 import { RoomLabelStore, normalizeHexColor } from "./room-labels.js";
 import { extractLayoutEntry, parseLogFile } from "./log-parser.js";
 import {
+  LiveBridge,
+  getLiveTabMode,
+  loadLiveSession,
+  parseLiveFragment,
+  saveLiveSession,
+} from "./live-bridge.js";
+import {
   applyCategoryColors,
   DEFAULT_CAMERA_SETTINGS,
   DEFAULT_CATEGORY_COLORS,
@@ -43,6 +50,14 @@ function savePrefs(patch) {
 }
 
 async function bootstrap() {
+  // Strip #live=<port>.<token> from the address bar immediately before async init
+  const bootLive = parseLiveFragment(window.location.hash);
+  if (bootLive) {
+    saveLiveSession({ port: bootLive.port, token: bootLive.token });
+    const cleanUrl = bootLive.cleanedHash || (window.location.pathname + window.location.search);
+    history.replaceState(null, "", cleanUrl);
+  }
+
   // Prevent accidental browser file-open navigation if a user drops an EE.log while data initializes
   let pendingDropFile = null;
   const earlyDragOver = (e) => {
@@ -81,6 +96,10 @@ async function bootstrap() {
   const btnLoadLp = document.getElementById("btnLoadLp");
   const btnCopyLogPath = document.getElementById("btnCopyLogPath");
   const copyLogPathLabel = document.getElementById("copyLogPathLabel");
+  const landingLiveBar = document.getElementById("landingLiveBar");
+  const landingLiveDot = document.getElementById("landingLiveDot");
+  const landingLiveText = document.getElementById("landingLiveText");
+  const btnLandingLive = document.getElementById("btnLandingLive");
 
   const dropOverlay = document.getElementById("dropOverlay");
   const stageEl = document.querySelector(".stage");
@@ -95,6 +114,25 @@ async function bootstrap() {
   const roomEditorPopEl = document.getElementById("roomEditorPop");
 
   const btnOpenLog = document.getElementById("btnOpenLog");
+  const btnLive = document.getElementById("btnLive");
+  const topbarLiveDot = document.getElementById("topbarLiveDot");
+  const livePop = document.getElementById("livePop");
+  const btnCloseLive = document.getElementById("btnCloseLive");
+  const liveIdleView = document.getElementById("liveIdleView");
+  const liveActiveView = document.getElementById("liveActiveView");
+  const liveErrorBanner = document.getElementById("liveErrorBanner");
+  const liveErrorText = document.getElementById("liveErrorText");
+  const btnLiveRetry = document.getElementById("btnLiveRetry");
+  const btnLiveDismiss = document.getElementById("btnLiveDismiss");
+  const liveReconnectBar = document.getElementById("liveReconnectBar");
+  const liveReconnectSub = document.getElementById("liveReconnectSub");
+  const btnLiveReconnect = document.getElementById("btnLiveReconnect");
+  const liveCardDot = document.getElementById("liveCardDot");
+  const liveStatusHeadline = document.getElementById("liveStatusHeadline");
+  const liveStatusSub = document.getElementById("liveStatusSub");
+  const liveUpdateBanner = document.getElementById("liveUpdateBanner");
+  const liveUpdateText = document.getElementById("liveUpdateText");
+  const btnLiveDisconnect = document.getElementById("btnLiveDisconnect");
   const btnShareLink = document.getElementById("btnShareLink");
   const shareLinkLabel = document.getElementById("shareLinkLabel");
   const btnTopView = document.getElementById("btnTopView");
@@ -163,6 +201,10 @@ async function bootstrap() {
   }
 
   function showWorkspace() {
+    if (livePop && livePop.classList.contains("live-pop-centered")) {
+      livePop.classList.add("hidden");
+      livePop.classList.remove("live-pop-centered");
+    }
     landingView.classList.add("hidden");
     appShell.classList.remove("hidden");
     syncTopbarHeight();
@@ -430,7 +472,10 @@ async function bootstrap() {
       activeSummary = roomLabels.summarizeLayout(activeSpatial);
 
       showWorkspace();
-      canvas.focus({ preventScroll: true });
+      if (roomNamesModal.classList.contains("hidden")
+          && (!document.activeElement || !["INPUT", "TEXTAREA", "SELECT"].includes(document.activeElement.tagName))) {
+        canvas.focus({ preventScroll: true });
+      }
       renderer.setLayout(activeSpatial, activeSummary, new Map());
       renderer.fitView(true);
       refreshPanels();
@@ -475,6 +520,9 @@ async function bootstrap() {
 
   async function handleLogFile(file) {
     if (!file) return;
+    if (liveBridge.status !== "idle") {
+      liveBridge.disconnect({ forget: liveBridge.status === "error" });
+    }
     cancelActiveScan();
     const mySeq = ++resolveSeq;
     const scanAbort = new AbortController();
@@ -582,9 +630,102 @@ async function bootstrap() {
     if (file) handleLogFile(file);
   });
 
-  btnLoadLp.addEventListener("click", () => loadDirectLp(pasteLpInput.value));
+  function renderLiveUi(state) {
+    const status = state.status;
+    if (topbarLiveDot) topbarLiveDot.dataset.status = status;
+    if (landingLiveDot) landingLiveDot.dataset.status = status;
+    if (liveCardDot) liveCardDot.dataset.status = status;
+    if (btnLive) btnLive.dataset.liveStatus = status;
+    if (landingLiveBar) landingLiveBar.dataset.liveStatus = status;
+
+    if (landingLiveText && btnLandingLive) {
+      if (status === "connected") {
+        landingLiveText.textContent = `Live · ${state.detail || "Watching EE.log"}`;
+        btnLandingLive.textContent = "Manage";
+      } else if (status === "connecting" || status === "reconnecting") {
+        landingLiveText.textContent = `Live · ${state.detail || "Connecting…"}`;
+        btnLandingLive.textContent = "Status";
+      } else if (status === "error") {
+        landingLiveText.textContent = state.detail || "Live connection failed";
+        btnLandingLive.textContent = "Live Mode";
+      } else {
+        landingLiveText.textContent = "Auto-update maps live from EE.log";
+        btnLandingLive.textContent = "Live Mode";
+      }
+    }
+
+    const active = status === "connecting" || status === "connected" || status === "reconnecting";
+    liveIdleView?.classList.toggle("hidden", active);
+    liveActiveView?.classList.toggle("hidden", !active);
+
+    if (active) {
+      if (liveStatusHeadline) {
+        if (status === "connected") {
+          liveStatusHeadline.textContent = `Live · ${state.detail || "Watching EE.log"}`;
+        } else if (status === "reconnecting") {
+          liveStatusHeadline.textContent = "Live · Reconnecting…";
+        } else {
+          liveStatusHeadline.textContent = "Live · Connecting…";
+        }
+      }
+      if (liveStatusSub) {
+        const verStr = state.watcherVersion ? ` · watcher v${state.watcherVersion}` : "";
+        liveStatusSub.textContent = state.port ? `127.0.0.1:${state.port}${verStr}` : "127.0.0.1";
+      }
+      if (liveUpdateBanner && liveUpdateText) {
+        liveUpdateBanner.classList.toggle("hidden", !state.updateAvailable);
+        if (state.updateAvailable) {
+          liveUpdateText.textContent = `Update available (watcher v${state.latestVersion})`;
+        }
+      }
+    } else {
+      if (liveErrorBanner && liveErrorText && btnLiveRetry) {
+        const hasErr = status === "error" && Boolean(state.detail);
+        liveErrorBanner.classList.toggle("hidden", !hasErr);
+        liveErrorText.textContent = hasErr ? state.detail : "";
+        btnLiveRetry.classList.toggle("hidden", !(hasErr && state.port));
+      }
+      if (liveReconnectBar && liveReconnectSub) {
+        liveReconnectBar.classList.toggle("hidden", !state.canReconnect);
+        if (state.canReconnect && state.lastPort) {
+          liveReconnectSub.textContent = `127.0.0.1:${state.lastPort}`;
+        }
+      }
+    }
+  }
+
+  const liveBridge = new LiveBridge({
+    onStatus(state) {
+      renderLiveUi(state);
+    },
+    async onMission({ lp, node }) {
+      const cleanNode = node || "";
+      if (activeRun && activeRun.fullPath === lp && activeRun.nodeId === cleanNode) {
+        return;
+      }
+      lastTooltipKey = null;
+      tooltipEl.classList.add("hidden");
+      const parsed = extractLayoutEntry(lp);
+      if (!parsed) return;
+      const wasInWorkspace = landingView.classList.contains("hidden");
+      await loadRun(
+        { id: 1, nodeId: cleanNode, ...parsed, logTimeSec: null },
+        { updateHash: true, successToast: wasInWorkspace ? "Live layout updated" : "" }
+      );
+    },
+  });
+  renderLiveUi(liveBridge.getState());
+
+  const loadManualDirectLp = () => {
+    const raw = pasteLpInput.value;
+    if (liveBridge.status !== "idle" && extractLayoutEntry(raw)) {
+      liveBridge.disconnect({ forget: liveBridge.status === "error" });
+    }
+    loadDirectLp(raw);
+  };
+  btnLoadLp.addEventListener("click", loadManualDirectLp);
   pasteLpInput.addEventListener("keydown", (e) => {
-    if (e.key === "Enter") loadDirectLp(pasteLpInput.value);
+    if (e.key === "Enter") loadManualDirectLp();
   });
 
   if (btnCopyLogPath && copyLogPathLabel) {
@@ -715,7 +856,24 @@ async function bootstrap() {
   bindToggle(chkCaps, "caps");
   bindToggle(chkExos, "exos");
 
-  // Floating Settings & Help popovers
+  // Floating Settings, Help & Live popovers
+  const closeLivePop = () => {
+    if (livePop && !livePop.classList.contains("hidden")) {
+      livePop.classList.add("hidden");
+      livePop.classList.remove("live-pop-centered");
+      btnLive?.classList.remove("active");
+    }
+  };
+
+  const openLivePop = (centered = false) => {
+    closeSettingsPop();
+    closeHelpPop();
+    if (!livePop) return;
+    livePop.classList.toggle("live-pop-centered", centered);
+    livePop.classList.remove("hidden");
+    if (!centered) btnLive?.classList.add("active");
+  };
+
   const closeSettingsPop = () => {
     if (!settingsPop.classList.contains("hidden")) {
       settingsPop.classList.add("hidden");
@@ -731,10 +889,37 @@ async function bootstrap() {
     }
   };
 
+  btnLive?.addEventListener("click", (e) => {
+    e.stopPropagation();
+    if (livePop.classList.contains("hidden")) {
+      openLivePop(false);
+    } else {
+      closeLivePop();
+    }
+  });
+  btnLandingLive?.addEventListener("click", (e) => {
+    e.stopPropagation();
+    if (livePop.classList.contains("hidden")) {
+      openLivePop(true);
+    } else {
+      closeLivePop();
+    }
+  });
+  btnCloseLive?.addEventListener("click", () => closeLivePop());
+
+  btnLiveRetry?.addEventListener("click", () => liveBridge.retry());
+  btnLiveDismiss?.addEventListener("click", () => liveBridge.disconnect({ forget: true }));
+  btnLiveReconnect?.addEventListener("click", () => liveBridge.reconnect());
+  btnLiveDisconnect?.addEventListener("click", () => {
+    liveBridge.disconnect();
+    showToast("Disconnected from Live Mode");
+  });
+
   btnSettings.addEventListener("click", (e) => {
     e.stopPropagation();
     const willOpen = settingsPop.classList.contains("hidden");
     closeHelpPop();
+    closeLivePop();
     if (willOpen) {
       settingsPop.classList.remove("hidden");
       btnSettings.classList.add("active");
@@ -748,6 +933,7 @@ async function bootstrap() {
     e.stopPropagation();
     const willOpen = helpPop.classList.contains("hidden");
     closeSettingsPop();
+    closeLivePop();
     if (willOpen) {
       helpPop.classList.remove("hidden");
       btnHelp.classList.add("active");
@@ -759,6 +945,13 @@ async function bootstrap() {
 
   document.addEventListener("click", (e) => {
     const path = typeof e.composedPath === "function" ? e.composedPath() : [];
+    if (livePop && !livePop.classList.contains("hidden")
+        && !livePop.contains(e.target)
+        && !path.includes(livePop)
+        && !btnLive?.contains(e.target)
+        && !btnLandingLive?.contains(e.target)) {
+      closeLivePop();
+    }
     if (!helpPop.classList.contains("hidden")
         && !helpPop.contains(e.target)
         && !path.includes(helpPop)
@@ -782,6 +975,7 @@ async function bootstrap() {
   function openRoomNamesModal() {
     closeSettingsPop();
     closeHelpPop();
+    closeLivePop();
     updateRoomNamesModalSummary();
     roomNamesModal.classList.remove("hidden");
     if ("inert" in appShell) appShell.inert = true;
@@ -853,10 +1047,14 @@ async function bootstrap() {
   };
 
   window.addEventListener("keydown", (e) => {
-    if (landingView && !landingView.classList.contains("hidden")) return;
     if (e.ctrlKey || e.metaKey) return;
 
     const k = e.key.toLowerCase();
+
+    if (landingView && !landingView.classList.contains("hidden")) {
+      if (k === "escape") closeLivePop();
+      return;
+    }
 
     // Always let Escape close open modal/popovers even when focus is inside a settings input
     if (k === "escape") {
@@ -865,6 +1063,7 @@ async function bootstrap() {
         return;
       }
       closeColorPicker();
+      closeLivePop();
       closeSettingsPop();
       closeHelpPop();
       selection = null;
@@ -986,24 +1185,51 @@ async function bootstrap() {
   }
 
   // Load shared layouts from URL hash on boot and on same-tab hash changes (#lp=...&node=...)
-  async function loadFromHash() {
+  async function loadFromHash({ isBoot = false } = {}) {
+    if (window.location.hash.length <= 1) return;
+    const liveFromHash = parseLiveFragment(window.location.hash);
+    if (liveFromHash) {
+      saveLiveSession({ port: liveFromHash.port, token: liveFromHash.token });
+      const cleanUrl = liveFromHash.cleanedHash || (window.location.pathname + window.location.search);
+      history.replaceState(null, "", cleanUrl);
+      liveBridge.connect({ port: liveFromHash.port, token: liveFromHash.token }, { persist: false });
+    }
     if (window.location.hash.length <= 1) return;
     const params = parseHashParams(window.location.hash);
     const lp = params.lp || "";
     const node = params.node || "";
     if (lp && (!activeRun || activeRun.fullPath !== lp || activeRun.nodeId !== node)) {
+      if (!isBoot && !liveFromHash && liveBridge.status !== "idle") {
+        liveBridge.disconnect({ forget: liveBridge.status === "error" });
+      }
       await loadDirectLp(lp, node, false);
     }
   }
   window.addEventListener("hashchange", () => {
-    loadFromHash();
+    loadFromHash({ isBoot: false });
   });
   if (pendingDropFile) {
     const file = pendingDropFile;
     pendingDropFile = null;
     await handleLogFile(file);
   } else {
-    await loadFromHash();
+    const hasInitialLp = Boolean(parseHashParams(window.location.hash).lp);
+    await loadFromHash({ isBoot: true });
+    if (bootLive) {
+      liveBridge.connect({ port: bootLive.port, token: bootLive.token }, { persist: false, silentOnFail: false });
+    } else {
+      const savedLive = loadLiveSession();
+      const tabMode = getLiveTabMode();
+      if (savedLive && !liveBridge.isActive) {
+        if (tabMode === "live" || (!hasInitialLp && tabMode !== "paused")) {
+          // Silently probe background watcher across new tabs / bookmarks / F5 reloads
+          liveBridge.connect(savedLive, { persist: false, silentOnFail: true });
+        } else {
+          // Paused tab or new tab opened from a friend's #lp= share link: keep 1-click Reconnect
+          liveBridge.setAvailableCreds(savedLive);
+        }
+      }
+    }
   }
 }
 

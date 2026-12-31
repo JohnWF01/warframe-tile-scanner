@@ -1,0 +1,276 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+
+import {
+  LATEST_WATCHER_VERSION,
+  LiveBridge,
+  clearLiveSession,
+  getLiveTabMode,
+  loadLiveSession,
+  normalizeLiveNodeId,
+  parseConnectInput,
+  parseLiveFragment,
+  saveLiveSession,
+  validateLivePayload,
+} from "../src/live-bridge.js";
+
+function createFakeStorage() {
+  const map = new Map();
+  return {
+    getItem: (k) => (map.has(k) ? map.get(k) : null),
+    setItem: (k, v) => map.set(k, String(v)),
+    removeItem: (k) => map.delete(k),
+  };
+}
+
+test("parseLiveFragment extracts credentials, strips live= while preserving lp=, and rejects iframes", () => {
+  const tok = "AbCdEfGh12345678_-xy";
+  const simple = parseLiveFragment(`#live=54321.${tok}`, { isFramed: false });
+  assert.deepEqual(simple, { port: 54321, token: tok, cleanedHash: "" });
+
+  const withLp = parseLiveFragment(
+    `#lp=%2FLotus%2FLevels%2FProc%2FZariman%2FZarimanDirectionalSurvival%2FABC.lp&live=54321.${tok}&node=SolNode232`,
+    { isFramed: false }
+  );
+  assert.deepEqual(withLp, {
+    port: 54321,
+    token: tok,
+    cleanedHash: "#lp=%2FLotus%2FLevels%2FProc%2FZariman%2FZarimanDirectionalSurvival%2FABC.lp&node=SolNode232",
+  });
+
+  // Framing blocked
+  assert.equal(parseLiveFragment(`#live=54321.${tok}`, { isFramed: true }), null);
+
+  // Bad ports & tokens rejected
+  assert.equal(parseLiveFragment(`#live=80.${tok}`, { isFramed: false }), null);
+  assert.equal(parseLiveFragment(`#live=1023.${tok}`, { isFramed: false }), null);
+  assert.equal(parseLiveFragment(`#live=65536.${tok}`, { isFramed: false }), null);
+  assert.equal(parseLiveFragment("#live=54321.tooshort", { isFramed: false }), null);
+  assert.equal(parseLiveFragment("#live=54321.bad$token$chars$12345", { isFramed: false }), null);
+});
+
+test("parseConnectInput accepts full URLs, #live= fragments, and bare port.token pairs", () => {
+  const tok = "Token_1234567890abcd";
+  assert.deepEqual(
+    parseConnectInput(`https://johnwf01.github.io/warframe-tile-scanner/#live=49152.${tok}`),
+    { port: 49152, token: tok }
+  );
+  assert.deepEqual(parseConnectInput(`#live=49152.${tok}`), { port: 49152, token: tok });
+  assert.deepEqual(parseConnectInput(`live=49152.${tok}`), { port: 49152, token: tok });
+  assert.deepEqual(parseConnectInput(`49152.${tok}`), { port: 49152, token: tok });
+
+  assert.equal(parseConnectInput("http://evil.com/"), null);
+  assert.equal(parseConnectInput("80." + tok), null);
+  assert.equal(parseConnectInput(""), null);
+});
+
+test("validateLivePayload & normalizeLiveNodeId strictly validate untrusted bridge data", () => {
+  assert.equal(normalizeLiveNodeId("SolNode177_EliteAlert"), "SolNode177");
+  assert.equal(normalizeLiveNodeId("ClanNode2_Alert"), "ClanNode2");
+  assert.equal(normalizeLiveNodeId("SettlementNode12"), "SettlementNode12");
+  assert.equal(normalizeLiveNodeId("__proto__"), "");
+  assert.equal(normalizeLiveNodeId("constructor"), "");
+  assert.equal(normalizeLiveNodeId("UnknownPrefix12"), "");
+
+  const ok = validateLivePayload({
+    v: 1,
+    seq: 3,
+    lp: "/Lotus/Levels/Proc/Zariman/ZarimanDirectionalSurvival/ABC+123-def.lp",
+    node: "SolNode232_Hard",
+  });
+  assert.deepEqual(ok, {
+    v: 1,
+    seq: 3,
+    lp: "/Lotus/Levels/Proc/Zariman/ZarimanDirectionalSurvival/ABC+123-def.lp",
+    node: "SolNode232",
+  });
+
+  // Null lp/node allowed (watcher waiting for first mission)
+  assert.deepEqual(validateLivePayload({ v: 1, seq: 0, lp: null, node: null }), {
+    v: 1,
+    seq: 0,
+    lp: null,
+    node: "",
+  });
+
+  // Malicious / malformed payloads rejected
+  assert.equal(validateLivePayload(null), null);
+  assert.equal(validateLivePayload({ seq: -1, lp: null, node: null }), null);
+  assert.equal(
+    validateLivePayload({ seq: 1, lp: "/Lotus/Levels/Proc/PlayerShip/Liset/Orbiter.lp", node: null }),
+    null
+  );
+  assert.equal(
+    validateLivePayload({ seq: 1, lp: "/Lotus/Levels/Proc/Zariman/../Evil/Code1234.lp", node: null }),
+    null
+  );
+  assert.equal(
+    validateLivePayload({ seq: 1, lp: "/Lotus/Levels/Proc/Zariman//Mission/Code1234.lp", node: null }),
+    null
+  );
+  assert.equal(
+    validateLivePayload({ seq: 1, lp: "/Lotus/Levels/Proc/Zariman/Mission/Code<x>.lp", node: null }),
+    null
+  );
+  assert.equal(
+    validateLivePayload({ seq: 1, lp: null, node: "SolNode232;bad" }),
+    null
+  );
+});
+
+test("sessionStorage helpers persist, validate, and clear live credentials safely", () => {
+  const storage = createFakeStorage();
+  const creds = { port: 51234, token: "ValidToken_1234567890" };
+  assert.equal(saveLiveSession(creds, storage), true);
+  assert.deepEqual(loadLiveSession(storage), creds);
+
+  clearLiveSession(storage);
+  assert.equal(loadLiveSession(storage), null);
+
+  // Corrupted storage does not throw
+  storage.setItem("wfts.live.v1", "{bad json");
+  assert.equal(loadLiveSession(storage), null);
+});
+
+test("LiveBridge handles missions, 401 expiry, and clean disconnect via AbortController", async () => {
+  const storage = createFakeStorage();
+  const statuses = [];
+  const missions = [];
+  let callCount = 0;
+
+  const fakeFetch = async (url, init) => {
+    callCount++;
+    assert.equal(init.headers["X-Live-Token"], "BridgeToken_12345678");
+    if (callCount === 1) {
+      assert.ok(url.endsWith("/state?after=-1"));
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({
+          v: LATEST_WATCHER_VERSION,
+          seq: 1,
+          lp: "/Lotus/Levels/Proc/Zariman/ZarimanDirectionalSurvival/Code1234.lp",
+          node: "SolNode232_Hard",
+        }),
+      };
+    }
+    // Second call returns 401 to verify session expiry cleanup
+    assert.ok(url.endsWith("/state?after=1"));
+    return { ok: false, status: 401, json: async () => ({}) };
+  };
+
+  const bridge = new LiveBridge({
+    onStatus: (s) => statuses.push({ ...s }),
+    onMission: (m) => missions.push({ ...m }),
+    fetchImpl: fakeFetch,
+    storage,
+  });
+
+  bridge.connect({ port: 55000, token: "BridgeToken_12345678" });
+  await new Promise((r) => setTimeout(r, 300));
+
+  assert.equal(missions.length, 1);
+  assert.deepEqual(missions[0], {
+    lp: "/Lotus/Levels/Proc/Zariman/ZarimanDirectionalSurvival/Code1234.lp",
+    node: "SolNode232",
+    seq: 1,
+  });
+  assert.equal(statuses[statuses.length - 1].status, "error");
+  assert.match(statuses[statuses.length - 1].detail, /Session expired/i);
+  assert.equal(loadLiveSession(storage), null);
+
+  bridge.disconnect();
+  assert.equal(bridge.status, "idle");
+});
+
+test("LiveBridge enters error on unreachable dead session and forget clears storage", async () => {
+  const storage = createFakeStorage();
+  const tabStorage = createFakeStorage();
+  const deadCreds = { port: 59999, token: "DeadToken_1234567890" };
+  saveLiveSession(deadCreds, storage);
+
+  const bridge = new LiveBridge({
+    fetchImpl: async () => {
+      throw new TypeError("Failed to fetch");
+    },
+    storage,
+    tabStorage,
+  });
+
+  bridge.connect(deadCreds, { persist: false, silentOnFail: false });
+  await new Promise((r) => setTimeout(r, 30));
+
+  assert.equal(bridge.status, "error");
+  assert.equal(bridge.isActive, false);
+  assert.equal(bridge.port, 59999);
+  assert.deepEqual(loadLiveSession(storage), deadCreds);
+
+  // Dismiss clears localStorage + tab state
+  bridge.disconnect({ forget: true });
+  assert.equal(bridge.status, "idle");
+  assert.equal(bridge.port, null);
+  assert.equal(bridge.canReconnect, false);
+  assert.equal(loadLiveSession(storage), null);
+  assert.equal(getLiveTabMode(tabStorage), null);
+});
+
+test("LiveBridge silent background probe forgets dead watcher without error and preserves reconnect on manual pause", async () => {
+  const storage = createFakeStorage();
+  const tabStorage = createFakeStorage();
+  const stale = { port: 59998, token: "StaleToken_123456789" };
+  saveLiveSession(stale, storage);
+
+  // Silent probe when watcher is stopped: quietly resets to idle and clears stale localStorage
+  const silentBridge = new LiveBridge({
+    fetchImpl: async () => {
+      throw new TypeError("Failed to fetch");
+    },
+    storage,
+    tabStorage,
+  });
+  silentBridge.connect(stale, { persist: false, silentOnFail: true });
+  await new Promise((r) => setTimeout(r, 30));
+  assert.equal(silentBridge.status, "idle");
+  assert.equal(silentBridge.canReconnect, false);
+  assert.equal(loadLiveSession(storage), null);
+
+  // Active watcher: manual disconnect marks tab paused while keeping localStorage creds for 1-click Reconnect
+  let calls = 0;
+  const bridge = new LiveBridge({
+    fetchImpl: async () => {
+      calls++;
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({
+          v: LATEST_WATCHER_VERSION,
+          seq: calls,
+          lp: "/Lotus/Levels/Proc/Zariman/ZarimanDirectionalSurvival/Code1234.lp",
+          node: "SolNode232",
+        }),
+      };
+    },
+    storage,
+    tabStorage,
+  });
+
+  bridge.connect({ port: 55111, token: "ReconnToken_12345678" });
+  await new Promise((r) => setTimeout(r, 30));
+  assert.equal(bridge.status, "connected");
+  assert.equal(getLiveTabMode(tabStorage), "live");
+
+  bridge.disconnect();
+  assert.equal(bridge.status, "idle");
+  assert.equal(getLiveTabMode(tabStorage), "paused");
+  assert.deepEqual(loadLiveSession(storage), { port: 55111, token: "ReconnToken_12345678" });
+  assert.equal(bridge.canReconnect, true);
+
+  assert.equal(bridge.reconnect(), true);
+  await new Promise((r) => setTimeout(r, 30));
+  assert.equal(bridge.status, "connected");
+  assert.equal(getLiveTabMode(tabStorage), "live");
+
+  bridge.disconnect({ forget: true });
+  assert.equal(bridge.canReconnect, false);
+  assert.equal(loadLiveSession(storage), null);
+});
