@@ -1092,7 +1092,7 @@ export class MapCanvasRenderer {
     this.options = {
       clean: true,
       doors: true,
-      caps: true,
+      caps: false,
       exos: true,
       labelMode: "named", // "named" | "all" | "off"
     };

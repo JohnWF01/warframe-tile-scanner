@@ -556,3 +556,92 @@ test("computeMainPath finds nearest reachable extraction and decodeLpCode retrie
   assert.ok(!rescueDec.error, rescueDec.error);
   assert.equal(rescueDec.layout.rooms.length, 16);
 });
+
+test("parseLogFile latestOnly reverse scan matches full scan across tiny chunk boundaries, duplicates, Orbiter resets, and aborts", async () => {
+  const sameRun = (a, b) => {
+    assert.equal(a?.nodeId, b?.nodeId);
+    assert.equal(a?.fullPath, b?.fullPath);
+    assert.equal(a?.levelPath, b?.levelPath);
+    assert.equal(a?.region, b?.region);
+    assert.equal(a?.mission, b?.mission);
+    assert.equal(a?.code, b?.code);
+    assert.equal(a?.logTimeSec, b?.logTimeSec);
+  };
+
+  const cases = [
+    // Normal launch + duplicate .lp (must preserve first timestamp of the duplicate)
+    [
+      "\uFEFF10.100 Sys [Info]: launching level for SolNode232 (/Lotus/Levels/Proc/Zariman/ZarimanDirectionalSurvival)",
+      "11.200 Sys [Info]: /Lotus/Levels/Proc/Zariman/ZarimanDirectionalSurvival/CodeOne1234.lp",
+      "11.900 Sys [Info]: /Lotus/Levels/Proc/Zariman/ZarimanDirectionalSurvival/CodeOne1234.lp",
+    ].join("\r\n"),
+    // Orbiter reset between launch and subsequent .lp
+    [
+      "10.000 Sys [Info]: launching level for SolNode232 (/Lotus/Levels/Proc/Zariman/ZarimanDirectionalSurvival)",
+      "11.000 Sys [Info]: /Lotus/Levels/Proc/PlayerShip/Liset/Orbiter1234.lp",
+      "12.000 Sys [Info]: /Lotus/Levels/Proc/Zariman/ZarimanDirectionalSurvival/AfterOrbiter1234.lp",
+    ].join("\n"),
+    // Mismatched launch levelPath before latest .lp
+    [
+      "10.000 Sys [Info]: launching level for SolNode100 (/Lotus/Levels/Proc/Grineer/GrineerGalleonSurvival)",
+      "11.000 Sys [Info]: /Lotus/Levels/Proc/Zariman/ZarimanDirectionalSurvival/Mismatch1234.lp",
+    ].join("\n"),
+    // Intervening different procedural level clears earlier active node
+    [
+      "10.000 Sys [Info]: launching level for SolNode232 (/Lotus/Levels/Proc/Zariman/ZarimanDirectionalSurvival)",
+      "11.000 Sys [Info]: /Lotus/Levels/Proc/Zariman/ZarimanDirectionalSurvival/First1234.lp",
+      "12.000 Sys [Info]: /Lotus/Levels/Proc/Orokin/OrokinTowerDefense/Other1234.lp",
+      "13.000 Sys [Info]: /Lotus/Levels/Proc/Zariman/ZarimanDirectionalSurvival/Second1234.lp",
+    ].join("\n"),
+    // Oversized line (>65536 chars) followed by valid mission
+    [
+      "0.001 Sys [Info]: " + "X".repeat(70000),
+      "20.000 Sys [Info]: launching level for SolNode177_EliteAlert (/Lotus/Levels/Proc/Corpus/CorpusShipCapture)",
+      "21.500 Sys [Info]: /Lotus/Levels/Proc/Corpus/CorpusShipCapture/ValidAfterHugeLine.lp",
+    ].join("\n"),
+    // No runs at all (lineCount must still match exactly)
+    "line1\nline2\nline3",
+    // Exact MAX_LINE_CHARS (65536) with double-CR (\r\r\n) must be skipped consistently (length 65537 > 65536)
+    [
+      "10.000 Sys [Info]: launching level for SolNode232 (/Lotus/Levels/Proc/Zariman/ZarimanDirectionalSurvival)" + " ".repeat(65536 - 105) + "\r\r",
+      "11.000 Sys [Info]: /Lotus/Levels/Proc/Zariman/ZarimanDirectionalSurvival/DoubleCrCheck.lp",
+    ].join("\n"),
+    // BOM-only file
+    "\uFEFF",
+    // Empty file
+    "",
+  ];
+
+  for (const sample of cases) {
+    const truth = parseLogText(sample);
+    const expectedLast = truth.runs.length > 0 ? truth.runs[truth.runs.length - 1] : null;
+    const blob = new Blob([sample]);
+    for (const chunkBytes of [29, 128, 4096]) {
+      const fwd = await parseLogFile(blob, null, { chunkBytes });
+      assert.deepEqual(fwd.runs, truth.runs);
+      assert.equal(fwd.lineCount, truth.lineCount);
+
+      const rev = await parseLogFile(blob, null, { latestOnly: true, chunkBytes });
+      const actualLast = rev.runs.length > 0 ? rev.runs[0] : null;
+      sameRun(actualLast, expectedLast);
+      if (truth.runs.length === 0) {
+        assert.equal(rev.lineCount, truth.lineCount);
+      }
+    }
+  }
+
+  // AbortSignal cancels scanning cleanly
+  const bigFiller = new Blob(["filler line without markers\n".repeat(4000)]);
+  const ac = new AbortController();
+  ac.abort();
+  await assert.rejects(
+    () => parseLogFile(bigFiller, null, { latestOnly: true, signal: ac.signal }),
+    (err) => err?.name === "AbortError"
+  );
+
+  const acMid = new AbortController();
+  await assert.rejects(
+    () => parseLogFile(bigFiller, () => acMid.abort(), { latestOnly: true, chunkBytes: 1024, signal: acMid.signal }),
+    (err) => err?.name === "AbortError"
+  );
+});

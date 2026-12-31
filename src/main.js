@@ -131,6 +131,21 @@ async function bootstrap() {
   let selection = null; // { kind: "room" | "cap", idx: number } | null
   let toastTimer = null;
   let resolveSeq = 0;
+  let activeScanAbort = null;
+
+  function cancelActiveScan() {
+    if (activeScanAbort) {
+      activeScanAbort.abort();
+      activeScanAbort = null;
+    }
+  }
+
+  function formatFileSize(bytes) {
+    if (bytes >= 1024 * 1024 * 1024) {
+      return `${(bytes / (1024 * 1024 * 1024)).toFixed(2)} GB`;
+    }
+    return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+  }
 
   function showToast(msg) {
     toastEl.textContent = msg;
@@ -380,6 +395,7 @@ async function bootstrap() {
 
   async function loadRun(run, { updateHash = true, successToast = "", mySeq = ++resolveSeq } = {}) {
     if (!run) return false;
+    cancelActiveScan();
     const isOnLanding = () => !landingView.classList.contains("hidden");
     let targetSpatial = null;
 
@@ -451,7 +467,7 @@ async function bootstrap() {
       }
       return false;
     } finally {
-      if (mySeq === resolveSeq || (targetSpatial && activeSpatial === targetSpatial)) {
+      if (mySeq === resolveSeq || (!activeScanAbort && targetSpatial && activeSpatial === targetSpatial)) {
         loadingPill.classList.add("hidden");
       }
     }
@@ -459,11 +475,14 @@ async function bootstrap() {
 
   async function handleLogFile(file) {
     if (!file) return;
+    cancelActiveScan();
     const mySeq = ++resolveSeq;
+    const scanAbort = new AbortController();
+    activeScanAbort = scanAbort;
     const isOnLanding = () => !landingView.classList.contains("hidden");
 
     if (isOnLanding()) {
-      landingStatus.textContent = `Scanning ${file.name} (${(file.size / 1024 / 1024).toFixed(1)} MB)…`;
+      landingStatus.textContent = `Scanning ${file.name} (${formatFileSize(file.size)})…`;
       landingStatus.className = "landing-status";
       landingProgress.classList.remove("hidden");
       landingProgressFill.style.width = "0%";
@@ -474,10 +493,14 @@ async function bootstrap() {
 
     try {
       const { runs: parsedRuns, lineCount } = await parseLogFile(file, (pct) => {
-        if (mySeq === resolveSeq && isOnLanding()) {
+        if (mySeq !== resolveSeq) return;
+        if (isOnLanding()) {
           landingProgressFill.style.width = `${pct}%`;
+        } else {
+          loadingPill.textContent = `Scanning ${file.name} (${pct}%)…`;
         }
-      });
+      }, { latestOnly: true, signal: scanAbort.signal });
+      if (activeScanAbort === scanAbort) activeScanAbort = null;
       if (mySeq !== resolveSeq) return;
 
       if (parsedRuns.length === 0) {
@@ -500,7 +523,8 @@ async function bootstrap() {
         mySeq,
       });
     } catch (err) {
-      if (mySeq !== resolveSeq) return;
+      if (activeScanAbort === scanAbort) activeScanAbort = null;
+      if (err?.name === "AbortError" || mySeq !== resolveSeq) return;
       const msg = `Could not read ${file.name}: ${err.message || err}`;
       if (isOnLanding()) {
         landingStatus.textContent = msg;
@@ -518,6 +542,9 @@ async function bootstrap() {
     if (!parsed) {
       const onLanding = !landingView.classList.contains("hidden");
       if (onLanding) {
+        cancelActiveScan();
+        resolveSeq++;
+        landingProgress.classList.add("hidden");
         landingStatus.textContent = "Paste a valid /Lotus/Levels/Proc/<Region>/<Mission>/<code>.lp line.";
         landingStatus.className = "landing-status error";
       } else {
