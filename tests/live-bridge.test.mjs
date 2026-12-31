@@ -544,3 +544,168 @@ test("LiveBridge aborts stalled res.json(), isolates onMission errors, and block
   assert.equal(framedBridge.connect(creds, { persist: false, silentOnFail: false }), false);
   assert.equal(framedBridge.status, "error");
 });
+
+test("LiveBridge auto-pivots on watcher restart, prefers fresh creds on reconnect(), and guards clearLiveSession()", async () => {
+  const storage = createFakeStorage();
+  const tabStorage = createFakeStorage();
+  const oldCreds = { port: 51111, token: "OldToken_12345678901" };
+  const newCreds = { port: 52222, token: "NewToken_12345678901" };
+
+  // 1. clearLiveSession compare-and-delete protects newer creds
+  saveLiveSession(newCreds, storage);
+  clearLiveSession(storage, oldCreds);
+  assert.deepEqual(loadLiveSession(storage), newCreds);
+  clearLiveSession(storage, newCreds);
+  assert.equal(loadLiveSession(storage), null);
+
+  // 2. reconnect() prefers fresh localStorage creds over stale this.lastCreds and never overwrites storage
+  let oldAlive = true;
+  const storageListeners = [];
+  const fakeWindow = {
+    addEventListener(type, fn) {
+      if (type === "storage") storageListeners.push(fn);
+    },
+  };
+  const emitStorage = (key = "wfts.live.v1") => {
+    for (const fn of storageListeners) fn({ key });
+  };
+
+  const bridge = new LiveBridge({
+    fetchImpl: async (url, init) => {
+      if (url.includes(`:${oldCreds.port}/`)) {
+        if (!oldAlive) throw new TypeError("Failed to fetch");
+        assert.equal(init.headers["X-Live-Token"], oldCreds.token);
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            v: LATEST_WATCHER_VERSION,
+            seq: 5,
+            lp: "/Lotus/Levels/Proc/Zariman/ZarimanDirectionalSurvival/Code1234.lp",
+            node: "SolNode232",
+          }),
+        };
+      }
+      if (url.includes(`:${newCreds.port}/`)) {
+        assert.equal(init.headers["X-Live-Token"], newCreds.token);
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            v: LATEST_WATCHER_VERSION,
+            seq: 1,
+            lp: "/Lotus/Levels/Proc/Zariman/ZarimanDirectionalSurvival/Code5678.lp",
+            node: "SolNode232",
+          }),
+        };
+      }
+      throw new TypeError("Unexpected port");
+    },
+    storage,
+    tabStorage,
+    storageEvents: fakeWindow,
+    initialRetryMs: [10],
+  });
+
+  bridge.connect(oldCreds, { persist: true });
+  await new Promise((r) => setTimeout(r, 30));
+  assert.equal(bridge.status, "connected");
+  assert.equal(bridge.port, oldCreds.port);
+
+  // User pauses Tab A, then watcher restarts in Tab B (writing newCreds to storage)
+  bridge.disconnect();
+  assert.equal(bridge.status, "idle");
+  saveLiveSession(newCreds, storage);
+  emitStorage("wfts.live.v1");
+  // Paused tab stays idle (does NOT auto-connect) but updates lastPort for 1-click Reconnect
+  assert.equal(bridge.status, "idle");
+  assert.equal(bridge.getState().lastPort, newCreds.port);
+
+  // Clicking Reconnect connects to newCreds and preserves newCreds in storage
+  assert.equal(bridge.reconnect(), true);
+  await new Promise((r) => setTimeout(r, 30));
+  assert.equal(bridge.status, "connected");
+  assert.equal(bridge.port, newCreds.port);
+  assert.deepEqual(loadLiveSession(storage), newCreds);
+  bridge.disconnect();
+
+  // 3. Reconnecting tab auto-pivots immediately via storage event when watcher restarts
+  const thirdCreds = { port: 53333, token: "ThirdToken_123456789" };
+  let newAlive = true;
+  const missions = [];
+  const reconnListeners = [];
+  const reconnBridge = new LiveBridge({
+    onMission: (m) => missions.push(m),
+    fetchImpl: async (url) => {
+      if (url.includes(`:${newCreds.port}/`)) {
+        if (!newAlive) throw new TypeError("Failed to fetch");
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            v: LATEST_WATCHER_VERSION,
+            seq: 10,
+            lp: "/Lotus/Levels/Proc/Zariman/ZarimanDirectionalSurvival/Code1234.lp",
+            node: "SolNode232",
+          }),
+        };
+      }
+      if (url.includes(`:${thirdCreds.port}/`)) {
+        assert.ok(url.endsWith("/state?after=-1") || url.endsWith("/state?after=1"));
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            v: LATEST_WATCHER_VERSION,
+            seq: 1,
+            lp: "/Lotus/Levels/Proc/Zariman/ZarimanDirectionalSurvival/Code9999.lp",
+            node: "SolNode232",
+          }),
+        };
+      }
+      throw new TypeError("Failed to fetch");
+    },
+    storage,
+    tabStorage,
+    storageEvents: {
+      addEventListener(type, fn) {
+        if (type === "storage") reconnListeners.push(fn);
+      },
+    },
+    initialRetryMs: [10],
+  });
+
+  reconnBridge.connect(newCreds, { persist: true });
+  await new Promise((r) => setTimeout(r, 30));
+  assert.equal(reconnBridge.status, "connected");
+  assert.equal(reconnBridge.port, newCreds.port);
+
+  // Watcher stops -> tab enters reconnecting
+  newAlive = false;
+  await new Promise((r) => setTimeout(r, 220));
+  assert.equal(reconnBridge.status, "reconnecting");
+
+  // Restarted watcher saves thirdCreds in another tab -> storage event fires -> auto-pivots with seq=-1
+  saveLiveSession(thirdCreds, storage);
+  for (const fn of reconnListeners) fn({ key: "wfts.live.v1" });
+  await new Promise((r) => setTimeout(r, 50));
+  assert.equal(reconnBridge.status, "connected");
+  assert.equal(reconnBridge.port, thirdCreds.port);
+  assert.equal(missions[missions.length - 1].lp.endsWith("Code9999.lp"), true);
+  reconnBridge.disconnect();
+
+  // 4. Dismissing an error on dead oldCreds does not wipe newer thirdCreds saved by another tab
+  const staleErrBridge = new LiveBridge({
+    fetchImpl: async () => {
+      throw new TypeError("Failed to fetch");
+    },
+    storage,
+    tabStorage,
+    initialRetryMs: [5],
+  });
+  staleErrBridge.connect(oldCreds, { persist: false, silentOnFail: false });
+  await new Promise((r) => setTimeout(r, 40));
+  assert.equal(staleErrBridge.status, "error");
+  staleErrBridge.disconnect({ forget: true });
+  assert.deepEqual(loadLiveSession(storage), thirdCreds);
+});

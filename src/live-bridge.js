@@ -53,6 +53,14 @@ function defaultPermissions() {
   }
 }
 
+function defaultStorageEvents() {
+  try {
+    return typeof window !== "undefined" && typeof window.addEventListener === "function" ? window : null;
+  } catch {
+    return null;
+  }
+}
+
 function parseCredPair(raw) {
   if (typeof raw !== "string") return null;
   const m = CRED_PAIR_RE.exec(raw.trim());
@@ -212,9 +220,15 @@ export function saveLiveSession(creds, storage = defaultCredsStorage()) {
   }
 }
 
-export function clearLiveSession(storage = defaultCredsStorage()) {
+export function clearLiveSession(storage = defaultCredsStorage(), expectedCreds = null) {
   if (!storage) return;
   try {
+    if (expectedCreds) {
+      const current = loadLiveSession(storage);
+      if (current && (current.port !== expectedCreds.port || current.token !== expectedCreds.token)) {
+        return;
+      }
+    }
     storage.removeItem(CREDS_KEY);
   } catch {
     // ignore
@@ -265,6 +279,7 @@ export class LiveBridge {
     this.storage = options.storage !== undefined ? options.storage : defaultCredsStorage();
     this.tabStorage = options.tabStorage !== undefined ? options.tabStorage : defaultTabStorage();
     this.permissions = options.permissions !== undefined ? options.permissions : defaultPermissions();
+    this.storageEvents = options.storageEvents !== undefined ? options.storageEvents : defaultStorageEvents();
     this.isFramed = typeof options.isFramed === "function" ? options.isFramed : defaultIsFramed;
     this.initialRetryMs = Array.isArray(options.initialRetryMs) ? options.initialRetryMs : INITIAL_RETRY_MS;
 
@@ -287,6 +302,10 @@ export class LiveBridge {
     this.retryTimer = null;
     this._permStatus = null;
     this._permWatching = false;
+    this._onStorage = (e) => this._handleStorageEvent(e);
+    if (this.storageEvents && typeof this.storageEvents.addEventListener === "function") {
+      this.storageEvents.addEventListener("storage", this._onStorage);
+    }
   }
 
   get isActive() {
@@ -373,6 +392,38 @@ export class LiveBridge {
     return this._permStatus?.state === "prompt";
   }
 
+  _getDifferentStoredCreds(refCreds = null) {
+    const stored = loadLiveSession(this.storage);
+    if (!stored) return null;
+    if (refCreds && stored.port === refCreds.port && stored.token === refCreds.token) {
+      return null;
+    }
+    return stored;
+  }
+
+  _handleStorageEvent(e) {
+    if (e && e.key !== null && e.key !== undefined && e.key !== CREDS_KEY) return;
+    if (this.isFramed()) return;
+    const stored = loadLiveSession(this.storage);
+    if (!stored) {
+      if (this.status === "idle" && !this.isProbing && this.lastCreds) {
+        this.setAvailableCreds(null);
+      }
+      return;
+    }
+    const current = this.port && this.token ? { port: this.port, token: this.token } : null;
+    const isDifferent = !current || stored.port !== current.port || stored.token !== current.token;
+    if (!isDifferent) return;
+
+    if (this.status === "reconnecting" || (this.status === "error" && this.retryableError)) {
+      this.connect(stored, { persist: false, silentOnFail: false });
+    } else if (this.isProbing) {
+      this.connect(stored, { persist: false, silentOnFail: true });
+    } else if (this.status === "idle") {
+      this.setAvailableCreds(stored);
+    }
+  }
+
   setAvailableCreds(creds) {
     const valid = creds ? parseCredPair(`${creds.port}.${creds.token}`) : null;
     this.lastCreds = valid;
@@ -427,14 +478,16 @@ export class LiveBridge {
   }
 
   reconnect() {
-    const creds = this.lastCreds || loadLiveSession(this.storage);
+    const stored = loadLiveSession(this.storage);
+    const creds = stored || this.lastCreds;
     if (creds) {
-      return this.connect(creds, { persist: true, silentOnFail: false });
+      return this.connect(creds, { persist: !stored, silentOnFail: false });
     }
     return false;
   }
 
   disconnect({ forget = false } = {}) {
+    const activeCreds = this.port && this.token ? { port: this.port, token: this.token } : this.lastCreds;
     this.runId++;
     this._cancelInFlight();
     this.port = null;
@@ -450,7 +503,9 @@ export class LiveBridge {
     this.updateAvailable = false;
     if (forget) {
       this.lastCreds = null;
-      clearLiveSession(this.storage);
+      if (activeCreds) {
+        clearLiveSession(this.storage, activeCreds);
+      }
       setLiveTabMode(null, this.tabStorage);
     } else {
       setLiveTabMode("paused", this.tabStorage);
@@ -472,9 +527,10 @@ export class LiveBridge {
 
   async _poll(myRun) {
     if (myRun !== this.runId) return;
+    const pollCreds = { port: this.port, token: this.token };
     const ac = new AbortController();
     this.controller = ac;
-    const url = `http://127.0.0.1:${this.port}/state?after=${this.seq}`;
+    const url = `http://127.0.0.1:${pollCreds.port}/state?after=${this.seq}`;
     const startedAt = Date.now();
 
     let missionToDeliver = null;
@@ -483,7 +539,7 @@ export class LiveBridge {
     try {
       const res = await this.fetchImpl(url, {
         method: "GET",
-        headers: { "X-Live-Token": this.token },
+        headers: { "X-Live-Token": pollCreds.token },
         cache: "no-store",
         signal: ac.signal,
       });
@@ -494,7 +550,14 @@ export class LiveBridge {
 
       if (res.status === 401 || res.status === 403) {
         if (this.controller === ac) this.controller = null;
-        clearLiveSession(this.storage);
+        if (this.everConnected || this.silentOnFail) {
+          const fresh = this._getDifferentStoredCreds(pollCreds);
+          if (fresh) {
+            this.connect(fresh, { persist: false, silentOnFail: this.silentOnFail && !this.everConnected });
+            return;
+          }
+        }
+        clearLiveSession(this.storage, pollCreds);
         setLiveTabMode(null, this.tabStorage);
         this.port = null;
         this.token = null;
@@ -521,7 +584,7 @@ export class LiveBridge {
 
       const payload = validateLivePayload(raw);
       if (!payload) {
-        clearLiveSession(this.storage);
+        clearLiveSession(this.storage, pollCreds);
         setLiveTabMode(null, this.tabStorage);
         this.port = null;
         this.token = null;
@@ -537,7 +600,7 @@ export class LiveBridge {
 
       this.watcherVersion = payload.v;
       if (payload.v < MIN_WATCHER_VERSION) {
-        clearLiveSession(this.storage);
+        clearLiveSession(this.storage, pollCreds);
         setLiveTabMode(null, this.tabStorage);
         this.port = null;
         this.token = null;
@@ -572,6 +635,11 @@ export class LiveBridge {
 
       if (!this.everConnected) {
         if (this.silentOnFail) {
+          const fresh = this._getDifferentStoredCreds(pollCreds);
+          if (fresh) {
+            this.connect(fresh, { persist: false, silentOnFail: true });
+            return;
+          }
           if (this.initialRetryIdx < this.initialRetryMs.length) {
             const delay = this.initialRetryMs[this.initialRetryIdx++];
             this._scheduleNext(myRun, delay);
@@ -579,7 +647,7 @@ export class LiveBridge {
           }
           // Transient 503 means watcher is running but busy — keep saved creds for 1-click Reconnect
           if (err?.status !== 503) {
-            clearLiveSession(this.storage);
+            clearLiveSession(this.storage, pollCreds);
             setLiveTabMode(null, this.tabStorage);
             this.lastCreds = null;
           }
@@ -609,6 +677,12 @@ export class LiveBridge {
             ? "Click Retry to allow local network access (make sure watcher.pyw is running)."
             : "Cannot reach watcher — make sure watcher.pyw is running and click Retry."
         );
+        return;
+      }
+
+      const fresh = this._getDifferentStoredCreds(pollCreds);
+      if (fresh) {
+        this.connect(fresh, { persist: false, silentOnFail: false });
         return;
       }
 
