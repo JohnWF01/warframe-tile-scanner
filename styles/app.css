@@ -446,6 +446,21 @@ button.active {
   user-select: all;
 }
 
+.contact-link {
+  color: var(--text);
+  text-decoration: none;
+  border-bottom: 1px solid var(--border-hi);
+  padding-bottom: 1px;
+  transition: color 120ms var(--ds-ease), border-color 120ms var(--ds-ease);
+}
+
+.contact-link:hover,
+.contact-link:focus-visible {
+  color: var(--gold-hi);
+  border-bottom-color: var(--gold-hi);
+  outline: none;
+}
+
 /* =========================================================================
    Active Map Workspace
    ========================================================================= */
