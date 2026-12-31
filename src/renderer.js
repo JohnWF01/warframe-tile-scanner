@@ -2964,7 +2964,7 @@ export class MapCanvasRenderer {
       const hasCustomOrExo = Boolean(info?.callout || info?.color || hasExoCount);
 
       if (namedOnly) {
-        if (!hasCustomOrExo && !isSelected) continue;
+        if (!info?.callout && !isSelected) continue;
       } else {
         const isConn = rm.cat === "C" || rm.cat === "L" || rm.cat === "Lg";
         if (isConn && !hasCustomOrExo && !isSelected && !isHovered && zoom < 1.8) {
