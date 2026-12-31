@@ -701,6 +701,25 @@ export function buildWorldMesh(nav, xform3d, mode = "both") {
   };
 }
 
+export function fallbackRoomY(rm) {
+  if (!rm) return 0;
+  const pts = rm.portalPts;
+  if (Array.isArray(pts) && pts.length > 0) {
+    let sumY = 0;
+    let count = 0;
+    for (let i = 0; i < pts.length; i++) {
+      const y = pts[i]?.[1];
+      if (Number.isFinite(y)) {
+        sumY += y;
+        count++;
+      }
+    }
+    if (count > 0) return sumY / count;
+  }
+  if (Number.isFinite(rm.origin?.[1])) return rm.origin[1];
+  return Number.isFinite(rm.portalCenter?.[1]) ? rm.portalCenter[1] : 0;
+}
+
 function buildFallbackQuadMesh(rectXZ, y) {
   if (!rectXZ || rectXZ.length < 3) return null;
   let minX = Infinity, maxX = -Infinity, minZ = Infinity, maxZ = -Infinity;
@@ -1572,14 +1591,15 @@ export class MapCanvasRenderer {
     for (let i = 0; i < this.spatial.rooms.length; i++) {
       const rm = this.spatial.rooms[i];
       const nav = this.navMap.get(rm.prefab);
+      const fbY = nav ? 0 : fallbackRoomY(rm);
       const mesh = nav
         ? buildWorldMesh(nav, rm.xform3d, modeKey)
-        : buildFallbackQuadMesh(rm.rectXZ, rm.portalCenter[1]);
+        : buildFallbackQuadMesh(rm.rectXZ, fbY);
       addItem(
         `r:${rm.idx}`,
         { isCap: false, roomPos: i, room: rm, idx: rm.idx },
         mesh,
-        nav ? { nav, xform3d: rm.xform3d } : { fbRect: rm.rectXZ, fbY: rm.portalCenter[1] }
+        nav ? { nav, xform3d: rm.xform3d } : { fbRect: rm.rectXZ, fbY }
       );
     }
 
@@ -1720,7 +1740,7 @@ export class MapCanvasRenderer {
       let bestAlong = null;
       for (const rm of this.spatial.rooms) {
         const m = this.gpuMeshes.get(`r:${rm.idx}`);
-        const c = m ? m.meanCenter : rm.portalCenter;
+        const c = m ? m.meanCenter : [rm.portalCenter[0], fallbackRoomY(rm), rm.portalCenter[2]];
         const vx = c[0] - this.cam.tx;
         const vy = c[1] - this.cam.ty;
         const vz = c[2] - this.cam.tz;
@@ -1805,9 +1825,37 @@ export class MapCanvasRenderer {
     return bestHit;
   }
 
+  _watchDevicePixelRatio() {
+    if (typeof window === "undefined" || typeof window.matchMedia !== "function") return;
+    if (this._dprMediaQuery && this._dprListener) {
+      if (typeof this._dprMediaQuery.removeEventListener === "function") {
+        this._dprMediaQuery.removeEventListener("change", this._dprListener);
+      } else if (typeof this._dprMediaQuery.removeListener === "function") {
+        this._dprMediaQuery.removeListener(this._dprListener);
+      }
+      this._dprMediaQuery = null;
+      this._dprListener = null;
+    }
+    const dpr = window.devicePixelRatio || 1;
+    const mq = window.matchMedia(`(resolution: ${dpr}dppx)`);
+    if (!mq) return;
+    const onDprChange = () => {
+      this._watchDevicePixelRatio();
+      this.resize();
+    };
+    this._dprMediaQuery = mq;
+    this._dprListener = onDprChange;
+    if (typeof mq.addEventListener === "function") {
+      mq.addEventListener("change", onDprChange, { once: true });
+    } else if (typeof mq.addListener === "function") {
+      mq.addListener(onDprChange);
+    }
+  }
+
   _bindEvents() {
     this.resizeObserver = new ResizeObserver(() => this.resize());
     this.resizeObserver.observe(this.canvas.parentElement || this.canvas);
+    this._watchDevicePixelRatio();
 
     this.canvas.addEventListener("contextmenu", (e) => e.preventDefault());
 
@@ -2419,7 +2467,7 @@ export class MapCanvasRenderer {
     const m = this.gpuMeshes.get(`r:${rm.idx}`);
     const b = m?.bounds3d;
     const cx = b ? (b[0] + b[3]) * 0.5 : rm.portalCenter[0];
-    const cy = b ? (b[1] + b[4]) * 0.5 : rm.portalCenter[1];
+    const cy = b ? (b[1] + b[4]) * 0.5 : fallbackRoomY(rm);
     const cz = b ? (b[2] + b[5]) * 0.5 : rm.portalCenter[2];
     const radius = b
       ? Math.max(12, Math.hypot(b[3] - b[0], b[4] - b[1], b[5] - b[2]) * 0.5)
@@ -2556,7 +2604,7 @@ export class MapCanvasRenderer {
         expand(b[0], b[1], b[2]);
         expand(b[3], b[4], b[5]);
       } else {
-        const ry = r.portalCenter[1];
+        const ry = fallbackRoomY(r);
         for (const pt of r.rectXZ) expand(pt[0], ry, pt[1]);
       }
     }
@@ -3174,7 +3222,7 @@ export class MapCanvasRenderer {
 
       const mesh = this.gpuMeshes.get(`r:${rm.idx}`);
       const cx3 = mesh ? mesh.meanCenter[0] : rm.portalCenter[0];
-      const cy3 = mesh ? mesh.meanY + 1.5 : rm.portalCenter[1];
+      const cy3 = mesh ? mesh.meanY + 1.5 : fallbackRoomY(rm);
       const cz3 = mesh ? mesh.meanCenter[2] : rm.portalCenter[2];
       const p = projectPoint3D(cx3, cy3, cz3, mvp, w, h);
       if (p[0] < -120 || p[0] > w + 120 || p[1] < -40 || p[1] > h + 40) continue;

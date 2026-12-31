@@ -9,7 +9,7 @@ import { extractLayoutEntry, extractNodeId, parseLogFile, parseLogText } from ".
 import { decodeCustomBase64, decodeLpCode, solveSpatialLayout, computeMainPath } from "../src/lp-decoder.js";
 import { predictGuaranteedNavPack, StaticMapStore } from "../src/data-store.js";
 import { hexToRgba, RoomLabelStore } from "../src/room-labels.js";
-import { buildOrthoViewProjectionMatrix, buildWorldMesh, computeCameraBasis, projectPoint3D, wrapAngleDelta } from "../src/renderer.js";
+import { buildOrthoViewProjectionMatrix, buildWorldMesh, computeCameraBasis, fallbackRoomY, projectPoint3D, wrapAngleDelta } from "../src/renderer.js";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const ROOT = path.resolve(__dirname, "..");
@@ -1273,5 +1273,94 @@ test("StaticMapStore.loadNavmeshesForSpatial emits onProgress immediately for al
     assert.ok(finalMap.has("/Lotus/Levels/Outpost/CrpCapRoom5x3"));
   } finally {
     globalThis.fetch = prevFetch;
+  }
+});
+
+test("fallbackRoomY uses portal height average and renderer resizes on devicePixelRatio matchMedia change", async () => {
+  // 1. fallbackRoomY prefers portalPts average over giant skybox AABB midpoint portalCenter[1]
+  assert.equal(
+    fallbackRoomY({
+      portalCenter: [0, -197.7, 0],
+      origin: [0, 0, 0],
+      portalPts: [[10, 70, 0], [-10, 76, 5]],
+    }),
+    73
+  );
+  assert.equal(fallbackRoomY({ portalCenter: [0, -100, 0], origin: [0, 12, 0], portalPts: [] }), 12);
+  assert.equal(fallbackRoomY({ portalCenter: [0, 5, 0] }), 5);
+  assert.equal(fallbackRoomY(null), 0);
+
+  // 2. Mixed-DPI monitor move triggers matchMedia change -> resize() updates backing stores and re-arms query
+  const { MapCanvasRenderer } = await import("../src/renderer.js");
+  const prevWin = globalThis.window;
+  const prevDoc = globalThis.document;
+  const prevRO = globalThis.ResizeObserver;
+  const prevRAF = globalThis.requestAnimationFrame;
+  const prevCAF = globalThis.cancelAnimationFrame;
+
+  const queries = [];
+  const fakeCanvas = {
+    width: 0,
+    height: 0,
+    style: {},
+    parentElement: { clientWidth: 1000, clientHeight: 600, insertBefore() {} },
+    getContext: () => null,
+    addEventListener: () => {},
+    getBoundingClientRect: () => ({ left: 0, top: 0, width: 1000, height: 600 }),
+  };
+
+  try {
+    globalThis.ResizeObserver = class { observe() {} disconnect() {} };
+    globalThis.requestAnimationFrame = () => 1;
+    globalThis.cancelAnimationFrame = () => {};
+    globalThis.document = {
+      createElement: () => ({
+        width: 0,
+        height: 0,
+        style: {},
+        className: "",
+        setAttribute() {},
+        getContext: () => null,
+      }),
+    };
+    globalThis.window = {
+      innerWidth: 1000,
+      innerHeight: 600,
+      devicePixelRatio: 1,
+      matchMedia(query) {
+        const entry = { query, listeners: [] };
+        queries.push(entry);
+        return {
+          matches: true,
+          addEventListener(type, fn) {
+            if (type === "change") entry.listeners.push(fn);
+          },
+          removeEventListener(type, fn) {
+            if (type === "change") entry.listeners = entry.listeners.filter((f) => f !== fn);
+          },
+        };
+      },
+    };
+
+    const renderer = new MapCanvasRenderer(fakeCanvas);
+    assert.equal(fakeCanvas.width, 1000);
+    assert.equal(renderer.overlay.width, 1000);
+    assert.equal(queries.length, 1);
+    assert.equal(queries[0].query, "(resolution: 1dppx)");
+
+    // Simulate dragging window to a 200% HiDPI monitor without changing CSS dimensions
+    globalThis.window.devicePixelRatio = 2;
+    for (const fn of [...queries[0].listeners]) fn();
+
+    assert.equal(fakeCanvas.width, 1500); // capped at 1.5x glDpr
+    assert.equal(renderer.overlay.width, 2000); // sharp 2.0x overlay dpr
+    assert.equal(queries.length, 2);
+    assert.equal(queries[1].query, "(resolution: 2dppx)");
+  } finally {
+    globalThis.window = prevWin;
+    globalThis.document = prevDoc;
+    globalThis.ResizeObserver = prevRO;
+    globalThis.requestAnimationFrame = prevRAF;
+    globalThis.cancelAnimationFrame = prevCAF;
   }
 });
