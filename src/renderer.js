@@ -384,8 +384,8 @@ function buildTopologicalSlabGeometry(triIndices, wx, wy, wz, depth = SLAB_DEPTH
  * "Clean" removes small disconnected prop/crate floor islands (< min(8 m², 25% of largest island))
  * and tiny border/cutout loops (< 8 m²) without altering any shader or color behavior.
  */
-function buildWorldMesh(nav, xform3d) {
-  const v = nav.v;
+export function buildWorldMesh(nav, xform3d) {
+  const v = nav.v || [];
   const nv = Math.floor(v.length / 2);
   const vy = nav.vy;
   const hasVy = Array.isArray(vy) && vy.length === nv;
@@ -418,7 +418,11 @@ function buildWorldMesh(nav, xform3d) {
     if (z > maxZ) maxZ = z;
   }
 
-  const polys = nav.p || [];
+  // Supports both zero-copy raw packed format (flat `t` + optional `px`) and expanded `p`
+  const hasLegacyP = Array.isArray(nav.p);
+  const flatTris = !hasLegacyP && Array.isArray(nav.t) ? nav.t : null;
+  const flatTriEnd = flatTris ? flatTris.length - (flatTris.length % 3) : 0;
+  const polys = hasLegacyP ? nav.p : (Array.isArray(nav.px) ? nav.px : []);
 
   // Union-Find connected floor islands so Clean mode cleanly culls tiny prop/crate/railing scraps
   const ufParent = new Int32Array(nv);
@@ -436,7 +440,14 @@ function buildWorldMesh(nav, xform3d) {
     if (ra !== rb) ufParent[ra] = rb;
   };
 
-  let triCount = 0;
+  let triCount = flatTriEnd / 3;
+  if (flatTris) {
+    for (let i = 0; i < flatTriEnd; i += 3) {
+      const i0 = flatTris[i];
+      ufUnion(i0, flatTris[i + 1]);
+      ufUnion(i0, flatTris[i + 2]);
+    }
+  }
   for (let i = 0; i < polys.length; i++) {
     const poly = polys[i];
     const len = poly.length;
@@ -447,6 +458,15 @@ function buildWorldMesh(nav, xform3d) {
   }
 
   const compArea = new Map();
+  if (flatTris) {
+    for (let i = 0; i < flatTriEnd; i += 3) {
+      const i0 = flatTris[i], i1 = flatTris[i + 1], i2 = flatTris[i + 2];
+      const root = ufFind(i0);
+      const x0 = wx[i0], z0 = wz[i0];
+      const area = Math.abs((wx[i1] - x0) * (wz[i2] - z0) - (wx[i2] - x0) * (wz[i1] - z0)) * 0.5;
+      compArea.set(root, (compArea.get(root) || 0) + area);
+    }
+  }
   for (let i = 0; i < polys.length; i++) {
     const poly = polys[i];
     if (poly.length < 3) continue;
@@ -467,7 +487,7 @@ function buildWorldMesh(nav, xform3d) {
   }
   const cleanIslandThresh = Math.min(8.0, maxCompArea * 0.25);
 
-  // Fan-triangulate nav.p into raw (all tris) and clean (major islands only) GPU buffers
+  // Fan-triangulate into raw (all tris) and clean (major islands only) GPU buffers
   const rawTriVerts = new Float32Array(triCount * 18);
   const rawTriIdx = new Int32Array(triCount * 3);
   const rawTriCentroidsXZ = new Float32Array(triCount * 2);
@@ -481,12 +501,64 @@ function buildWorldMesh(nav, xform3d) {
   let cPtr = 0;
   let pPtr = 0;
 
+  const emitTri = (i0, i1, i2, polyCx, polyCz, keepInClean) => {
+    const x0 = wx[i0], y0 = wy[i0], z0 = wz[i0];
+    const x1 = wx[i1], y1 = wy[i1], z1 = wz[i1];
+    const x2 = wx[i2], y2 = wy[i2], z2 = wz[i2];
+
+    const e1x = x1 - x0, e1y = y1 - y0, e1z = z1 - z0;
+    const e2x = x2 - x0, e2y = y2 - y0, e2z = z2 - z0;
+    let nx = e1y * e2z - e1z * e2y;
+    let ny = e1z * e2x - e1x * e2z;
+    let nz = e1x * e2y - e1y * e2x;
+    const len = Math.hypot(nx, ny, nz);
+    if (len > 1e-6) {
+      const inv = (ny < 0 ? -1 : 1) / len;
+      nx *= inv; ny *= inv; nz *= inv;
+    } else {
+      nx = 0; ny = 1; nz = 0;
+    }
+
+    rawTriVerts[vPtr++] = x0; rawTriVerts[vPtr++] = y0; rawTriVerts[vPtr++] = z0;
+    rawTriVerts[vPtr++] = nx; rawTriVerts[vPtr++] = ny; rawTriVerts[vPtr++] = nz;
+    rawTriVerts[vPtr++] = x1; rawTriVerts[vPtr++] = y1; rawTriVerts[vPtr++] = z1;
+    rawTriVerts[vPtr++] = nx; rawTriVerts[vPtr++] = ny; rawTriVerts[vPtr++] = nz;
+    rawTriVerts[vPtr++] = x2; rawTriVerts[vPtr++] = y2; rawTriVerts[vPtr++] = z2;
+    rawTriVerts[vPtr++] = nx; rawTriVerts[vPtr++] = ny; rawTriVerts[vPtr++] = nz;
+    rawTriIdx[iPtr++] = i0; rawTriIdx[iPtr++] = i1; rawTriIdx[iPtr++] = i2;
+    rawTriCentroidsXZ[cPtr++] = polyCx; rawTriCentroidsXZ[cPtr++] = polyCz;
+
+    if (keepInClean) {
+      cleanTriList.push(
+        x0, y0, z0, nx, ny, nz,
+        x1, y1, z1, nx, ny, nz,
+        x2, y2, z2, nx, ny, nz
+      );
+      cleanTriIdxList.push(i0, i1, i2);
+      cleanTriCentroidList.push(polyCx, polyCz);
+      cleanPickList.push(x0, y0, z0, x1, y1, z1, x2, y2, z2);
+    }
+
+    pickTris[pPtr++] = x0; pickTris[pPtr++] = y0; pickTris[pPtr++] = z0;
+    pickTris[pPtr++] = x1; pickTris[pPtr++] = y1; pickTris[pPtr++] = z1;
+    pickTris[pPtr++] = x2; pickTris[pPtr++] = y2; pickTris[pPtr++] = z2;
+  };
+
+  if (flatTris) {
+    for (let i = 0; i < flatTriEnd; i += 3) {
+      const i0 = flatTris[i], i1 = flatTris[i + 1], i2 = flatTris[i + 2];
+      const keepInClean = (compArea.get(ufFind(i0)) || 0) >= cleanIslandThresh;
+      const polyCx = (wx[i0] + wx[i1] + wx[i2]) / 3;
+      const polyCz = (wz[i0] + wz[i1] + wz[i2]) / 3;
+      emitTri(i0, i1, i2, polyCx, polyCz, keepInClean);
+    }
+  }
+
   for (let i = 0; i < polys.length; i++) {
     const poly = polys[i];
     if (poly.length < 3) continue;
     const i0 = poly[0];
     const keepInClean = (compArea.get(ufFind(i0)) || 0) >= cleanIslandThresh;
-    const x0 = wx[i0], y0 = wy[i0], z0 = wz[i0];
     let polySumX = 0, polySumZ = 0;
     for (let m = 0; m < poly.length; m++) {
       polySumX += wx[poly[m]];
@@ -496,47 +568,7 @@ function buildWorldMesh(nav, xform3d) {
     const polyCz = polySumZ / poly.length;
 
     for (let k = 1; k + 1 < poly.length; k++) {
-      const i1 = poly[k];
-      const i2 = poly[k + 1];
-      const x1 = wx[i1], y1 = wy[i1], z1 = wz[i1];
-      const x2 = wx[i2], y2 = wy[i2], z2 = wz[i2];
-
-      const e1x = x1 - x0, e1y = y1 - y0, e1z = z1 - z0;
-      const e2x = x2 - x0, e2y = y2 - y0, e2z = z2 - z0;
-      let nx = e1y * e2z - e1z * e2y;
-      let ny = e1z * e2x - e1x * e2z;
-      let nz = e1x * e2y - e1y * e2x;
-      const len = Math.hypot(nx, ny, nz);
-      if (len > 1e-6) {
-        const inv = (ny < 0 ? -1 : 1) / len;
-        nx *= inv; ny *= inv; nz *= inv;
-      } else {
-        nx = 0; ny = 1; nz = 0;
-      }
-
-      rawTriVerts[vPtr++] = x0; rawTriVerts[vPtr++] = y0; rawTriVerts[vPtr++] = z0;
-      rawTriVerts[vPtr++] = nx; rawTriVerts[vPtr++] = ny; rawTriVerts[vPtr++] = nz;
-      rawTriVerts[vPtr++] = x1; rawTriVerts[vPtr++] = y1; rawTriVerts[vPtr++] = z1;
-      rawTriVerts[vPtr++] = nx; rawTriVerts[vPtr++] = ny; rawTriVerts[vPtr++] = nz;
-      rawTriVerts[vPtr++] = x2; rawTriVerts[vPtr++] = y2; rawTriVerts[vPtr++] = z2;
-      rawTriVerts[vPtr++] = nx; rawTriVerts[vPtr++] = ny; rawTriVerts[vPtr++] = nz;
-      rawTriIdx[iPtr++] = i0; rawTriIdx[iPtr++] = i1; rawTriIdx[iPtr++] = i2;
-      rawTriCentroidsXZ[cPtr++] = polyCx; rawTriCentroidsXZ[cPtr++] = polyCz;
-
-      if (keepInClean) {
-        cleanTriList.push(
-          x0, y0, z0, nx, ny, nz,
-          x1, y1, z1, nx, ny, nz,
-          x2, y2, z2, nx, ny, nz
-        );
-        cleanTriIdxList.push(i0, i1, i2);
-        cleanTriCentroidList.push(polyCx, polyCz);
-        cleanPickList.push(x0, y0, z0, x1, y1, z1, x2, y2, z2);
-      }
-
-      pickTris[pPtr++] = x0; pickTris[pPtr++] = y0; pickTris[pPtr++] = z0;
-      pickTris[pPtr++] = x1; pickTris[pPtr++] = y1; pickTris[pPtr++] = z1;
-      pickTris[pPtr++] = x2; pickTris[pPtr++] = y2; pickTris[pPtr++] = z2;
+      emitTri(i0, poly[k], poly[k + 1], polyCx, polyCz, keepInClean);
     }
   }
 
