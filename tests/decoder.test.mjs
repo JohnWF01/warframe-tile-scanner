@@ -1027,3 +1027,113 @@ test("buildWorldMesh zero-copy raw & single-mode output matches expanded both-mo
     assert.equal(rOnly.clean, null);
   }
 });
+
+test("StaticMapStore persists .json.gz packs in Cache API with stale-while-revalidate and self-heals corrupt entries", async () => {
+  const { Readable } = await import("node:stream");
+  const prevFetch = globalThis.fetch;
+  const prevCaches = globalThis.caches;
+
+  const disk = new Map();
+  const fakeCache = {
+    async match(key) {
+      const entry = disk.get(String(key));
+      if (!entry) return undefined;
+      return new Response(Readable.toWeb(Readable.from([entry.buf])), {
+        status: 200,
+        headers: entry.headers,
+      });
+    },
+    async put(key, res) {
+      const buf = Buffer.from(await res.arrayBuffer());
+      const headers = {};
+      if (res.headers.get("etag")) headers.etag = res.headers.get("etag");
+      if (res.headers.get("last-modified")) headers["last-modified"] = res.headers.get("last-modified");
+      disk.set(String(key), { buf, headers });
+    },
+    async delete(key) {
+      return disk.delete(String(key));
+    },
+  };
+
+  let currentEtag = '"v1"';
+  let zarimanPayload = { "/Lotus/Levels/Zariman/HubMissionsElevator": { v: [0, 0, 1, 0, 0, 1], t: [0, 1, 2], b: [] } };
+  const requests = [];
+
+  globalThis.caches = {
+    async open() { return fakeCache; },
+  };
+  globalThis.fetch = async (url, init) => {
+    const s = String(url);
+    const inm = init?.headers?.["If-None-Match"] || null;
+    requests.push({ url: s, inm });
+    if (s.endsWith("/manifest.json")) {
+      return new Response(JSON.stringify({
+        version: 1,
+        regions: { Zariman: "Zariman.json.gz" },
+        navPacks: { Zariman: "Zariman.json.gz" },
+        navPrefixes: { "Lotus/Levels/Zariman": "Zariman" },
+        navAliases: {},
+      }), { status: 200 });
+    }
+    if (s.endsWith("/nav/Zariman.json.gz")) {
+      if (inm && inm === currentEtag) {
+        return new Response(null, { status: 304 });
+      }
+      const gz = zlib.gzipSync(Buffer.from(JSON.stringify(zarimanPayload)));
+      return new Response(Readable.toWeb(Readable.from([gz])), {
+        status: 200,
+        headers: { etag: currentEtag },
+      });
+    }
+    if (s.endsWith("/nav-bounds.json.gz")) {
+      const gz = zlib.gzipSync(Buffer.from(JSON.stringify({ "/Lotus/Levels/Zariman/HubMissionsElevator": [-1, -1, 1, 1] })));
+      return new Response(Readable.toWeb(Readable.from([gz])), { status: 200, headers: { etag: '"nb1"' } });
+    }
+    return new Response("{}", { status: 200 });
+  };
+
+  try {
+    // 1. Cold session fetches from network and populates Cache API
+    const store1 = new StaticMapStore("./data");
+    await store1.init();
+    const pack1 = await store1.loadNavPack("Zariman");
+    assert.ok(pack1["/Lotus/Levels/Zariman/HubMissionsElevator"]);
+    await new Promise((r) => setTimeout(r, 20));
+    assert.ok(disk.has("./data/nav/Zariman.json.gz"), "Expected Zariman pack cached on disk");
+
+    // 2. Fresh session serves from Cache API immediately and revalidates in background with If-None-Match -> 304
+    requests.length = 0;
+    const store2 = new StaticMapStore("./data");
+    await store2.init();
+    const pack2 = await store2.loadNavPack("Zariman");
+    assert.ok(pack2["/Lotus/Levels/Zariman/HubMissionsElevator"]);
+    await new Promise((r) => setTimeout(r, 20));
+    const revalReq = requests.find((r) => r.url.endsWith("/nav/Zariman.json.gz"));
+    assert.equal(revalReq?.inm, '"v1"', "Expected conditional If-None-Match background revalidation");
+
+    // 3. When server publishes a new ETag, background revalidation updates disk cache for next session
+    currentEtag = '"v2"';
+    zarimanPayload = { "/Lotus/Levels/Zariman/HubMissionsElevator": { v: [0, 0, 2, 0, 0, 2], t: [0, 1, 2], b: [] } };
+    // Reset revalidation dedupe by providing a fresh cache wrapper around the same disk map
+    globalThis.caches = { async open() { return { ...fakeCache }; } };
+    const store3 = new StaticMapStore("./data");
+    await store3.init();
+    const pack3 = await store3.loadNavPack("Zariman");
+    assert.deepEqual(pack3["/Lotus/Levels/Zariman/HubMissionsElevator"].v, [0, 0, 1, 0, 0, 1]);
+    await new Promise((r) => setTimeout(r, 30));
+    const store4 = new StaticMapStore("./data");
+    await store4.init();
+    const pack4 = await store4.loadNavPack("Zariman");
+    assert.deepEqual(pack4["/Lotus/Levels/Zariman/HubMissionsElevator"].v, [0, 0, 2, 0, 0, 2]);
+
+    // 4. Corrupt cached bytes self-heal by deleting corrupt entry and refetching from network
+    disk.set("./data/nav/Zariman.json.gz", { buf: Buffer.from("not-valid-gzip"), headers: { etag: '"bad"' } });
+    const store5 = new StaticMapStore("./data");
+    await store5.init();
+    const pack5 = await store5.loadNavPack("Zariman");
+    assert.deepEqual(pack5["/Lotus/Levels/Zariman/HubMissionsElevator"].v, [0, 0, 2, 0, 0, 2]);
+  } finally {
+    globalThis.fetch = prevFetch;
+    globalThis.caches = prevCaches;
+  }
+});

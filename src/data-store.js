@@ -8,6 +8,59 @@
 import { decodeLpCode, solveSpatialLayout } from "./lp-decoder.js";
 
 const MAX_SPATIAL_CACHE = 32;
+const DATA_CACHE_NAME = "wf-tile-scanner-data-v1";
+
+let _dataCacheApi = null;
+let _dataCachePromise = null;
+const _revalidatedByCache = new WeakMap();
+
+async function openDataCache() {
+  const api = typeof caches !== "undefined" && caches && typeof caches.open === "function"
+    ? caches
+    : null;
+  if (!api) return null;
+  if (api !== _dataCacheApi) {
+    _dataCacheApi = api;
+    _dataCachePromise = api.open(DATA_CACHE_NAME).catch(() => null);
+  }
+  return _dataCachePromise;
+}
+
+async function decodeGzipResponse(res) {
+  if (!res.body || typeof DecompressionStream === "undefined") {
+    throw new Error("Browser lacks DecompressionStream support");
+  }
+  const stream = res.body.pipeThrough(new DecompressionStream("gzip"));
+  const text = await new Response(stream).text();
+  return JSON.parse(text);
+}
+
+function revalidateCachedGzip(cache, url, etag, lastMod) {
+  let seen = _revalidatedByCache.get(cache);
+  if (!seen) {
+    seen = new Set();
+    _revalidatedByCache.set(cache, seen);
+  }
+  if (seen.has(url)) return;
+  seen.add(url);
+
+  const headers = {};
+  if (etag) headers["If-None-Match"] = etag;
+  else if (lastMod) headers["If-Modified-Since"] = lastMod;
+
+  Promise.resolve()
+    .then(() => fetch(url, { cache: "no-cache", headers }))
+    .then(async (res) => {
+      if (!res || res.status === 304 || res.status !== 200 || !res.ok) return;
+      const nextEtag = res.headers?.get?.("etag") || null;
+      if (etag && nextEtag && nextEtag === etag) return;
+      const clone = res.clone();
+      // Validate gzip + JSON before overwriting a known-good disk cache entry
+      await decodeGzipResponse(res);
+      await cache.put(url, clone);
+    })
+    .catch(() => {});
+}
 
 const UNIFORM_SPAWN_REGIONS = Object.freeze({
   CivilianHubs: "CivilianHubs",
@@ -87,20 +140,42 @@ export function predictGuaranteedNavPack(run, manifest) {
 }
 
 /**
- * Fetches and decodes a gzip-compressed JSON file.
+ * Fetches and decodes a gzip-compressed JSON file with persistent Cache API
+ * stale-while-revalidate (instant disk reads on repeat sessions, background ETag/304 refresh).
  * @param {string} url
+ * @param {{ bypassCache?: boolean }} [options]
  */
-async function fetchGzipJson(url) {
-  const res = await fetch(url);
+async function fetchGzipJson(url, { bypassCache = false } = {}) {
+  const cache = await openDataCache();
+  if (cache && !bypassCache) {
+    try {
+      const cached = await cache.match(url);
+      if (cached && cached.ok) {
+        const etag = cached.headers?.get?.("etag") || null;
+        const lastMod = cached.headers?.get?.("last-modified") || null;
+        try {
+          const data = await decodeGzipResponse(cached);
+          revalidateCachedGzip(cache, url, etag, lastMod);
+          return data;
+        } catch {
+          cache.delete(url).catch(() => {});
+        }
+      }
+    } catch {
+      // Fall through to network fetch
+    }
+  }
+
+  const res = await fetch(url, bypassCache ? { cache: "no-cache" } : undefined);
   if (!res.ok) {
     throw new Error(`Failed to fetch ${url} (${res.status})`);
   }
-  if (!res.body || typeof DecompressionStream === "undefined") {
-    throw new Error("Browser lacks DecompressionStream support");
+  const clone = cache && res.status === 200 && typeof res.clone === "function" ? res.clone() : null;
+  const data = await decodeGzipResponse(res);
+  if (cache && clone) {
+    cache.put(url, clone).catch(() => {});
   }
-  const stream = res.body.pipeThrough(new DecompressionStream("gzip"));
-  const text = await new Response(stream).text();
-  return JSON.parse(text);
+  return data;
 }
 
 export class StaticMapStore {
@@ -192,21 +267,21 @@ export class StaticMapStore {
     return pk;
   }
 
-  async loadRegion(region) {
+  async loadRegion(region, { bypassCache = false } = {}) {
     await this.init();
     const regions = this.manifest.regions;
     const fname = own(regions, region) ? regions[region] : null;
     if (!fname) return null;
 
-    let entry = this.regionCache.get(region);
+    let entry = bypassCache ? null : this.regionCache.get(region);
     if (!entry) {
-      entry = fetchGzipJson(`${this.basePath}/levels/${fname}`).then(
+      entry = fetchGzipJson(`${this.basePath}/levels/${fname}`, { bypassCache }).then(
         (data) => {
           this.regionCache.set(region, data);
           return data;
         },
         (err) => {
-          this.regionCache.delete(region);
+          if (this.regionCache.get(region) === entry) this.regionCache.delete(region);
           throw err;
         }
       );
@@ -227,12 +302,20 @@ export class StaticMapStore {
       return hit;
     }
 
-    const regionMap = await this.loadRegion(run.region);
+    let regionMap = await this.loadRegion(run.region);
     if (!regionMap) {
       return { error: `Unknown tileset region: ${run.region}` };
     }
 
-    const levelDef = own(regionMap, run.levelPath) ? regionMap[run.levelPath] : null;
+    let levelDef = own(regionMap, run.levelPath) ? regionMap[run.levelPath] : null;
+    if (!levelDef && typeof caches !== "undefined") {
+      try {
+        regionMap = await this.loadRegion(run.region, { bypassCache: true });
+        levelDef = regionMap && own(regionMap, run.levelPath) ? regionMap[run.levelPath] : null;
+      } catch {
+        // Keep original not-found error if refresh fails offline
+      }
+    }
     if (!levelDef) {
       return { error: `Level definition not found: ${run.levelPath}` };
     }
