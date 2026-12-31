@@ -6,6 +6,14 @@
 const NODE_MARKER = "launching level for ";
 const NODE_PREFIXES = ["SolNode", "ClanNode", "SettlementNode", "TauNode"];
 const LP_MARKER = "/Lotus/Levels/Proc/";
+const INFO_PROC_MARKER = "Sys [Info]: /Lotus/Levels/Proc/";
+const STREAM_PROC_PREFIX = "Sys [Info]: ClientImpl::StreamRegion: ";
+const STREAM_PROC_MARKER = `${STREAM_PROC_PREFIX}${LP_MARKER}`;
+const STREAM_PREFETCH0_RE = /, prefetch=0(?:,|\s|$)/;
+const CLIENT_JOIN_MARKER = "Client joining mission in-progress:";
+const CLIENT_LOADED_MARKER = "Sys [Info]: Client loaded ";
+const CLIENT_LOADED_SUFFIX = " with MissionInfo:";
+const HUB_MISSION_MARKER = "EidolonMP.lua: Hub mission";
 const LP_PRIO_SUFFIX_RE = /^: \d+, prio: /;
 const LOG_HEADER_RE = / \[(?:Info|Diag|Warning|Error)\]: /;
 const MAX_LINE_CHARS = 65536;
@@ -17,8 +25,11 @@ const EMPTY_U8 = new Uint8Array(0);
 
 const asciiEncoder = new TextEncoder();
 const lineDecoder = new TextDecoder("utf-8", { ignoreBOM: true });
-const NODE_NEEDLE = asciiEncoder.encode(NODE_MARKER);
 const LP_NEEDLE = asciiEncoder.encode(LP_MARKER);
+const NODE_NEEDLE = asciiEncoder.encode(NODE_MARKER);
+const CLIENT_JOIN_NEEDLE = asciiEncoder.encode(CLIENT_JOIN_MARKER);
+const CLIENT_LOADED_NEEDLE = asciiEncoder.encode(CLIENT_LOADED_MARKER);
+const HUB_MISSION_NEEDLE = asciiEncoder.encode(HUB_MISSION_MARKER);
 
 function buildForwardSkip(needle) {
   const m = needle.length;
@@ -38,10 +49,15 @@ function buildBackwardSkip(needle) {
   return skip;
 }
 
-const NODE_SKIP_FWD = buildForwardSkip(NODE_NEEDLE);
-const LP_SKIP_FWD = buildForwardSkip(LP_NEEDLE);
-const NODE_SKIP_BWD = buildBackwardSkip(NODE_NEEDLE);
-const LP_SKIP_BWD = buildBackwardSkip(LP_NEEDLE);
+const SCAN_NEEDLES = [
+  LP_NEEDLE,
+  NODE_NEEDLE,
+  CLIENT_JOIN_NEEDLE,
+  CLIENT_LOADED_NEEDLE,
+  HUB_MISSION_NEEDLE,
+];
+const SCAN_SKIPS_FWD = SCAN_NEEDLES.map(buildForwardSkip);
+const SCAN_SKIPS_BWD = SCAN_NEEDLES.map(buildBackwardSkip);
 
 function findBytesForward(buf, start, end, needle, skip) {
   const m = needle.length;
@@ -114,8 +130,14 @@ function scanSingleLineBytes(bytes, stripBom, onLine) {
   let end = bytes.length;
   if (end > 0 && bytes[end - 1] === 13) end--;
   if (end === 0 || end > MAX_LINE_BYTES) return false;
-  const hasNode = findBytesForward(bytes, 0, end, NODE_NEEDLE, NODE_SKIP_FWD) !== -1;
-  if (!hasNode && (findBytesForward(bytes, 0, end, LP_NEEDLE, LP_SKIP_FWD) === -1 || !hasLpExt(bytes, 0, end))) {
+  let matched = false;
+  for (let k = 1; k < SCAN_NEEDLES.length; k++) {
+    if (findBytesForward(bytes, 0, end, SCAN_NEEDLES[k], SCAN_SKIPS_FWD[k]) !== -1) {
+      matched = true;
+      break;
+    }
+  }
+  if (!matched && (findBytesForward(bytes, 0, end, LP_NEEDLE, SCAN_SKIPS_FWD[0]) === -1 || !hasLpExt(bytes, 0, end))) {
     return false;
   }
   const line = decodeLineBytes(bytes, 0, end, stripBom);
@@ -123,63 +145,85 @@ function scanSingleLineBytes(bytes, stripBom, onLine) {
 }
 
 function scanRegionForward(buf, regionStart, regionEnd, isFileStart, onLine) {
-  let pos = regionStart;
-  let nextNode = findBytesForward(buf, pos, regionEnd, NODE_NEEDLE, NODE_SKIP_FWD);
-  let nextLp = findBytesForward(buf, pos, regionEnd, LP_NEEDLE, LP_SKIP_FWD);
+  const n = SCAN_NEEDLES.length;
+  const next = new Int32Array(n);
+  for (let k = 0; k < n; k++) {
+    next[k] = findBytesForward(buf, regionStart, regionEnd, SCAN_NEEDLES[k], SCAN_SKIPS_FWD[k]);
+  }
 
-  while (nextNode !== -1 || nextLp !== -1) {
-    const hit = (nextNode !== -1 && (nextLp === -1 || nextNode <= nextLp)) ? nextNode : nextLp;
+  for (;;) {
+    let hit = -1;
+    for (let k = 0; k < n; k++) {
+      if (next[k] !== -1 && (hit === -1 || next[k] < hit)) hit = next[k];
+    }
+    if (hit === -1) return false;
+
     const prevNl = hit > regionStart ? buf.lastIndexOf(10, hit - 1) : -1;
     const lineStart = prevNl >= regionStart ? prevNl + 1 : regionStart;
     const nextNl = buf.indexOf(10, hit);
     const lineEnd = (nextNl !== -1 && nextNl < regionEnd) ? nextNl : regionEnd;
     const trimmedEnd = (lineEnd > lineStart && buf[lineEnd - 1] === 13) ? lineEnd - 1 : lineEnd;
-    const hasNodeOnLine = nextNode !== -1 && nextNode < lineEnd;
+    let hasMetaOnLine = false;
+    for (let k = 1; k < n; k++) {
+      if (next[k] !== -1 && next[k] < lineEnd) {
+        hasMetaOnLine = true;
+        break;
+      }
+    }
 
-    if (trimmedEnd - lineStart <= MAX_LINE_BYTES && (hasNodeOnLine || hasLpExt(buf, lineStart, trimmedEnd))) {
+    if (trimmedEnd - lineStart <= MAX_LINE_BYTES && (hasMetaOnLine || hasLpExt(buf, lineStart, trimmedEnd))) {
       const line = decodeLineBytes(buf, lineStart, trimmedEnd, isFileStart && lineStart === 0);
       if (line !== null && onLine(line) === true) return true;
     }
 
-    pos = lineEnd + 1;
-    if (nextNode !== -1 && nextNode < pos) {
-      nextNode = pos < regionEnd ? findBytesForward(buf, pos, regionEnd, NODE_NEEDLE, NODE_SKIP_FWD) : -1;
-    }
-    if (nextLp !== -1 && nextLp < pos) {
-      nextLp = pos < regionEnd ? findBytesForward(buf, pos, regionEnd, LP_NEEDLE, LP_SKIP_FWD) : -1;
+    const pos = lineEnd + 1;
+    for (let k = 0; k < n; k++) {
+      if (next[k] !== -1 && next[k] < pos) {
+        next[k] = pos < regionEnd ? findBytesForward(buf, pos, regionEnd, SCAN_NEEDLES[k], SCAN_SKIPS_FWD[k]) : -1;
+      }
     }
   }
-  return false;
 }
 
 function scanRegionBackward(buf, regionStart, regionEnd, isFileStart, onLine) {
-  let pos = regionEnd;
-  let prevNode = findBytesBackward(buf, regionStart, pos, NODE_NEEDLE, NODE_SKIP_BWD);
-  let prevLp = findBytesBackward(buf, regionStart, pos, LP_NEEDLE, LP_SKIP_BWD);
+  const n = SCAN_NEEDLES.length;
+  const prev = new Int32Array(n);
+  for (let k = 0; k < n; k++) {
+    prev[k] = findBytesBackward(buf, regionStart, regionEnd, SCAN_NEEDLES[k], SCAN_SKIPS_BWD[k]);
+  }
 
-  while (prevNode !== -1 || prevLp !== -1) {
-    const hit = (prevNode !== -1 && (prevLp === -1 || prevNode >= prevLp)) ? prevNode : prevLp;
+  for (;;) {
+    let hit = -1;
+    for (let k = 0; k < n; k++) {
+      if (prev[k] !== -1 && prev[k] > hit) hit = prev[k];
+    }
+    if (hit === -1) return false;
+
     const prevNl = hit > regionStart ? buf.lastIndexOf(10, hit - 1) : -1;
     const lineStart = prevNl >= regionStart ? prevNl + 1 : regionStart;
     const nextNl = buf.indexOf(10, hit);
     const lineEnd = (nextNl !== -1 && nextNl < regionEnd) ? nextNl : regionEnd;
     const trimmedEnd = (lineEnd > lineStart && buf[lineEnd - 1] === 13) ? lineEnd - 1 : lineEnd;
-    const hasNodeOnLine = prevNode !== -1 && prevNode >= lineStart;
+    let hasMetaOnLine = false;
+    for (let k = 1; k < n; k++) {
+      if (prev[k] !== -1 && prev[k] >= lineStart) {
+        hasMetaOnLine = true;
+        break;
+      }
+    }
 
-    if (trimmedEnd - lineStart <= MAX_LINE_BYTES && (hasNodeOnLine || hasLpExt(buf, lineStart, trimmedEnd))) {
+    if (trimmedEnd - lineStart <= MAX_LINE_BYTES && (hasMetaOnLine || hasLpExt(buf, lineStart, trimmedEnd))) {
       const line = decodeLineBytes(buf, lineStart, trimmedEnd, isFileStart && lineStart === 0);
       if (line !== null && onLine(line) === true) return true;
     }
 
-    pos = lineStart > regionStart ? lineStart - 1 : regionStart;
-    if (prevNode !== -1 && prevNode >= pos) {
-      prevNode = pos > regionStart ? findBytesBackward(buf, regionStart, pos, NODE_NEEDLE, NODE_SKIP_BWD) : -1;
-    }
-    if (prevLp !== -1 && prevLp >= pos) {
-      prevLp = pos > regionStart ? findBytesBackward(buf, regionStart, pos, LP_NEEDLE, LP_SKIP_BWD) : -1;
+    const pos = lineStart > regionStart ? lineStart - 1 : regionStart;
+    for (let k = 0; k < n; k++) {
+      if (prev[k] !== -1 && prev[k] >= pos) {
+        prev[k] = pos > regionStart ? findBytesBackward(buf, regionStart, pos, SCAN_NEEDLES[k], SCAN_SKIPS_BWD[k]) : -1;
+      }
     }
   }
-  return false;
 }
 
 function createAbortError() {
@@ -239,6 +283,86 @@ function parseLogSeconds(line) {
 }
 
 /**
+ * Extracts a prefixed Warframe node ID (SolNode / ClanNode / SettlementNode / TauNode + digits)
+ * starting at `start`, returning its base node ID and the end index after any optional `_suffix`.
+ * @param {string} text
+ * @param {number} start
+ * @returns {{ nodeId: string, cur: number } | null}
+ */
+function parsePrefixedNodeAt(text, start) {
+  let prefixLen = 0;
+  for (const prefix of NODE_PREFIXES) {
+    if (text.startsWith(prefix, start)) {
+      prefixLen = prefix.length;
+      break;
+    }
+  }
+  if (prefixLen === 0) return null;
+
+  let cur = start + prefixLen;
+  if (cur >= text.length) return null;
+  const firstDigit = text.charCodeAt(cur);
+  if (firstDigit < 48 || firstDigit > 57) return null;
+
+  while (cur < text.length) {
+    const ch = text.charCodeAt(cur);
+    if (ch < 48 || ch > 57) break;
+    cur++;
+  }
+
+  const baseEnd = cur;
+  // Accept Warframe node suffixes (e.g. SolNode177_EliteAlert, SolNode408_Hard, ClanNode2_Alert)
+  if (cur < text.length && text.charCodeAt(cur) === 95) {
+    cur++;
+    while (cur < text.length) {
+      const ch = text.charCodeAt(cur);
+      const isWord = (ch >= 48 && ch <= 57) || (ch >= 65 && ch <= 90) || (ch >= 97 && ch <= 122) || ch === 95;
+      if (!isWord) break;
+      cur++;
+    }
+  }
+
+  return { nodeId: detachStr(text.slice(start, baseEnd)), cur };
+}
+
+function extractClientMissionJsonNode(line, afterIdx, requireLoadedSuffix) {
+  const b0 = line.indexOf("{", afterIdx);
+  if (b0 === -1) return null;
+  let b1 = -1;
+  if (requireLoadedSuffix) {
+    const sIdx = line.indexOf(CLIENT_LOADED_SUFFIX, b0);
+    if (sIdx <= b0 || line.charCodeAt(sIdx - 1) !== 125) return null;
+    b1 = sIdx - 1;
+  } else {
+    b1 = line.lastIndexOf("}");
+  }
+  if (b1 <= b0 || b1 - b0 > 8192) return null;
+  let obj;
+  try {
+    obj = JSON.parse(line.slice(b0, b1 + 1));
+  } catch {
+    return null;
+  }
+  if (!obj || typeof obj.name !== "string") return null;
+  const parsed = parsePrefixedNodeAt(obj.name, 0);
+  return parsed && parsed.cur === obj.name.length ? parsed.nodeId : null;
+}
+
+function extractHubMissionNode(line) {
+  const idx = line.indexOf(HUB_MISSION_MARKER);
+  if (idx === -1) return null;
+  const raw = line.slice(idx + HUB_MISSION_MARKER.length).trim();
+  if (!raw) return null;
+  const parsed = parsePrefixedNodeAt(raw, 0);
+  return parsed && parsed.cur === raw.length ? parsed.nodeId : null;
+}
+
+function isSupportedProcLogLine(rawLine) {
+  return rawLine.includes(INFO_PROC_MARKER)
+    || (rawLine.includes(STREAM_PROC_MARKER) && STREAM_PREFETCH0_RE.test(rawLine));
+}
+
+/**
  * Parses a mission launch line for a node identifier and its target level path.
  * @param {string} line
  * @returns {{ nodeId: string, levelPath: string } | null}
@@ -247,41 +371,11 @@ export function extractNodeLaunch(line) {
   const idx = line.indexOf(NODE_MARKER);
   if (idx === -1) return null;
 
-  const start = idx + NODE_MARKER.length;
-  let prefixLen = 0;
-  for (const prefix of NODE_PREFIXES) {
-    if (line.startsWith(prefix, start)) {
-      prefixLen = prefix.length;
-      break;
-    }
-  }
-  if (prefixLen === 0) return null;
-
-  let cur = start + prefixLen;
-  if (cur >= line.length) return null;
-  const firstDigit = line.charCodeAt(cur);
-  if (firstDigit < 48 || firstDigit > 57) return null;
-
-  while (cur < line.length) {
-    const ch = line.charCodeAt(cur);
-    if (ch < 48 || ch > 57) break;
-    cur++;
-  }
-
-  const baseEnd = cur;
-  // Accept Warframe node suffixes (e.g. SolNode177_EliteAlert, SolNode408_Hard, ClanNode2_Alert)
-  if (cur < line.length && line.charCodeAt(cur) === 95) {
-    cur++;
-    while (cur < line.length) {
-      const ch = line.charCodeAt(cur);
-      const isWord = (ch >= 48 && ch <= 57) || (ch >= 65 && ch <= 90) || (ch >= 97 && ch <= 122) || ch === 95;
-      if (!isWord) break;
-      cur++;
-    }
-  }
+  const parsed = parsePrefixedNodeAt(line, idx + NODE_MARKER.length);
+  if (!parsed) return null;
+  const { nodeId, cur } = parsed;
 
   if (!line.startsWith(" (/Lotus/Levels/Proc/", cur)) return null;
-  const nodeId = detachStr(line.slice(start, baseEnd));
   const pathStart = cur + 2; // skip " ("
   const pathEnd = line.indexOf(")", pathStart);
   const rawPath = pathEnd !== -1 ? line.slice(pathStart, pathEnd) : line.slice(pathStart).trim();
@@ -311,25 +405,35 @@ export function extractLayoutEntry(line) {
   const pos = trimmed.indexOf(LP_MARKER);
   if (pos === -1) return null;
 
+  let isStreamRegion = false;
   // Reject if there's non-log-prefix junk immediately before unless it's a bare path or EE.log Info line.
   if (pos > 0) {
     const before = trimmed.slice(0, pos);
-    if (!before.endsWith("Sys [Info]: ") && !before.endsWith(" ") && !before.endsWith("\t")) {
+    isStreamRegion = before.endsWith(STREAM_PROC_PREFIX);
+    if (!before.endsWith("Sys [Info]: ") && !isStreamRegion && !before.endsWith(" ") && !before.endsWith("\t")) {
       return null;
     }
   }
 
   let candidate = trimmed.slice(pos);
-  // Stop at whitespace if someone pasted trailing text on the same line,
-  // or strip FSM::LoadLevel client/host-migration ": <idx>, prio: ..." suffix.
-  const ws = candidate.search(/\s/);
-  if (ws !== -1) {
-    if (ws > 4 && candidate.startsWith(".lp:", ws - 4) && LP_PRIO_SUFFIX_RE.test(candidate.slice(ws - 1))) {
-      candidate = candidate.slice(0, ws - 1);
-    } else {
-      // Only allow trailing text when it's clearly a pasted snippet, not a mid-sentence log message
-      if (pos > 0 && trimmed.slice(0, pos).includes("Sys [Info]: ")) return null;
-      candidate = candidate.slice(0, ws);
+  if (isStreamRegion) {
+    // Only accept active region streams (prefetch=0), ignoring background town/landscape preloads (prefetch=1).
+    if (!STREAM_PREFETCH0_RE.test(candidate)) return null;
+    const comma = candidate.indexOf(".lp, ");
+    if (comma === -1) return null;
+    candidate = candidate.slice(0, comma + 3);
+  } else {
+    // Stop at whitespace if someone pasted trailing text on the same line,
+    // or strip FSM::LoadLevel client/host-migration ": <idx>, prio: ..." suffix.
+    const ws = candidate.search(/\s/);
+    if (ws !== -1) {
+      if (ws > 4 && candidate.startsWith(".lp:", ws - 4) && LP_PRIO_SUFFIX_RE.test(candidate.slice(ws - 1))) {
+        candidate = candidate.slice(0, ws - 1);
+      } else {
+        // Only allow trailing text when it's clearly a pasted snippet, not a mid-sentence log message
+        if (pos > 0 && trimmed.slice(0, pos).includes("Sys [Info]: ")) return null;
+        candidate = candidate.slice(0, ws);
+      }
     }
   }
 
@@ -363,6 +467,7 @@ export function extractLayoutEntry(line) {
 export function createLogScanner() {
   let activeNode = "";
   let activeNodeLevelPath = "";
+  let pendingNode = "";
   let lastLayoutFullPath = "";
   let lastLayoutNode = "";
   let lineCount = 0;
@@ -376,6 +481,7 @@ export function createLogScanner() {
       if (rawLine.includes(NODE_MARKER)) {
         lastLayoutFullPath = "";
         lastLayoutNode = "";
+        pendingNode = "";
         const launch = extractNodeLaunch(rawLine);
         if (launch) {
           activeNode = launch.nodeId;
@@ -388,14 +494,48 @@ export function createLogScanner() {
         return;
       }
 
+      if (rawLine.includes(CLIENT_JOIN_MARKER)) {
+        const idx = rawLine.indexOf(CLIENT_JOIN_MARKER);
+        lastLayoutFullPath = "";
+        lastLayoutNode = "";
+        activeNode = "";
+        activeNodeLevelPath = "";
+        pendingNode = extractClientMissionJsonNode(rawLine, idx + CLIENT_JOIN_MARKER.length, false) || "";
+        return;
+      }
+
+      if (rawLine.includes(HUB_MISSION_MARKER)) {
+        lastLayoutFullPath = "";
+        lastLayoutNode = "";
+        activeNode = "";
+        activeNodeLevelPath = "";
+        pendingNode = extractHubMissionNode(rawLine) || "";
+        return;
+      }
+
+      if (rawLine.includes(CLIENT_LOADED_MARKER) && rawLine.includes(CLIENT_LOADED_SUFFIX)) {
+        const idx = rawLine.indexOf(CLIENT_LOADED_MARKER);
+        const loadedNode = extractClientMissionJsonNode(rawLine, idx + CLIENT_LOADED_MARKER.length, true);
+        if (!loadedNode) return;
+        if (lastLayoutFullPath && !lastLayoutNode && runs.length > 0) {
+          lastLayoutNode = loadedNode;
+          runs[runs.length - 1].nodeId = loadedNode;
+        } else if (!lastLayoutFullPath && !activeNode) {
+          pendingNode = loadedNode;
+        }
+        return;
+      }
+
       if (rawLine.indexOf(".lp") === -1 || rawLine.indexOf(LP_MARKER) === -1) return;
       // In EE.log files, real layout loads are emitted on "Sys [Info]: /Lotus/Levels/Proc/..."
-      if (LOG_HEADER_RE.test(rawLine) && !rawLine.includes("Sys [Info]: /Lotus/Levels/Proc/")) return;
+      // or active "Sys [Info]: ClientImpl::StreamRegion: /Lotus/Levels/Proc/..., prefetch=0".
+      if (LOG_HEADER_RE.test(rawLine) && !isSupportedProcLogLine(rawLine)) return;
 
       // Returning to Orbiter (PlayerShip) clears any pending mission launch node and dedupe state
       if (rawLine.includes("/Lotus/Levels/Proc/PlayerShip/")) {
         activeNode = "";
         activeNodeLevelPath = "";
+        pendingNode = "";
         lastLayoutFullPath = "";
         lastLayoutNode = "";
         return;
@@ -404,13 +544,25 @@ export function createLogScanner() {
       const parsed = extractLayoutEntry(rawLine);
       if (!parsed) return;
 
-      // Only bind activeNode when its launched levelPath matches this .lp's levelPath
+      // Only bind activeNode when its launched levelPath matches this .lp's levelPath;
+      // otherwise consume one-shot pendingNode (from client join / hub elevator / pre-stream Client loaded).
       let matchedNode = "";
       if (activeNode && activeNodeLevelPath === parsed.levelPath) {
         matchedNode = activeNode;
-      } else if (activeNode && activeNodeLevelPath !== parsed.levelPath) {
-        activeNode = "";
-        activeNodeLevelPath = "";
+      } else {
+        if (activeNode && activeNodeLevelPath !== parsed.levelPath) {
+          activeNode = "";
+          activeNodeLevelPath = "";
+        }
+        if (pendingNode) {
+          matchedNode = pendingNode;
+          pendingNode = "";
+        }
+      }
+
+      // Preserve node on duplicate emissions of the same .lp (e.g. prio line + StreamRegion)
+      if (!matchedNode && parsed.fullPath === lastLayoutFullPath) {
+        matchedNode = lastLayoutNode;
       }
 
       if (lastLayoutFullPath === parsed.fullPath && lastLayoutNode === matchedNode) {
@@ -464,28 +616,37 @@ async function parseLogFileReverse(file, onProgress, signal, chunkBytes) {
   }
 
   let targetLevelPath = null;
+  let lastTargetIdx = -1;
   const collectedLines = [];
   let stopped = false;
 
   const onReverseLine = (rawLine) => {
     if (rawLine.length > MAX_LINE_CHARS) return false;
-    if (rawLine.includes(NODE_MARKER)) {
+    if (rawLine.includes(NODE_MARKER) || rawLine.includes(CLIENT_JOIN_MARKER) || rawLine.includes(HUB_MISSION_MARKER)) {
       if (targetLevelPath !== null) {
         collectedLines.push(rawLine);
         stopped = true;
         return true;
       }
+      // Any post-mission Client loaded collected after a later launch/join belongs to that unloaded attempt.
+      collectedLines.length = 0;
+      return false;
+    }
+
+    if (rawLine.includes(CLIENT_LOADED_MARKER) && rawLine.includes(CLIENT_LOADED_SUFFIX)) {
+      collectedLines.push(rawLine);
       return false;
     }
 
     if (rawLine.indexOf(".lp") === -1 || rawLine.indexOf(LP_MARKER) === -1) return false;
-    if (LOG_HEADER_RE.test(rawLine) && !rawLine.includes("Sys [Info]: /Lotus/Levels/Proc/")) return false;
+    if (LOG_HEADER_RE.test(rawLine) && !isSupportedProcLogLine(rawLine)) return false;
 
     if (rawLine.includes("/Lotus/Levels/Proc/PlayerShip/")) {
       if (targetLevelPath !== null) {
         stopped = true;
         return true;
       }
+      collectedLines.length = 0;
       return false;
     }
 
@@ -495,14 +656,21 @@ async function parseLogFileReverse(file, onProgress, signal, chunkBytes) {
     if (targetLevelPath === null) {
       targetLevelPath = parsed.levelPath;
       collectedLines.push(rawLine);
+      lastTargetIdx = collectedLines.length - 1;
       return false;
     }
 
     if (parsed.levelPath === targetLevelPath) {
       collectedLines.push(rawLine);
+      lastTargetIdx = collectedLines.length - 1;
       return false;
     }
 
+    // Any Client loaded lines collected between this earlier mission's .lp and targetLevelPath
+    // belonged to the earlier mission (post-.lp backfill), not to targetLevelPath.
+    if (lastTargetIdx !== -1) {
+      collectedLines.length = lastTargetIdx + 1;
+    }
     stopped = true;
     return true;
   };

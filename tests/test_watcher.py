@@ -666,6 +666,63 @@ class TestWatcherTrayAndHeadless(unittest.TestCase):
                     self.assertEqual(rc, 1)
                     acq.assert_not_called()
 
+    def test_stream_region_client_nodes_and_hub_missions_parity(self):
+        # 1. StreamRegion prefetch=0 accepted, prefetch=1 ignored, retroactive Client loaded emits node update
+        sc = watcher.LogScanner()
+        lp1 = "/Lotus/Levels/Proc/Zariman/ZarimanDirectionalSurvival/CQ2sBQpAAI2sBQIAAA.lp"
+        self.assertIsNone(
+            watcher.parse_event(
+                b"55.000 Sys [Info]: ClientImpl::StreamRegion: /Lotus/Levels/Proc/Grineer/GrineerAsteroid/PRE1.lp, layer=500, autonomous=0, prefetch=1, priority=low"
+            )
+        )
+        ev_lp = watcher.parse_event(
+            f"100.000 Sys [Info]: {lp1}: 0, prio: 1, layer: 1".encode()
+        )
+        self.assertEqual(sc.feed(ev_lp), (lp1, None))
+        # Duplicate StreamRegion for same .lp is deduped
+        ev_stream_dup = watcher.parse_event(
+            f"100.100 Sys [Info]: ClientImpl::StreamRegion: {lp1}, layer=1, autonomous=0, prefetch=0, priority=high".encode()
+        )
+        self.assertIsNone(sc.feed(ev_stream_dup))
+        # Retroactive Client loaded emits (lp1, node)
+        ev_cl = watcher.parse_event(
+            b'104.500 Sys [Info]: Client loaded {"difficulty":"","name":"SolNode232_ActiveMission"} with MissionInfo:'
+        )
+        self.assertEqual(sc.feed(ev_cl), (lp1, "SolNode232_ActiveMission"))
+        # Duplicate Client loaded does not re-emit
+        self.assertIsNone(sc.feed(ev_cl))
+
+        # 2. scan_initial reverse parity for ESO Zone 2 -> Zone 3 and EidolonMP hub missions
+        with tempfile.TemporaryDirectory() as td:
+            eso_path = os.path.join(td, "eso_EE.log")
+            with open(eso_path, "wb") as f:
+                f.write(
+                    b'1358.404 Script [Info]: ThemedSquadOverlay.lua: LoadLevelMsg received. Client joining mission in-progress: {"name":"SolNode802","quest":""}\n'
+                    b"1359.180 Sys [Info]: /Lotus/Levels/Proc/Infestation/InfestedCorpusShipDarkSector/E2lg.lp: 1, prio: 1, layer: 513\n"
+                    b"1359.351 Sys [Info]: ClientImpl::StreamRegion: /Lotus/Levels/Proc/Infestation/InfestedCorpusShipDarkSector/E2lg.lp, layer=513, autonomous=0, prefetch=0, priority=high\n"
+                    b'1364.218 Sys [Info]: Client loaded {"name":"SolNode802","quest":""} with MissionInfo:\n'
+                    b"1443.483 Sys [Info]: ClientImpl::StreamRegion: /Lotus/Levels/Proc/Corpus/CorpusGasCityDarkSector/C8KM.lp, layer=514, autonomous=0, prefetch=0, priority=high\n"
+                )
+            st = watcher.LiveState(threading.Event())
+            lw = watcher.LogWatcher(eso_path, st, threading.Event(), quiet=True)
+            lw.scan_initial()
+            self.assertEqual(st.lp, "/Lotus/Levels/Proc/Corpus/CorpusGasCityDarkSector/C8KM.lp")
+            self.assertIsNone(st.node)
+
+            hub_path = os.path.join(td, "hub_EE.log")
+            with open(hub_path, "wb") as f:
+                f.write(
+                    b"8196.915 Script [Info]: EidolonMP.lua: Hub missionJunkyardQuestBountyA\n"
+                    b"8199.644 Sys [Info]: /Lotus/Levels/Proc/TauFornax/JunkyardToCasinoRacket/CBBQvwtS8VgcUy7A.lp\n"
+                    b"10967.953 Script [Info]: EidolonMP.lua: Hub missionTauNode123_Hard\n"
+                    b"10970.693 Sys [Info]: /Lotus/Levels/Proc/TauFornax/JunkyardToCasinoSpy/DFCEINOwdEIQqcEi.lp\n"
+                )
+            st2 = watcher.LiveState(threading.Event())
+            lw2 = watcher.LogWatcher(hub_path, st2, threading.Event(), quiet=True)
+            lw2.scan_initial()
+            self.assertEqual(st2.lp, "/Lotus/Levels/Proc/TauFornax/JunkyardToCasinoSpy/DFCEINOwdEIQqcEi.lp")
+            self.assertEqual(st2.node, "TauNode123_Hard")
+
 
 if __name__ == "__main__":
     unittest.main()

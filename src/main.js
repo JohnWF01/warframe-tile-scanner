@@ -794,6 +794,15 @@ async function bootstrap() {
           || pendingRunKey === key) {
         return;
       }
+      if (activeRun && activeRun.fullPath === lp && activeSpatial) {
+        activeRun = { ...activeRun, nodeId: cleanNode };
+        refreshPanels(true, true);
+        const params = new URLSearchParams();
+        params.set("lp", activeRun.fullPath);
+        if (cleanNode) params.set("node", cleanNode);
+        history.replaceState(null, "", `#${params.toString()}`);
+        return;
+      }
       const parsed = extractLayoutEntry(lp);
       if (!parsed) return;
       const wasInWorkspace = landingView.classList.contains("hidden");

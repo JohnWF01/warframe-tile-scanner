@@ -1137,3 +1137,89 @@ test("StaticMapStore persists .json.gz packs in Cache API with stale-while-reval
     globalThis.caches = prevCaches;
   }
 });
+
+test("log-parser parses ClientImpl::StreamRegion (prefetch=0 only), client nodeIds, and EidolonMP hub launches with full/reverse parity", async () => {
+  // 1. StreamRegion prefetch=0 accepted; prefetch=1 ignored; deduped with prio line
+  const streamOnlyLog = [
+    '10.000 Sys [Info]: /Lotus/Levels/Proc/PlayerShip/AeAg.lp',
+    '50.000 Sys [Info]: Client loaded {"name":"SolNode802","quest":""} with MissionInfo:',
+    '55.000 Sys [Info]: ClientImpl::StreamRegion: /Lotus/Levels/Proc/Grineer/GrineerAsteroid/PREFETCH1.lp, layer=500, autonomous=0, prefetch=1, priority=low, 4 root types to stream',
+    '58.416 Sys [Info]: ClientImpl::StreamRegion: /Lotus/Levels/Proc/Orokin/OrokinTowerDarkSector/AfQA.lp, layer=512, autonomous=0, prefetch=0, priority=high, 9 root types to stream',
+    '225.386 Sys [Info]: ClientImpl::StreamRegion: /Lotus/Levels/Proc/Infestation/InfestedCorpusShipDarkSector/E2lg.lp, layer=513, autonomous=0, prefetch=0, priority=high, 12 root types to stream',
+  ].join("\n");
+  const fullStream = parseLogText(streamOnlyLog);
+  assert.equal(fullStream.runs.length, 2);
+  assert.equal(fullStream.runs[0].code, "AfQA");
+  assert.equal(fullStream.runs[0].nodeId, "SolNode802");
+  assert.equal(fullStream.runs[1].code, "E2lg");
+  assert.equal(fullStream.runs[1].nodeId, "");
+  const revStream = await parseLogFile(new Blob([streamOnlyLog]), null, { latestOnly: true, chunkBytes: 96 });
+  assert.equal(revStream.runs.length, 1);
+  assert.equal(revStream.runs[0].code, "E2lg");
+  assert.equal(revStream.runs[0].nodeId, "");
+
+  // 2. Lobby client: .lp arrives BEFORE Client loaded ... with MissionInfo: (backfill + reverse parity)
+  const lobbyClientLog = [
+    '100.000 Sys [Info]: /Lotus/Levels/Proc/Zariman/ZarimanDirectionalSurvival/CQ2sBQpAAI2sBQIAAA.lp: 0, prio: 1, layer: 1, (0, 0, 0, 1), autonomous: 0',
+    '100.100 Sys [Info]: ClientImpl::StreamRegion: /Lotus/Levels/Proc/Zariman/ZarimanDirectionalSurvival/CQ2sBQpAAI2sBQIAAA.lp, layer=1, autonomous=0, prefetch=0, priority=high, 8 root types to stream',
+    '104.500 Sys [Info]: Client loaded {"difficulty":"","voidTier":"VoidT5","quest":"","name":"SolNode232_ActiveMission"} with MissionInfo:',
+  ].join("\n");
+  const fullLobby = parseLogText(lobbyClientLog);
+  assert.equal(fullLobby.runs.length, 1);
+  assert.equal(fullLobby.runs[0].nodeId, "SolNode232");
+  const revLobby = await parseLogFile(new Blob([lobbyClientLog]), null, { latestOnly: true, chunkBytes: 80 });
+  assert.equal(revLobby.runs.length, 1);
+  assert.equal(revLobby.runs[0].nodeId, "SolNode232");
+
+  // 3. ESO Zone 2 (Client joining + prio + StreamRegion + Client loaded) -> Zone 3 (StreamRegion):
+  //    Zone 2's post-.lp Client loaded must NOT leak onto Zone 3 in reverse scan.
+  const esoTransitionLog = [
+    '1358.404 Script [Info]: ThemedSquadOverlay.lua: LoadLevelMsg received. Client joining mission in-progress: {"name":"SolNode802","quest":""}',
+    '1359.180 Sys [Info]: /Lotus/Levels/Proc/Infestation/InfestedCorpusShipDarkSector/E2lg.lp: 1, prio: 1, layer: 513, (500, 500, 500, 1), autonomous: 0',
+    '1359.351 Sys [Info]: ClientImpl::StreamRegion: /Lotus/Levels/Proc/Infestation/InfestedCorpusShipDarkSector/E2lg.lp, layer=513, autonomous=0, prefetch=0, priority=high, 12 root types to stream',
+    '1364.218 Sys [Info]: Client loaded {"name":"SolNode802","quest":""} with MissionInfo:',
+    '1443.483 Sys [Info]: ClientImpl::StreamRegion: /Lotus/Levels/Proc/Corpus/CorpusGasCityDarkSector/C8KM.lp, layer=514, autonomous=0, prefetch=0, priority=high, 14 root types to stream',
+  ].join("\n");
+  const fullEso = parseLogText(esoTransitionLog);
+  assert.equal(fullEso.runs.length, 2);
+  assert.equal(fullEso.runs[0].code, "E2lg");
+  assert.equal(fullEso.runs[0].nodeId, "SolNode802");
+  assert.equal(fullEso.runs[1].code, "C8KM");
+  assert.equal(fullEso.runs[1].nodeId, "");
+  const revEso = await parseLogFile(new Blob([esoTransitionLog]), null, { latestOnly: true, chunkBytes: 80 });
+  assert.equal(revEso.runs.length, 1);
+  assert.equal(revEso.runs[0].code, "C8KM");
+  assert.equal(revEso.runs[0].nodeId, "");
+
+  // 4. Aborted Client loaded after PlayerShip must NOT leak backward onto previous mission
+  const abortedAfterShip = [
+    '100.000 Sys [Info]: /Lotus/Levels/Proc/Corpus/CorpusShipCapture/AAAABBBB.lp: 0, prio: 1, layer: 1',
+    '200.000 Sys [Info]: /Lotus/Levels/Proc/PlayerShip/AeAg.lp',
+    '210.000 Sys [Info]: Client loaded {"name":"SolNode999","quest":""} with MissionInfo:',
+  ].join("\n");
+  const fullAborted = parseLogText(abortedAfterShip);
+  assert.equal(fullAborted.runs.length, 1);
+  assert.equal(fullAborted.runs[0].nodeId, "");
+  const revAborted = await parseLogFile(new Blob([abortedAfterShip]), null, { latestOnly: true, chunkBytes: 64 });
+  assert.equal(revAborted.runs.length, 1);
+  assert.equal(revAborted.runs[0].nodeId, "");
+
+  // 5. EidolonMP.lua hub elevator launches (prefixed node accepted; non-prefixed bounty clears prior node)
+  const hubLog = [
+    '561.327 Script [Info]: EidolonMP.lua: Hub missionSolNode231_Hard',
+    '561.715 Sys [Info]: /Lotus/Levels/Proc/Zariman/ZarimanDirectionalExterminate/LDT5MjfB4VMSV3Q.lp',
+    '8196.915 Script [Info]: EidolonMP.lua: Hub missionJunkyardQuestBountyA',
+    '8199.644 Sys [Info]: /Lotus/Levels/Proc/TauFornax/JunkyardToCasinoRacket/CBBQvwtS8VgcUy7A.lp',
+    '10967.953 Script [Info]: EidolonMP.lua: Hub missionTauNode123_Hard',
+    '10970.693 Sys [Info]: /Lotus/Levels/Proc/TauFornax/JunkyardToCasinoSpy/DFCEINOwdEIQqcEi.lp',
+  ].join("\n");
+  const fullHub = parseLogText(hubLog);
+  assert.equal(fullHub.runs.length, 3);
+  assert.equal(fullHub.runs[0].nodeId, "SolNode231");
+  assert.equal(fullHub.runs[1].nodeId, "");
+  assert.equal(fullHub.runs[2].nodeId, "TauNode123");
+  const revHub = await parseLogFile(new Blob([hubLog]), null, { latestOnly: true, chunkBytes: 64 });
+  assert.equal(revHub.runs.length, 1);
+  assert.equal(revHub.runs[0].code, "DFCEINOwdEIQqcEi");
+  assert.equal(revHub.runs[0].nodeId, "TauNode123");
+});

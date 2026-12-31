@@ -44,6 +44,12 @@ MAX_LP_LEN = 4096
 
 LAUNCH_MARKER = "launching level for "
 INFO_PROC_MARKER = "Sys [Info]: /Lotus/Levels/Proc/"
+STREAM_PROC_PREFIX = "Sys [Info]: ClientImpl::StreamRegion: "
+STREAM_PROC_MARKER = STREAM_PROC_PREFIX + "/Lotus/Levels/Proc/"
+CLIENT_JOIN_MARKER = "Client joining mission in-progress:"
+CLIENT_LOADED_MARKER = "Sys [Info]: Client loaded "
+CLIENT_LOADED_SUFFIX = " with MissionInfo:"
+HUB_MISSION_MARKER = "EidolonMP.lua: Hub mission"
 PLAYERSHIP_MARKER = "/Lotus/Levels/Proc/PlayerShip/"
 
 LAUNCH_RE = re.compile(
@@ -51,7 +57,9 @@ LAUNCH_RE = re.compile(
 )
 LP_VALID_RE = re.compile(r"^/Lotus/Levels/Proc/[A-Za-z0-9_./+-]+\.lp$")
 LP_PRIO_SUFFIX_RE = re.compile(r"^: \d+, prio: ")
+STREAM_PREFETCH0_RE = re.compile(r", prefetch=0(?:,|\s|$)")
 NODE_VALID_RE = re.compile(r"^[A-Za-z0-9_]{1,64}$")
+PREFIXED_NODE_RE = re.compile(r"^(?:SolNode|ClanNode|SettlementNode|TauNode)\d+(?:_[A-Za-z0-9_]+)?$")
 
 TRAY_CLASS_PROD = "WarframeTileScannerTrayWindow"
 TRAY_CLASS_DEV = "WarframeTileScannerTrayWindowDev"
@@ -128,11 +136,43 @@ def detect_ee_log():
     return next((p for p in candidates if os.path.exists(p)), candidates[0])
 
 
+def validate_prefixed_node(node):
+    if not isinstance(node, str) or len(node) > 64:
+        return None
+    return node if PREFIXED_NODE_RE.match(node) else None
+
+
+def _extract_client_json_node(line, after_idx, require_loaded_suffix):
+    b0 = line.find("{", after_idx)
+    if b0 == -1:
+        return None
+    if require_loaded_suffix:
+        s_idx = line.find(CLIENT_LOADED_SUFFIX, b0)
+        if s_idx <= b0 or line[s_idx - 1] != "}":
+            return None
+        b1 = s_idx - 1
+    else:
+        b1 = line.rfind("}")
+    if b1 <= b0 or b1 - b0 > 8192:
+        return None
+    try:
+        obj = json.loads(line[b0:b1 + 1])
+    except ValueError:
+        return None
+    return validate_prefixed_node(obj.get("name")) if isinstance(obj, dict) else None
+
+
 def parse_event(raw_bytes):
-    """Classify one raw log line into ('launch', node, dir) | ('playership',) | ('lp', lp, dir) | None."""
+    """Classify one raw log line into a mission-boundary or layout event tuple, or None."""
     if len(raw_bytes) > MAX_PARTIAL_LINE_BYTES:
         return None
-    if b"launching level for " not in raw_bytes and b"/Lotus/Levels/Proc/" not in raw_bytes:
+    if (
+        b"launching level for " not in raw_bytes
+        and b"/Lotus/Levels/Proc/" not in raw_bytes
+        and b"Client joining mission in-progress:" not in raw_bytes
+        and b"Sys [Info]: Client loaded " not in raw_bytes
+        and b"EidolonMP.lua: Hub mission" not in raw_bytes
+    ):
         return None
     line = raw_bytes.decode("utf-8", errors="replace").lstrip("\ufeff").rstrip("\r")
     if LAUNCH_MARKER in line:
@@ -144,17 +184,40 @@ def parse_event(raw_bytes):
         if level_dir.endswith(".lp"):
             level_dir = level_dir[:-3]
         return ("launch", node, level_dir if node else None)
+    cj_idx = line.find(CLIENT_JOIN_MARKER)
+    if cj_idx != -1:
+        return ("pending_node", _extract_client_json_node(line, cj_idx + len(CLIENT_JOIN_MARKER), False))
+    hub_idx = line.find(HUB_MISSION_MARKER)
+    if hub_idx != -1:
+        raw_node = line[hub_idx + len(HUB_MISSION_MARKER):].strip()
+        return ("pending_node", validate_prefixed_node(raw_node))
+    cl_idx = line.find(CLIENT_LOADED_MARKER)
+    if cl_idx != -1 and CLIENT_LOADED_SUFFIX in line:
+        node = _extract_client_json_node(line, cl_idx + len(CLIENT_LOADED_MARKER), True)
+        return ("client_loaded", node) if node else None
     idx = line.find(INFO_PROC_MARKER)
-    if idx == -1:
-        return None
-    rest = line[idx + len("Sys [Info]: "):].strip()
-    if rest.startswith(PLAYERSHIP_MARKER):
-        return ("playership",)
-    prio_idx = rest.find(".lp: ")
-    if prio_idx != -1 and LP_PRIO_SUFFIX_RE.match(rest[prio_idx + 3:]):
-        rest = rest[:prio_idx + 3]
-    lp = validate_lp(rest)
-    return ("lp", lp, lp.rsplit("/", 1)[0]) if lp else None
+    if idx != -1:
+        rest = line[idx + len("Sys [Info]: "):].strip()
+        if rest.startswith(PLAYERSHIP_MARKER):
+            return ("playership",)
+        prio_idx = rest.find(".lp: ")
+        if prio_idx != -1 and LP_PRIO_SUFFIX_RE.match(rest[prio_idx + 3:]):
+            rest = rest[:prio_idx + 3]
+        lp = validate_lp(rest)
+        return ("lp", lp, lp.rsplit("/", 1)[0]) if lp else None
+    s_idx = line.find(STREAM_PROC_MARKER)
+    if s_idx != -1:
+        rest = line[s_idx + len(STREAM_PROC_PREFIX):].strip()
+        if not STREAM_PREFETCH0_RE.search(rest):
+            return None
+        if rest.startswith(PLAYERSHIP_MARKER):
+            return ("playership",)
+        comma_idx = rest.find(".lp, ")
+        if comma_idx == -1:
+            return None
+        lp = validate_lp(rest[:comma_idx + 3])
+        return ("lp", lp, lp.rsplit("/", 1)[0]) if lp else None
+    return None
 
 
 class LogScanner:
@@ -166,6 +229,7 @@ class LogScanner:
     def reset(self):
         self.active_node = None
         self.active_level = None
+        self.pending_node = None
         self.last_lp = None
         self.last_node = None
 
@@ -174,17 +238,39 @@ class LogScanner:
             return None
         kind = event[0]
         if kind == "launch":
-            self.last_lp = self.last_node = None
+            self.last_lp = self.last_node = self.pending_node = None
             self.active_node, self.active_level = event[1], event[2]
+            return None
+        if kind == "pending_node":
+            self.last_lp = self.last_node = None
+            self.active_node = self.active_level = None
+            self.pending_node = event[1]
+            return None
+        if kind == "client_loaded":
+            node = event[1]
+            if not node:
+                return None
+            if self.last_lp and self.last_node is None:
+                self.last_node = node
+                return (self.last_lp, node)
+            if self.last_lp is None and self.active_node is None:
+                self.pending_node = node
             return None
         if kind == "playership":
             self.reset()
             return None
         _, lp, lp_dir = event
+        node = None
         if self.active_node and self.active_level == lp_dir:
             node = self.active_node
         else:
-            self.active_node = self.active_level = node = None
+            if self.active_node and self.active_level != lp_dir:
+                self.active_node = self.active_level = None
+            if self.pending_node:
+                node = self.pending_node
+                self.pending_node = None
+        if node is None and lp == self.last_lp:
+            node = self.last_node
         if lp == self.last_lp and node == self.last_node:
             return None
         self.last_lp, self.last_node = lp, node
@@ -317,34 +403,44 @@ class LogWatcher(threading.Thread):
             self.offset, self.prev_ino, self.prev_birth_ns = 0, st.st_ino, file_birth_ns(st)
             return
 
-        collected, target_dir, stopped = [], None, False
+        collected, target_dir, last_target_idx, stopped = [], None, -1, False
         pos, right_tail, right_oversized = st.st_size, b"", False
         next_offset = st.st_size
         tail_oversized = False
         first_chunk = True
 
         def handle_rev(raw):
-            nonlocal target_dir, stopped
+            nonlocal target_dir, last_target_idx, stopped
             ev = parse_event(raw)
             if not ev:
                 return
             kind = ev[0]
-            if kind == "launch":
-                collected.append(ev)
+            if kind in ("launch", "pending_node"):
                 if target_dir is not None:
+                    collected.append(ev)
                     stopped = True
+                else:
+                    collected.clear()
+                    collected.append(ev)
+            elif kind == "client_loaded":
+                collected.append(ev)
             elif kind == "playership":
                 if target_dir is not None:
                     stopped = True
                 else:
+                    collected.clear()
                     collected.append(ev)
             else:
                 if target_dir is None:
                     target_dir = ev[2]
                     collected.append(ev)
+                    last_target_idx = len(collected) - 1
                 elif ev[2] == target_dir:
                     collected.append(ev)
+                    last_target_idx = len(collected) - 1
                 else:
+                    if last_target_idx != -1:
+                        del collected[last_target_idx + 1:]
                     stopped = True
 
         try:
@@ -389,7 +485,13 @@ class LogWatcher(threading.Thread):
                         right_tail, right_oversized = b"", False
                         if not stopped:
                             nl_first = chunk.find(b"\n")
-                            has_marker = b"/Lotus/Levels/Proc/" in chunk or b"launching level for " in chunk
+                            has_marker = (
+                                b"/Lotus/Levels/Proc/" in chunk
+                                or b"launching level for " in chunk
+                                or b"Client joining mission in-progress:" in chunk
+                                or b"Sys [Info]: Client loaded " in chunk
+                                or b"EidolonMP.lua: Hub mission" in chunk
+                            )
                             inner_lo = 0 if start == 0 else nl_first + 1
                             if has_marker and inner_lo < nl_last:
                                 for raw in reversed(chunk[inner_lo:nl_last].split(b"\n")):
