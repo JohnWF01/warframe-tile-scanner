@@ -701,25 +701,6 @@ export function buildWorldMesh(nav, xform3d, mode = "both") {
   };
 }
 
-export function fallbackRoomY(rm) {
-  if (!rm) return 0;
-  const pts = rm.portalPts;
-  if (Array.isArray(pts) && pts.length > 0) {
-    let sumY = 0;
-    let count = 0;
-    for (let i = 0; i < pts.length; i++) {
-      const y = pts[i]?.[1];
-      if (Number.isFinite(y)) {
-        sumY += y;
-        count++;
-      }
-    }
-    if (count > 0) return sumY / count;
-  }
-  if (Number.isFinite(rm.origin?.[1])) return rm.origin[1];
-  return Number.isFinite(rm.portalCenter?.[1]) ? rm.portalCenter[1] : 0;
-}
-
 function buildFallbackQuadMesh(rectXZ, y) {
   if (!rectXZ || rectXZ.length < 3) return null;
   let minX = Infinity, maxX = -Infinity, minZ = Infinity, maxZ = -Infinity;
@@ -1104,6 +1085,7 @@ uniform vec3 uOrigin;
 uniform float uStepMinor;
 uniform float uStepMajor;
 uniform float uFadeRadius;
+uniform float uAlphaScale;
 out vec4 outColor;
 
 float gridFactor(vec2 coord, float stepSize) {
@@ -1118,7 +1100,7 @@ void main() {
   float major = gridFactor(vWorldPos.xz, uStepMajor);
   float dist = length(vWorldPos.xz - uOrigin.xz);
   float fade = 1.0 - smoothstep(uFadeRadius * 0.25, uFadeRadius, dist);
-  float alpha = max(minor * 0.055, major * 0.125) * fade;
+  float alpha = max(minor * 0.055, major * 0.125) * fade * uAlphaScale;
   if (alpha < 0.002) discard;
   outColor = vec4(vec3(0.56, 0.65, 0.76), alpha);
 }
@@ -1339,6 +1321,7 @@ export class MapCanvasRenderer {
       uStepMinor: gl.getUniformLocation(this.gridProg, "uStepMinor"),
       uStepMajor: gl.getUniformLocation(this.gridProg, "uStepMajor"),
       uFadeRadius: gl.getUniformLocation(this.gridProg, "uFadeRadius"),
+      uAlphaScale: gl.getUniformLocation(this.gridProg, "uAlphaScale"),
     };
 
     // Static unit quad for procedural GPU floor grid
@@ -1364,6 +1347,8 @@ export class MapCanvasRenderer {
     if (!gl || !b) return;
     if (b.triVao) gl.deleteVertexArray(b.triVao);
     if (b.triBuf) gl.deleteBuffer(b.triBuf);
+    if (b.fbTriVao) gl.deleteVertexArray(b.fbTriVao);
+    if (b.fbTriBuf) gl.deleteBuffer(b.fbTriBuf);
     if (b.slabVao) gl.deleteVertexArray(b.slabVao);
     if (b.slabBuf) gl.deleteBuffer(b.slabBuf);
     if (b.lineVao) gl.deleteVertexArray(b.lineVao);
@@ -1390,25 +1375,29 @@ export class MapCanvasRenderer {
     if (!gl || items.length === 0) return null;
 
     let triVertTotal = 0;
+    let fbTriVertTotal = 0;
     let slabVertTotal = 0;
     let lineVertTotal = 0;
     let rimVertTotal = 0;
 
     for (let i = 0; i < items.length; i++) {
-      const src = useClean ? items[i]._cleanSrc : items[i]._rawSrc;
+      const it = items[i];
+      const src = useClean ? it._cleanSrc : it._rawSrc;
       if (!src) continue;
-      triVertTotal += src.triVertCount;
+      if (it.isFallback) fbTriVertTotal += src.triVertCount;
+      else triVertTotal += src.triVertCount;
       slabVertTotal += src.slabVertCount;
       lineVertTotal += (src.lines?.length || 0) / 3;
       rimVertTotal += (src.rimLines?.length || 0) / 3;
     }
 
     const triData = new Float32Array(triVertTotal * 7);
+    const fbTriData = new Float32Array(fbTriVertTotal * 7);
     const slabData = new Float32Array(slabVertTotal * 7);
     const lineData = new Float32Array(lineVertTotal * 4);
     const rimData = new Float32Array(rimVertTotal * 4);
 
-    let tp = 0, sp = 0, lp = 0, rp = 0;
+    let tp = 0, ftp = 0, sp = 0, lp = 0, rp = 0;
     for (let i = 0; i < items.length; i++) {
       const it = items[i];
       const src = useClean ? it._cleanSrc : it._rawSrc;
@@ -1416,10 +1405,18 @@ export class MapCanvasRenderer {
       const id = it.itemId;
 
       const tv = src.triVerts;
-      for (let k = 0; k < tv.length; k += 6) {
-        triData[tp++] = tv[k];     triData[tp++] = tv[k + 1]; triData[tp++] = tv[k + 2];
-        triData[tp++] = tv[k + 3]; triData[tp++] = tv[k + 4]; triData[tp++] = tv[k + 5];
-        triData[tp++] = id;
+      if (it.isFallback) {
+        for (let k = 0; k < tv.length; k += 6) {
+          fbTriData[ftp++] = tv[k];     fbTriData[ftp++] = tv[k + 1]; fbTriData[ftp++] = tv[k + 2];
+          fbTriData[ftp++] = tv[k + 3]; fbTriData[ftp++] = tv[k + 4]; fbTriData[ftp++] = tv[k + 5];
+          fbTriData[ftp++] = id;
+        }
+      } else {
+        for (let k = 0; k < tv.length; k += 6) {
+          triData[tp++] = tv[k];     triData[tp++] = tv[k + 1]; triData[tp++] = tv[k + 2];
+          triData[tp++] = tv[k + 3]; triData[tp++] = tv[k + 4]; triData[tp++] = tv[k + 5];
+          triData[tp++] = id;
+        }
       }
 
       const sv = src.slabVerts;
@@ -1475,6 +1472,7 @@ export class MapCanvasRenderer {
     };
 
     const triG = makePosNormIdVao(triData);
+    const fbTriG = makePosNormIdVao(fbTriData);
     const slabG = makePosNormIdVao(slabData);
     const lineG = makePosIdVao(lineData);
     const rimG = makePosIdVao(rimData);
@@ -1483,6 +1481,9 @@ export class MapCanvasRenderer {
       triVao: triG.vao,
       triBuf: triG.buf,
       triVertCount: triVertTotal,
+      fbTriVao: fbTriG.vao,
+      fbTriBuf: fbTriG.buf,
+      fbTriVertCount: fbTriVertTotal,
       slabVao: slabG.vao,
       slabBuf: slabG.buf,
       slabVertCount: slabVertTotal,
@@ -1591,15 +1592,14 @@ export class MapCanvasRenderer {
     for (let i = 0; i < this.spatial.rooms.length; i++) {
       const rm = this.spatial.rooms[i];
       const nav = this.navMap.get(rm.prefab);
-      const fbY = nav ? 0 : fallbackRoomY(rm);
       const mesh = nav
         ? buildWorldMesh(nav, rm.xform3d, modeKey)
-        : buildFallbackQuadMesh(rm.rectXZ, fbY);
+        : buildFallbackQuadMesh(rm.rectXZ, rm.portalCenter[1]);
       addItem(
         `r:${rm.idx}`,
         { isCap: false, roomPos: i, room: rm, idx: rm.idx },
         mesh,
-        nav ? { nav, xform3d: rm.xform3d } : { fbRect: rm.rectXZ, fbY }
+        nav ? { nav, xform3d: rm.xform3d } : { fbRect: rm.rectXZ, fbY: rm.portalCenter[1] }
       );
     }
 
@@ -1740,7 +1740,7 @@ export class MapCanvasRenderer {
       let bestAlong = null;
       for (const rm of this.spatial.rooms) {
         const m = this.gpuMeshes.get(`r:${rm.idx}`);
-        const c = m ? m.meanCenter : [rm.portalCenter[0], fallbackRoomY(rm), rm.portalCenter[2]];
+        const c = m ? m.meanCenter : rm.portalCenter;
         const vx = c[0] - this.cam.tx;
         const vy = c[1] - this.cam.ty;
         const vz = c[2] - this.cam.tz;
@@ -2467,7 +2467,7 @@ export class MapCanvasRenderer {
     const m = this.gpuMeshes.get(`r:${rm.idx}`);
     const b = m?.bounds3d;
     const cx = b ? (b[0] + b[3]) * 0.5 : rm.portalCenter[0];
-    const cy = b ? (b[1] + b[4]) * 0.5 : fallbackRoomY(rm);
+    const cy = b ? (b[1] + b[4]) * 0.5 : rm.portalCenter[1];
     const cz = b ? (b[2] + b[5]) * 0.5 : rm.portalCenter[2];
     const radius = b
       ? Math.max(12, Math.hypot(b[3] - b[0], b[4] - b[1], b[5] - b[2]) * 0.5)
@@ -2604,7 +2604,7 @@ export class MapCanvasRenderer {
         expand(b[0], b[1], b[2]);
         expand(b[3], b[4], b[5]);
       } else {
-        const ry = fallbackRoomY(r);
+        const ry = r.portalCenter[1];
         for (const pt of r.rectXZ) expand(pt[0], ry, pt[1]);
       }
     }
@@ -3002,101 +3002,133 @@ export class MapCanvasRenderer {
     this._updateItemTexture(gl);
 
     // 0. Bake overhead GPU shadow map ONLY when geometry/clean/caps changed (1 draw call; 0ms while moving!)
-    const shadowsEnabled = Boolean(vis.shadows && this._shadowReady);
-    if (shadowsEnabled && this._shadowDirty && batch) {
+    const shadowsEnabled = Boolean(vis.shadows && this._shadowReady && batch && batch.triVertCount > 0);
+    if (shadowsEnabled && this._shadowDirty) {
       this._bakeShadowMap(gl, batch);
     }
 
     gl.clearColor(0.039, 0.043, 0.055, 1.0);
     gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT);
 
-    // 1. Procedural CAD reference floor grid (1 draw call)
-    const visibleSpanM = Math.max(this.width, this.height) / Math.max(0.15, zoom);
-    const stepMinor = zoom > 5.2 ? 10 : (zoom > 1.7 ? 25 : 50);
-    const stepMajor = stepMinor * 4;
-    const fadeRadius = clamp(visibleSpanM * 0.95, 220, 2600);
+    if (batch) {
+      // 1. Batched Shaded 3D Floors & Extruded Floor Slabs (opaque navmesh geometry, writes depth)
+      if ((batch.slabVao && batch.slabVertCount > 0) || (batch.triVao && batch.triVertCount > 0)) {
+        gl.useProgram(this.floorProg);
+        gl.uniformMatrix4fv(this.floorLoc.uMVP, false, mvp);
+        gl.uniform3f(this.floorLoc.uViewDir, viewDir[0], viewDir[1], viewDir[2]);
+        gl.uniform3f(this.floorLoc.uTarget, target[0], target[1], target[2]);
+        gl.uniform1f(this.floorLoc.uDepthSpan, depthSpan);
+        gl.uniformMatrix4fv(this.floorLoc.uLightMVP, false, this._lightMVP);
+        gl.uniform4f(
+          this.floorLoc.uShadowParams,
+          shadowsEnabled ? 1.0 : 0.0,
+          this._shadowBias,
+          1.0 / SHADOW_SIZE,
+          this._shadowSpanM
+        );
 
-    gl.useProgram(this.gridProg);
-    gl.depthMask(false);
-    gl.depthFunc(gl.LEQUAL);
-    gl.uniformMatrix4fv(this.gridLoc.uMVP, false, mvp);
-    gl.uniform3f(this.gridLoc.uOrigin, this.cam.tx, this.layoutMeanY, this.cam.tz);
-    gl.uniform1f(this.gridLoc.uExtent, fadeRadius * 1.25);
-    gl.uniform1f(this.gridLoc.uStepMinor, stepMinor);
-    gl.uniform1f(this.gridLoc.uStepMajor, stepMajor);
-    gl.uniform1f(this.gridLoc.uFadeRadius, fadeRadius);
-    gl.bindVertexArray(this.gridVao);
-    gl.drawArrays(gl.TRIANGLES, 0, 6);
-    gl.depthMask(true);
+        gl.activeTexture(gl.TEXTURE0);
+        gl.bindTexture(gl.TEXTURE_2D, this.shadowTex);
+        gl.uniform1i(this.floorLoc.uShadowMap, 0);
+        gl.uniform1i(this.floorLoc.uItemTex, 1);
 
-    if (!batch) {
-      gl.bindVertexArray(null);
-      return;
+        gl.enable(gl.POLYGON_OFFSET_FILL);
+        gl.depthFunc(gl.LEQUAL);
+        gl.depthMask(true);
+
+        // 1a. ALL architectural floor slabs (1 draw call)
+        if (batch.slabVao && batch.slabVertCount > 0) {
+          gl.polygonOffset(1.4, 1.4);
+          gl.uniform1f(this.floorLoc.uIsSlab, 1.0);
+          gl.bindVertexArray(batch.slabVao);
+          gl.drawArrays(gl.TRIANGLES, 0, batch.slabVertCount);
+        }
+
+        // 1b. ALL walkable 3D floors with height-aware drop shadows (1 draw call)
+        if (batch.triVao && batch.triVertCount > 0) {
+          gl.polygonOffset(1.1, 1.1);
+          gl.uniform1f(this.floorLoc.uIsSlab, 0.0);
+          gl.bindVertexArray(batch.triVao);
+          gl.drawArrays(gl.TRIANGLES, 0, batch.triVertCount);
+        }
+        gl.disable(gl.POLYGON_OFFSET_FILL);
+      }
+
+      // 2. Batched Lines: Slab Dark Underside Rims + Visible 1px Borders (2 draw calls!)
+      if ((batch.rimVao && batch.rimCount > 0) || (batch.lineVao && batch.lineCount > 0)) {
+        gl.useProgram(this.lineProg);
+        gl.uniformMatrix4fv(this.lineLoc.uMVP, false, mvp);
+        gl.uniform3f(this.lineLoc.uViewDir, viewDir[0], viewDir[1], viewDir[2]);
+        gl.uniform3f(this.lineLoc.uTarget, target[0], target[1], target[2]);
+        gl.uniform1f(this.lineLoc.uDepthSpan, depthSpan);
+        gl.uniform1i(this.lineLoc.uItemTex, 1);
+
+        // 2a. Crisp dark underside rim lines along slab bottoms (1 draw call)
+        if (batch.rimVao && batch.rimCount > 0) {
+          gl.depthFunc(gl.LEQUAL);
+          gl.uniform1f(this.lineLoc.uLineMode, 2.0);
+          gl.bindVertexArray(batch.rimVao);
+          gl.drawArrays(gl.LINES, 0, batch.rimCount);
+        }
+
+        // 2b. ALL visible 1px architectural borders (1 draw call)
+        if (batch.lineVao && batch.lineCount > 0) {
+          gl.depthFunc(gl.LEQUAL);
+          gl.uniform1f(this.lineLoc.uLineMode, 0.0);
+          gl.bindVertexArray(batch.lineVao);
+          gl.drawArrays(gl.LINES, 0, batch.lineCount);
+        }
+      }
     }
 
-    // 2. Batched Shaded 3D Floors & Extruded Floor Slabs (2 draw calls total!)
-    gl.useProgram(this.floorProg);
-    gl.uniformMatrix4fv(this.floorLoc.uMVP, false, mvp);
-    gl.uniform3f(this.floorLoc.uViewDir, viewDir[0], viewDir[1], viewDir[2]);
-    gl.uniform3f(this.floorLoc.uTarget, target[0], target[1], target[2]);
-    gl.uniform1f(this.floorLoc.uDepthSpan, depthSpan);
-    gl.uniformMatrix4fv(this.floorLoc.uLightMVP, false, this._lightMVP);
-    gl.uniform4f(
-      this.floorLoc.uShadowParams,
-      shadowsEnabled ? 1.0 : 0.0,
-      this._shadowBias,
-      1.0 / SHADOW_SIZE,
-      this._shadowSpanM
-    );
+    // 3. Procedural CAD reference floor grid — sits strictly beneath the lowest floor,
+    // depth-tested against opaque rooms and faded smoothly when looking from underneath
+    const gridAlphaScale = clamp((this.cam.pitch + 10) / 12, 0, 1);
+    if (gridAlphaScale > 0.005) {
+      const visibleSpanM = Math.max(this.width, this.height) / Math.max(0.15, zoom);
+      const stepMinor = zoom > 5.2 ? 10 : (zoom > 1.7 ? 25 : 50);
+      const stepMajor = stepMinor * 4;
+      const fadeRadius = clamp(visibleSpanM * 0.95, 220, 2600);
+      const gridY = this.layoutBounds ? (this.layoutBounds[1] - 2.0) : (this.layoutMeanY - 2.0);
 
-    gl.activeTexture(gl.TEXTURE0);
-    gl.bindTexture(gl.TEXTURE_2D, this.shadowTex);
-    gl.uniform1i(this.floorLoc.uShadowMap, 0);
-    gl.uniform1i(this.floorLoc.uItemTex, 1);
-
-    gl.enable(gl.POLYGON_OFFSET_FILL);
-    gl.depthFunc(gl.LEQUAL);
-    gl.depthMask(true);
-
-    // 2a. ALL architectural floor slabs (1 draw call)
-    if (batch.slabVao && batch.slabVertCount > 0) {
-      gl.polygonOffset(1.4, 1.4);
-      gl.uniform1f(this.floorLoc.uIsSlab, 1.0);
-      gl.bindVertexArray(batch.slabVao);
-      gl.drawArrays(gl.TRIANGLES, 0, batch.slabVertCount);
+      gl.useProgram(this.gridProg);
+      gl.depthMask(false);
+      gl.depthFunc(gl.LEQUAL);
+      gl.uniformMatrix4fv(this.gridLoc.uMVP, false, mvp);
+      gl.uniform3f(this.gridLoc.uOrigin, this.cam.tx, gridY, this.cam.tz);
+      gl.uniform1f(this.gridLoc.uExtent, fadeRadius * 1.25);
+      gl.uniform1f(this.gridLoc.uStepMinor, stepMinor);
+      gl.uniform1f(this.gridLoc.uStepMajor, stepMajor);
+      gl.uniform1f(this.gridLoc.uFadeRadius, fadeRadius);
+      gl.uniform1f(this.gridLoc.uAlphaScale, gridAlphaScale);
+      gl.bindVertexArray(this.gridVao);
+      gl.drawArrays(gl.TRIANGLES, 0, 6);
+      gl.depthMask(true);
     }
 
-    // 2b. ALL walkable 3D floors with height-aware drop shadows (1 draw call)
-    if (batch.triVao && batch.triVertCount > 0) {
+    // 4. Translucent fallback room quads (no depth writes, no shadows — never occlude real rooms)
+    if (batch && batch.fbTriVao && batch.fbTriVertCount > 0) {
+      gl.useProgram(this.floorProg);
+      gl.uniformMatrix4fv(this.floorLoc.uMVP, false, mvp);
+      gl.uniform3f(this.floorLoc.uViewDir, viewDir[0], viewDir[1], viewDir[2]);
+      gl.uniform3f(this.floorLoc.uTarget, target[0], target[1], target[2]);
+      gl.uniform1f(this.floorLoc.uDepthSpan, depthSpan);
+      gl.uniformMatrix4fv(this.floorLoc.uLightMVP, false, this._lightMVP);
+      gl.uniform4f(this.floorLoc.uShadowParams, 0.0, this._shadowBias, 1.0 / SHADOW_SIZE, this._shadowSpanM);
+      gl.activeTexture(gl.TEXTURE0);
+      gl.bindTexture(gl.TEXTURE_2D, this.shadowTex);
+      gl.uniform1i(this.floorLoc.uShadowMap, 0);
+      gl.uniform1i(this.floorLoc.uItemTex, 1);
+
+      gl.enable(gl.POLYGON_OFFSET_FILL);
       gl.polygonOffset(1.1, 1.1);
+      gl.depthFunc(gl.LEQUAL);
+      gl.depthMask(false);
       gl.uniform1f(this.floorLoc.uIsSlab, 0.0);
-      gl.bindVertexArray(batch.triVao);
-      gl.drawArrays(gl.TRIANGLES, 0, batch.triVertCount);
-    }
-    gl.disable(gl.POLYGON_OFFSET_FILL);
-
-    // 3. Batched Lines: Slab Dark Underside Rims + Visible 1px Borders (2 draw calls!)
-    gl.useProgram(this.lineProg);
-    gl.uniformMatrix4fv(this.lineLoc.uMVP, false, mvp);
-    gl.uniform3f(this.lineLoc.uViewDir, viewDir[0], viewDir[1], viewDir[2]);
-    gl.uniform3f(this.lineLoc.uTarget, target[0], target[1], target[2]);
-    gl.uniform1f(this.lineLoc.uDepthSpan, depthSpan);
-    gl.uniform1i(this.lineLoc.uItemTex, 1);
-
-    // 3a. Crisp dark underside rim lines along slab bottoms (1 draw call)
-    if (batch.rimVao && batch.rimCount > 0) {
-      gl.depthFunc(gl.LEQUAL);
-      gl.uniform1f(this.lineLoc.uLineMode, 2.0);
-      gl.bindVertexArray(batch.rimVao);
-      gl.drawArrays(gl.LINES, 0, batch.rimCount);
-    }
-
-    // 3b. ALL visible 1px architectural borders (1 draw call)
-    if (batch.lineVao && batch.lineCount > 0) {
-      gl.depthFunc(gl.LEQUAL);
-      gl.uniform1f(this.lineLoc.uLineMode, 0.0);
-      gl.bindVertexArray(batch.lineVao);
-      gl.drawArrays(gl.LINES, 0, batch.lineCount);
+      gl.bindVertexArray(batch.fbTriVao);
+      gl.drawArrays(gl.TRIANGLES, 0, batch.fbTriVertCount);
+      gl.disable(gl.POLYGON_OFFSET_FILL);
+      gl.depthMask(true);
     }
 
     gl.bindVertexArray(null);
@@ -3222,7 +3254,7 @@ export class MapCanvasRenderer {
 
       const mesh = this.gpuMeshes.get(`r:${rm.idx}`);
       const cx3 = mesh ? mesh.meanCenter[0] : rm.portalCenter[0];
-      const cy3 = mesh ? mesh.meanY + 1.5 : fallbackRoomY(rm);
+      const cy3 = mesh ? mesh.meanY + 1.5 : rm.portalCenter[1];
       const cz3 = mesh ? mesh.meanCenter[2] : rm.portalCenter[2];
       const p = projectPoint3D(cx3, cy3, cz3, mvp, w, h);
       if (p[0] < -120 || p[0] > w + 120 || p[1] < -40 || p[1] > h + 40) continue;

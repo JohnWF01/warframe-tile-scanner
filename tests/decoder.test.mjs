@@ -9,7 +9,7 @@ import { extractLayoutEntry, extractNodeId, parseLogFile, parseLogText } from ".
 import { decodeCustomBase64, decodeLpCode, solveSpatialLayout, computeMainPath } from "../src/lp-decoder.js";
 import { predictGuaranteedNavPack, StaticMapStore } from "../src/data-store.js";
 import { hexToRgba, RoomLabelStore } from "../src/room-labels.js";
-import { buildOrthoViewProjectionMatrix, buildWorldMesh, computeCameraBasis, fallbackRoomY, projectPoint3D, wrapAngleDelta } from "../src/renderer.js";
+import { buildOrthoViewProjectionMatrix, buildWorldMesh, computeCameraBasis, projectPoint3D, wrapAngleDelta } from "../src/renderer.js";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const ROOT = path.resolve(__dirname, "..");
@@ -1293,21 +1293,8 @@ test("StaticMapStore.loadNavmeshesForSpatial emits onProgress immediately for al
   }
 });
 
-test("fallbackRoomY uses portal height average and renderer resizes on devicePixelRatio matchMedia change", async () => {
-  // 1. fallbackRoomY prefers portalPts average over giant skybox AABB midpoint portalCenter[1]
-  assert.equal(
-    fallbackRoomY({
-      portalCenter: [0, -197.7, 0],
-      origin: [0, 0, 0],
-      portalPts: [[10, 70, 0], [-10, 76, 5]],
-    }),
-    73
-  );
-  assert.equal(fallbackRoomY({ portalCenter: [0, -100, 0], origin: [0, 12, 0], portalPts: [] }), 12);
-  assert.equal(fallbackRoomY({ portalCenter: [0, 5, 0] }), 5);
-  assert.equal(fallbackRoomY(null), 0);
-
-  // 2. Mixed-DPI monitor move triggers matchMedia change -> resize() updates backing stores and re-arms query
+test("renderer resizes on devicePixelRatio matchMedia change", async () => {
+  // Mixed-DPI monitor move triggers matchMedia change -> resize() updates backing stores and re-arms query
   const { MapCanvasRenderer } = await import("../src/renderer.js");
   const prevWin = globalThis.window;
   const prevDoc = globalThis.document;
