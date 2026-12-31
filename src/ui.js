@@ -823,6 +823,9 @@ export function renderRoomEditor(container, spatial, selection, roomLabels, onCl
     edColorHex.classList.toggle("invalid", !norm);
     // Commit live only on full 6-digit hex; 3-digit shorthand commits on blur/Enter
     if (norm && stripped.length === 6) {
+      if (pendingColor === null && norm === getFallbackColor()) {
+        return;
+      }
       pendingColor = norm;
       syncColorUi(norm, true);
       if (activeColorPicker && activeColorPicker.anchorEl === edColorAnchor && activeColorPicker.popEl._syncFromHex) {

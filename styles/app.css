@@ -578,7 +578,7 @@ button.active {
    Workspace Topbar
    ========================================================================= */
 .topbar {
-  height: var(--topbar-h);
+  height: 44px;
   flex-shrink: 0;
   z-index: 40;
   display: flex;
@@ -2632,11 +2632,23 @@ button.active {
     max-height: calc(100% - 72px);
   }
   .stage.has-room-editor .breakdown-hud {
-    max-height: calc(100% - 296px);
+    max-height: max(120px, calc(100% - 296px));
   }
   .room-editor-pop {
     width: 260px;
     bottom: 58px;
     max-height: calc(100% - 68px);
+  }
+}
+
+@media (max-height: 540px) and (min-width: 641px) {
+  .stage.has-room-editor .breakdown-hud {
+    max-height: calc(100% - 28px);
+  }
+  .room-editor-pop {
+    left: auto;
+    right: 14px;
+    bottom: 58px;
+    max-height: calc(100% - 72px);
   }
 }
