@@ -622,6 +622,7 @@ test("parseLogFile latestOnly reverse scan matches full scan across tiny chunk b
       assert.equal(fwd.lineCount, truth.lineCount);
 
       const rev = await parseLogFile(blob, null, { latestOnly: true, chunkBytes });
+      assert.equal(rev.runs.length, expectedLast ? 1 : 0);
       const actualLast = rev.runs.length > 0 ? rev.runs[0] : null;
       sameRun(actualLast, expectedLast);
       if (truth.runs.length === 0) {
@@ -644,4 +645,238 @@ test("parseLogFile latestOnly reverse scan matches full scan across tiny chunk b
     () => parseLogFile(bigFiller, () => acMid.abort(), { latestOnly: true, chunkBytes: 1024, signal: acMid.signal }),
     (err) => err?.name === "AbortError"
   );
+});
+
+test("log-parser parses client/host-migration prio lines, TauNode launches, exact reverse lineCount, and linear dotless scans", async () => {
+  // 1. Client-side & host-migration FSM::LoadLevel prio lines (no bare .lp line)
+  const clientLog = [
+    "10.000 Sys [Info]: FSM::LoadLevel",
+    "10.001 Sys [Info]: /Lotus/Levels/Proc/Orokin/OrokinMoonSurvivalVoidEclipse/ClientCode1234.lp: 0, prio: 1, layer: 0, (0, 0, 0, 1), autonomous: 0",
+    "11.500 Sys [Info]: /Lotus/Levels/Proc/Orokin/OrokinMoonSurvivalVoidEclipse/ClientCode1234.lp(4294967295) finished loading resources, connect mode=0",
+    // Host log that prints both bare .lp and prio line must deduplicate to a single run
+    "20.000 Script [Info]: ThemedSquadOverlay.lua: Lobby::Host_StartMatch: launching level for TauNode155_Hard (/Lotus/Levels/Proc/TauHighMoon/HMFloraDefense)",
+    "20.500 Sys [Info]: /Lotus/Levels/Proc/TauHighMoon/HMFloraDefense/HostTauCode5678.lp",
+    "20.501 Sys [Info]: /Lotus/Levels/Proc/TauHighMoon/HMFloraDefense/HostTauCode5678.lp: 0, prio: 1, layer: 0, (0, 0, 0, 1), autonomous: 0",
+    // Host migration to a new client prio-only layout
+    "95.000 Sys [Info]: FSM::LoadLevel",
+    "95.001 Sys [Info]: /Lotus/Levels/Proc/Zariman/ZarimanDirectionalSurvival/MigratedCode99.lp: 1, prio: 0, layer: 0, (-1, 0, 0, 1), autonomous: 1",
+  ].join("\n") + "\n";
+
+  const full = parseLogText(clientLog);
+  assert.equal(full.runs.length, 3);
+  assert.equal(full.runs[0].code, "ClientCode1234");
+  assert.equal(full.runs[0].nodeId, "");
+  assert.equal(full.runs[1].code, "HostTauCode5678");
+  assert.equal(full.runs[1].nodeId, "TauNode155");
+  assert.equal(full.runs[2].code, "MigratedCode99");
+  assert.equal(full.runs[2].nodeId, "");
+
+  // Reverse latestOnly scan parity across tiny chunk boundaries
+  const rev = await parseLogFile(new Blob([clientLog]), null, { latestOnly: true, chunkBytes: 37 });
+  assert.equal(rev.runs.length, 1);
+  assert.equal(rev.runs[0].code, "MigratedCode99");
+  assert.equal(rev.runs[0].fullPath, "/Lotus/Levels/Proc/Zariman/ZarimanDirectionalSurvival/MigratedCode99.lp");
+
+  // Direct extractLayoutEntry also accepts pasted prio line and rejects finished-loading line
+  assert.equal(
+    extractLayoutEntry("10.001 Sys [Info]: /Lotus/Levels/Proc/Orokin/OrokinMoonSurvivalVoidEclipse/ClientCode1234.lp: 0, prio: 1, layer: 0")?.code,
+    "ClientCode1234"
+  );
+  assert.equal(
+    extractLayoutEntry("11.500 Sys [Info]: /Lotus/Levels/Proc/Orokin/OrokinMoonSurvivalVoidEclipse/ClientCode1234.lp(4294967295) finished loading resources"),
+    null
+  );
+
+  // 2. parseLogFileReverse returns exact lineCount when scanning to byte 0 without early stop
+  const fullReadLog = "filler line\n".repeat(50)
+    + "51.000 Sys [Info]: /Lotus/Levels/Proc/Zariman/ZarimanDirectionalSurvival/OnlyRun1234.lp\n";
+  const revFull = await parseLogFile(new Blob([fullReadLog]), null, { latestOnly: true, chunkBytes: 128 });
+  assert.equal(revFull.runs.length, 1);
+  assert.equal(revFull.lineCount, 51);
+
+  // 3. Linear-time hasLpExt scan on repeated dotless /Lotus/Levels/Proc/ lines
+  const dotless = "    levelOverride=/Lotus/Levels/Proc/Orokin/OrokinTowerDerelictCapture\n".repeat(6000);
+  const t0 = performance.now();
+  const dotlessRes = await parseLogFile(new Blob([dotless]), null, { latestOnly: true });
+  const elapsedMs = performance.now() - t0;
+  assert.equal(dotlessRes.runs.length, 0);
+  assert.ok(elapsedMs < 250, `dotless scan took too long (${elapsedMs.toFixed(1)}ms)`);
+});
+
+test("decodeLpCode handles quest EOF exit fittings, zero-padded tails, pl[14] validation, and portal width variants", () => {
+  const navBounds = readGzJson(path.join(DATA_DIR, "nav-bounds.json.gz"));
+  const getNavBounds = (pf) => navBounds[pf] || null;
+  const orokinPack = readGzJson(path.join(DATA_DIR, "levels", "Orokin.json.gz"));
+  const grineerPack = readGzJson(path.join(DATA_DIR, "levels", "Grineer.json.gz"));
+  const duviriPack = readGzJson(path.join(DATA_DIR, "levels", "Duviri.json.gz"));
+  const entratiPack = readGzJson(path.join(DATA_DIR, "levels", "EntratiLab.json.gz"));
+
+  // 1. Quest layouts omitting the final exit-edge fitting decode and solve cleanly
+  const moonLp = "/Lotus/Levels/Proc/Orokin/Quests/MoonQuestOrokinPortalOutpost";
+  const moonDec = decodeLpCode("AZGkhfHQBXAw8ORoUoRUgpsYc5jHA3I2kkiI", moonLp, orokinPack[moonLp]);
+  assert.ok(moonDec.layout, `MoonQuest failed: ${moonDec.error}`);
+  assert.equal(moonDec.layout.rooms.length, 16);
+  assert.equal(moonDec.layout.doors.length, 15);
+  assert.equal(moonDec.layout.doors[14].fitting, "NONE");
+  assert.equal(solveSpatialLayout(moonDec.layout, orokinPack[moonLp], getNavBounds).spatial.rooms.length, 16);
+
+  const fortLp = "/Lotus/Levels/Proc/Grineer/Quests/GrineerFortressIntroWarWithinQuest";
+  const fortDec = decodeLpCode("AiYQzkmCGlWGlI-pm22wRIkg", fortLp, grineerPack[fortLp]);
+  assert.ok(fortDec.layout, `WarWithin failed: ${fortDec.error}`);
+  assert.equal(fortDec.layout.rooms.length, 11);
+  assert.equal(fortDec.layout.doors.length, 10);
+  assert.equal(solveSpatialLayout(fortDec.layout, grineerPack[fortLp], getNavBounds).spatial.rooms.length, 11);
+
+  // 2. Duviri quest with extra all-zero trailing padding bytes decodes cleanly, while non-zero tail is rejected
+  const duvLp = "/Lotus/Levels/Proc/Duviri/Quests/DuviriQuestM1Start";
+  const duvDec = decodeLpCode("Z0cJRhUOMDCJTVWtTrnGBP4YayBwbLwjTjYYa4igAAAAAA", duvLp, duviriPack[duvLp]);
+  assert.ok(duvDec.layout, `DuviriQuest failed: ${duvDec.error}`);
+  assert.equal(duvDec.layout.rooms.length, 11);
+  assert.equal(solveSpatialLayout(duvDec.layout, duviriPack[duvLp], getNavBounds).spatial.rooms.length, 11);
+
+  const duvBad = decodeLpCode("Z0cJRhUOMDCJTVWtTrnGBP4YayBwbLwjTjYYa4igAAAAAQ", duvLp, duviriPack[duvLp]);
+  assert.ok(duvBad.error);
+
+  // 3. pl[14] (bdBits > 0) accepts valid bd index + zero pad, rejects non-zero trailing garbage
+  const oceanLp = "/Lotus/Levels/Proc/Grineer/Quests/GrineerOceanSpyMoonQuest";
+  const oceanOk = decodeLpCode("aYLiCEWlHGoDBlb3r+MABgA", oceanLp, grineerPack[oceanLp]);
+  assert.ok(oceanOk.layout, `GrineerOcean valid failed: ${oceanOk.error}`);
+  const oceanCorrupt = decodeLpCode("aYLiCEWlHGoDBlb3r+MABn8", oceanLp, grineerPack[oceanLp]);
+  assert.ok(oceanCorrupt.error, "Corrupted non-zero trailing bits in pl[14] layout should be rejected");
+
+  // 4. parsePortalWidth handles non-Portal<W>x width-bearing doorway names (e.g. HubRearChamber8x13m)
+  const entratiLp = "/Lotus/Levels/Proc/EntratiLab/EntratiSecretLabNecralisk";
+  const entratiDec = decodeLpCode("CUUZEjFEIQgA", entratiLp, entratiPack[entratiLp]);
+  assert.ok(entratiDec.layout);
+  const entratiSpatial = solveSpatialLayout(entratiDec.layout, entratiPack[entratiLp], getNavBounds).spatial;
+  assert.ok(entratiSpatial.doors.some((d) => d.width === 8), "Expected 8m doorway width from HubRearChamber8x13m / StreamToLandscape8x16m");
+});
+
+test("renderer supports dynamic open-world zHalf, focus+wheel zoom interruption, far-plane pick cap, and low-DPR resize", async () => {
+  // 1. Dynamic zHalf keeps large open-world coordinates inside [-1, 1] ndcZ
+  const vpLarge = buildOrthoViewProjectionMatrix([0, 2200, 0], 35, 44, 0.3, 1280, 720, 6800);
+  const proj = projectPoint3D(1600, 0, 1600, vpLarge.mvp, 1280, 720);
+  assert.ok(Math.abs(proj[3]) < 1, `Expected |ndcZ| < 1 with expanded zHalf, got ${proj[3]}`);
+  assert.equal(vpLarge.zHalf, 6800);
+
+  // 2. Unit-test MapCanvasRenderer methods with a minimal headless DOM/canvas shim
+  const { MapCanvasRenderer } = await import("../src/renderer.js");
+  const listeners = new Map();
+  const fakeCanvas = {
+    width: 0,
+    height: 0,
+    style: {},
+    parentElement: {
+      clientWidth: 0,
+      clientHeight: 0,
+      insertBefore() {},
+    },
+    getContext() { return null; },
+    addEventListener(type, fn) { listeners.set(type, fn); },
+    getBoundingClientRect() { return { left: 0, top: 0, width: 1280, height: 720 }; },
+    setPointerCapture() {},
+  };
+  const prevWin = globalThis.window;
+  const prevDoc = globalThis.document;
+  const prevRO = globalThis.ResizeObserver;
+  const prevRAF = globalThis.requestAnimationFrame;
+  const prevPerf = globalThis.performance;
+  let selectedRoomCalls = 0;
+  try {
+    globalThis.window = { innerWidth: 1280, innerHeight: 720, devicePixelRatio: 0.25 };
+    globalThis.document = {
+      createElement: () => ({
+        width: 0,
+        height: 0,
+        style: {},
+        className: "",
+        setAttribute() {},
+        getContext: () => null,
+      }),
+    };
+    globalThis.ResizeObserver = class { observe() {} disconnect() {} };
+    globalThis.requestAnimationFrame = () => 1;
+
+    const r = new MapCanvasRenderer(fakeCanvas, {
+      onSelectRoom: () => { selectedRoomCalls++; },
+    });
+    // Low DPR (0.25) on hidden 0x0 stage still clamps backing stores to >= 1x1
+    assert.ok(fakeCanvas.width >= 1 && fakeCanvas.height >= 1);
+    assert.ok(r.overlay.width >= 1 && r.overlay.height >= 1);
+
+    // _frameSphere uses MIN_ZOOM (0.2) instead of 0.5 for huge open-world rooms
+    r.width = 1280;
+    r.height = 720;
+    r.layoutRadius = 1700;
+    r._frameSphere(0, 0, 0, 1600);
+    assert.ok(r.goal.zoom < 0.5 && r.goal.zoom >= 0.2, `Expected zoom in [0.2, 0.5), got ${r.goal.zoom}`);
+
+    // Wheel-out right after _frameSphere zooms out from cam.zoom instead of jumping toward uncommitted goal.zoom
+    r.cam = { tx: 0, ty: 0, tz: 0, yaw: 35, pitch: 44, zoom: 2.2 };
+    r.goal = { ...r.cam };
+    r._frameSphere(200, 0, 200, 20);
+    assert.ok(r.goal.zoom > 10);
+    r._zoomAtScreen(640, 360, 0.95, false);
+    assert.ok(r.goal.zoom < 2.2, `Expected wheel-out to decrease zoom below 2.2, got ${r.goal.zoom}`);
+
+    // _pick3D rejects far-clipped geometry beyond 2 * _effectiveZHalf()
+    r.cam = { tx: 0, ty: 0, tz: 0, yaw: 0, pitch: 90, zoom: 1.0 };
+    r.layoutRadius = 100; // _effectiveZHalf() = 2500 -> far clip at y = -2500
+    r.spatial = { rooms: [{ idx: 0, portalCenter: [0, -3000, 0] }], caps: [] };
+    r.gpuMeshes.set("r:0", {
+      bounds3d: [-10, -3001, -10, 10, -2999, 10],
+      pickTris: new Float32Array([-10, -3000, -10, 10, -3000, -10, 0, -3000, 10]),
+      triCount: 1,
+    });
+    assert.equal(r._pick3D(640, 360, r.cam), null);
+
+    // pointercancel does not fire room selection click
+    r.drag = { pointerId: 1, mode: "pan", startX: 10, startY: 10, lastX: 10, lastY: 10, moved: false, button: 0 };
+    listeners.get("pointercancel")({ type: "pointercancel", pointerId: 1, clientX: 10, clientY: 10 });
+    assert.equal(selectedRoomCalls, 0);
+  } finally {
+    globalThis.window = prevWin;
+    globalThis.document = prevDoc;
+    globalThis.ResizeObserver = prevRO;
+    globalThis.requestAnimationFrame = prevRAF;
+    globalThis.performance = prevPerf;
+  }
+});
+
+test("RoomLabelStore preserves sibling-inherited colors across callout edits, normalizes default colors, and strips BOM on import", () => {
+  const surv = "/Lotus/Levels/Proc/Zariman/ZarimanDirectionalSurvival";
+  const ext = "/Lotus/Levels/Proc/Zariman/ZarimanDirectionalExterminate";
+  const defaults = {
+    tilesets: {
+      [surv]: {
+        rooms: {
+          IntShuttleBay: { callout: "Hangar" },
+          UnsafeColorRoom: { callout: "Bad", color: "#ff0000;background:url(evil)" },
+        },
+      },
+    },
+  };
+  const mem = new Map();
+  const fakeStorage = {
+    getItem: (k) => (mem.has(k) ? mem.get(k) : null),
+    setItem: (k, v) => mem.set(k, v),
+  };
+
+  const store = new RoomLabelStore(defaults, fakeStorage);
+  store.setRoomOverride(ext, "IntShuttleBay", { color: "#ff0000" });
+  assert.equal(store.getRoomInfo(surv, "IntShuttleBay")?.color, "#ff0000");
+
+  // Editing callout on default tileset room must preserve sibling-inherited color
+  store.setRoomOverride(surv, "IntShuttleBay", { callout: "Big Hangar", color: "#ff0000" });
+  const after = store.getRoomInfo(surv, "IntShuttleBay");
+  assert.equal(after?.callout, "Big Hangar");
+  assert.equal(after?.color, "#ff0000");
+
+  // Default-pack invalid colors are rejected via normalizeHexColor
+  assert.equal(store.getRoomInfo(surv, "UnsafeColorRoom")?.color, null);
+
+  // UTF-8 BOM-prefixed JSON imports cleanly
+  const imported = store.importJson('\uFEFF{"schemaVersion":1,"tilesets":{"/Lotus/Levels/Proc/Zariman/ZarimanDirectionalSurvival":{"IntPark":{"callout":"Park","color":"#22c55e"}}}}', true);
+  assert.equal(imported, 1);
+  assert.equal(store.getRoomInfo(surv, "IntPark")?.callout, "Park");
 });

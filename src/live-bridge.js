@@ -14,7 +14,7 @@ const LP_MARKER = "/Lotus/Levels/Proc/";
 const PLAYERSHIP_MARKER = "/Lotus/Levels/Proc/PlayerShip/";
 const LP_VALID_RE = /^\/Lotus\/Levels\/Proc\/[A-Za-z0-9_./+-]+\.lp$/;
 const NODE_RAW_RE = /^[A-Za-z0-9_]{1,64}$/;
-const NODE_BASE_RE = /^((?:SolNode|ClanNode|SettlementNode)\d{1,6})(?:_[A-Za-z0-9_]+)?$/;
+const NODE_BASE_RE = /^((?:SolNode|ClanNode|SettlementNode|TauNode)\d{1,6})(?:_[A-Za-z0-9_]+)?$/;
 const CRED_PAIR_RE = /^(\d{4,5})\.([A-Za-z0-9_-]{16,64})$/;
 const MAX_LP_LEN = 4096;
 const INITIAL_RETRY_MS = [350, 1000];
@@ -265,6 +265,7 @@ export class LiveBridge {
     this.storage = options.storage !== undefined ? options.storage : defaultCredsStorage();
     this.tabStorage = options.tabStorage !== undefined ? options.tabStorage : defaultTabStorage();
     this.permissions = options.permissions !== undefined ? options.permissions : defaultPermissions();
+    this.isFramed = typeof options.isFramed === "function" ? options.isFramed : defaultIsFramed;
     this.initialRetryMs = Array.isArray(options.initialRetryMs) ? options.initialRetryMs : INITIAL_RETRY_MS;
 
     this.status = "idle";
@@ -292,8 +293,12 @@ export class LiveBridge {
     return this.status === "connecting" || this.status === "connected" || this.status === "reconnecting";
   }
 
+  get isProbing() {
+    return this.silentOnFail && (this.controller !== null || this.retryTimer !== null);
+  }
+
   get canReconnect() {
-    return Boolean(this.lastCreds && this.status === "idle");
+    return Boolean(this.lastCreds && this.status === "idle" && !this.isProbing);
   }
 
   getState() {
@@ -377,6 +382,10 @@ export class LiveBridge {
   }
 
   connect(creds, { persist = true, silentOnFail = false } = {}) {
+    if (this.isFramed()) {
+      if (!silentOnFail) this._emit("error", "Live Mode is disabled inside an embedded frame.");
+      return false;
+    }
     const valid = creds ? parseCredPair(`${creds.port}.${creds.token}`) : null;
     if (!valid) {
       if (!silentOnFail) this._emit("error", "Invalid connect link.");
@@ -468,6 +477,9 @@ export class LiveBridge {
     const url = `http://127.0.0.1:${this.port}/state?after=${this.seq}`;
     const startedAt = Date.now();
 
+    let missionToDeliver = null;
+    let nextDelay = null;
+
     try {
       const res = await this.fetchImpl(url, {
         method: "GET",
@@ -475,10 +487,13 @@ export class LiveBridge {
         cache: "no-store",
         signal: ac.signal,
       });
-      if (this.controller === ac) this.controller = null;
-      if (myRun !== this.runId) return;
+      if (myRun !== this.runId) {
+        if (this.controller === ac) this.controller = null;
+        return;
+      }
 
       if (res.status === 401 || res.status === 403) {
+        if (this.controller === ac) this.controller = null;
         clearLiveSession(this.storage);
         setLiveTabMode(null, this.tabStorage);
         this.port = null;
@@ -494,10 +509,14 @@ export class LiveBridge {
       }
 
       if (!res.ok) {
-        throw new Error(`HTTP ${res.status}`);
+        if (this.controller === ac) this.controller = null;
+        const httpErr = new Error(`HTTP ${res.status}`);
+        httpErr.status = res.status;
+        throw httpErr;
       }
 
       const raw = await res.json();
+      if (this.controller === ac) this.controller = null;
       if (myRun !== this.runId) return;
 
       const payload = validateLivePayload(raw);
@@ -541,24 +560,31 @@ export class LiveBridge {
 
       if (payload.lp && payload.seq !== this.lastDeliveredSeq) {
         this.lastDeliveredSeq = payload.seq;
-        this.onMission({ lp: payload.lp, node: payload.node, seq: payload.seq });
+        missionToDeliver = { lp: payload.lp, node: payload.node, seq: payload.seq };
       }
 
       // Guard against tight loop if watcher responds instantly without blocking
       const elapsed = Date.now() - startedAt;
-      this._scheduleNext(myRun, elapsed < 100 ? 150 : 0);
+      nextDelay = elapsed < 100 ? 150 : 0;
     } catch (err) {
       if (this.controller === ac) this.controller = null;
       if (err?.name === "AbortError" || myRun !== this.runId) return;
 
       if (!this.everConnected) {
         if (this.silentOnFail) {
-          // Background watcher is no longer running — forget stale credentials quietly
-          clearLiveSession(this.storage);
-          setLiveTabMode(null, this.tabStorage);
+          if (this.initialRetryIdx < this.initialRetryMs.length) {
+            const delay = this.initialRetryMs[this.initialRetryIdx++];
+            this._scheduleNext(myRun, delay);
+            return;
+          }
+          // Transient 503 means watcher is running but busy — keep saved creds for 1-click Reconnect
+          if (err?.status !== 503) {
+            clearLiveSession(this.storage);
+            setLiveTabMode(null, this.tabStorage);
+            this.lastCreds = null;
+          }
           this.port = null;
           this.token = null;
-          this.lastCreds = null;
           this.silentOnFail = false;
           this._emit("idle", "");
           return;
@@ -590,6 +616,18 @@ export class LiveBridge {
       this.backoffIdx = Math.min(this.backoffIdx + 1, BACKOFF_MS.length - 1);
       this._emit("reconnecting", "Reconnecting to watcher…");
       this._scheduleNext(myRun, delay);
+      return;
+    }
+
+    if (missionToDeliver) {
+      try {
+        Promise.resolve(this.onMission(missionToDeliver)).catch(() => {});
+      } catch {
+        // Never let UI/render errors masquerade as watcher transport failures
+      }
+    }
+    if (nextDelay !== null) {
+      this._scheduleNext(myRun, nextDelay);
     }
   }
 }

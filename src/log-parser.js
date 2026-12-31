@@ -4,8 +4,9 @@
  */
 
 const NODE_MARKER = "launching level for ";
-const NODE_PREFIXES = ["SolNode", "ClanNode", "SettlementNode"];
+const NODE_PREFIXES = ["SolNode", "ClanNode", "SettlementNode", "TauNode"];
 const LP_MARKER = "/Lotus/Levels/Proc/";
+const LP_PRIO_SUFFIX_RE = /^: \d+, prio: /;
 const LOG_HEADER_RE = / \[(?:Info|Diag|Warning|Error)\]: /;
 const MAX_LINE_CHARS = 65536;
 // Any valid UTF-8 byte sequence produces >= ceil(bytes / 3) UTF-16 code units.
@@ -79,10 +80,8 @@ function findBytesBackward(buf, start, end, needle, skip) {
 // Fast ASCII ".lp" (0x2E 0x6C 0x70) check within buf[start..end)
 function hasLpExt(buf, start, end) {
   const limit = end - 2;
-  let p = buf.indexOf(46, start);
-  while (p !== -1 && p < limit) {
-    if (buf[p + 1] === 108 && buf[p + 2] === 112) return true;
-    p = buf.indexOf(46, p + 1);
+  for (let i = start; i < limit; i++) {
+    if (buf[i] === 46 && buf[i + 1] === 108 && buf[i + 2] === 112) return true;
   }
   return false;
 }
@@ -321,12 +320,17 @@ export function extractLayoutEntry(line) {
   }
 
   let candidate = trimmed.slice(pos);
-  // Stop at whitespace if someone pasted trailing text on the same line
+  // Stop at whitespace if someone pasted trailing text on the same line,
+  // or strip FSM::LoadLevel client/host-migration ": <idx>, prio: ..." suffix.
   const ws = candidate.search(/\s/);
   if (ws !== -1) {
-    // Only allow trailing text when it's clearly a pasted snippet, not a mid-sentence log message
-    if (pos > 0 && trimmed.slice(0, pos).includes("Sys [Info]: ")) return null;
-    candidate = candidate.slice(0, ws);
+    if (ws > 4 && candidate.startsWith(".lp:", ws - 4) && LP_PRIO_SUFFIX_RE.test(candidate.slice(ws - 1))) {
+      candidate = candidate.slice(0, ws - 1);
+    } else {
+      // Only allow trailing text when it's clearly a pasted snippet, not a mid-sentence log message
+      if (pos > 0 && trimmed.slice(0, pos).includes("Sys [Info]: ")) return null;
+      candidate = candidate.slice(0, ws);
+    }
   }
 
   if (!candidate.endsWith(".lp") || candidate.length < 24 || candidate.length > 4096) return null;
@@ -519,9 +523,7 @@ async function parseLogFileReverse(file, onProgress, signal, chunkBytes) {
     if (offset === total && chunk.length > 0) {
       lastByteOfFile = chunk[chunk.length - 1];
     }
-    if (targetLevelPath === null) {
-      newlineCount += countNewlines(chunk);
-    }
+    newlineCount += countNewlines(chunk);
 
     const lastNl = chunk.lastIndexOf(10);
     if (lastNl === -1) {

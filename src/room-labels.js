@@ -227,8 +227,11 @@ export class RoomLabelStore {
       : null;
     const spawnData = this.getRoomSpawnData(normLp, roomName, prefab, category);
 
-    // Check region sibling defaults & overrides so naming/coloring a room carries across same tileset family
-    const sibling = (!exactDef || !exactOvr)
+    // Check region sibling defaults & overrides whenever callout or color is not pinned locally
+    const defColor = normalizeHexColor(exactDef?.color);
+    const needSiblingCallout = !exactOvr?.clearCallout && exactOvr?.callout === undefined && !exactDef?.callout;
+    const needSiblingColor = !exactOvr?.clearColor && exactOvr?.color === undefined && !defColor;
+    const sibling = (needSiblingCallout || needSiblingColor)
       ? this._findRegionSibling(normLp, roomName)
       : { siblingDef: null, siblingCallout: null, siblingColor: null };
 
@@ -237,7 +240,10 @@ export class RoomLabelStore {
     if (!baseDef && !exactOvr && !hasSiblingOvr && !spawnData) return null;
 
     const inheritedCallout = exactDef?.callout ?? sibling.siblingCallout ?? sibling.siblingDef?.callout ?? "";
-    const inheritedColor = exactDef?.color ?? sibling.siblingColor ?? sibling.siblingDef?.color ?? null;
+    const inheritedColor = defColor
+      ?? normalizeHexColor(sibling.siblingColor)
+      ?? normalizeHexColor(sibling.siblingDef?.color)
+      ?? null;
 
     const callout = exactOvr?.clearCallout ? "" : (exactOvr?.callout ?? inheritedCallout);
     const color = exactOvr?.clearColor ? null : (exactOvr?.color ?? inheritedColor);
@@ -283,7 +289,10 @@ export class RoomLabelStore {
       : null;
     const sibling = this._findRegionSibling(normLp, roomName);
     const baseCallout = exactDef?.callout ?? sibling.siblingCallout ?? sibling.siblingDef?.callout ?? "";
-    const baseColor = exactDef?.color ?? sibling.siblingColor ?? sibling.siblingDef?.color ?? null;
+    const baseColor = normalizeHexColor(exactDef?.color)
+      ?? normalizeHexColor(sibling.siblingColor)
+      ?? normalizeHexColor(sibling.siblingDef?.color)
+      ?? null;
     const currentCallout = exactOvr?.clearCallout ? "" : (exactOvr?.callout ?? baseCallout);
     const currentColor = exactOvr?.clearColor ? null : (exactOvr?.color ?? baseColor);
     const rec = {};
@@ -347,7 +356,10 @@ export class RoomLabelStore {
   }
 
   importJson(rawText, merge = true) {
-    const parsed = JSON.parse(rawText);
+    const cleanText = typeof rawText === "string" && rawText.charCodeAt(0) === 0xFEFF
+      ? rawText.slice(1)
+      : rawText;
+    const parsed = JSON.parse(cleanText);
     if (!parsed || typeof parsed !== "object") {
       throw new Error("Invalid JSON structure");
     }

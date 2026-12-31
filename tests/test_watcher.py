@@ -205,6 +205,154 @@ class TestWatcherSecurity(unittest.TestCase, WatcherTestMixin):
             for _ in range(acquired):
                 self.server.req_sem.release()
 
+    def test_parse_event_handles_client_prio_lines_and_deduplicates_host(self):
+        prio_line = (
+            b"412.104 Sys [Info]: /Lotus/Levels/Proc/Zariman/ZarimanDirectionalSurvival/"
+            b"ClientPrio1234.lp: 0, prio: 1, layer: 0, (0, 0, 0, 1), autonomous: 0"
+        )
+        ev = watcher.parse_event(prio_line)
+        self.assertEqual(
+            ev,
+            (
+                "lp",
+                "/Lotus/Levels/Proc/Zariman/ZarimanDirectionalSurvival/ClientPrio1234.lp",
+                "/Lotus/Levels/Proc/Zariman/ZarimanDirectionalSurvival",
+            ),
+        )
+        # Non-prio trailing text on Sys [Info] must remain rejected
+        self.assertIsNone(
+            watcher.parse_event(
+                b"413.000 Sys [Info]: /Lotus/Levels/Proc/Zariman/ZarimanDirectionalSurvival/"
+                b"ClientPrio1234.lp(4294967295) finished loading resources, connect mode=0"
+            )
+        )
+        # Host bare + prio pair deduplicates to one emission in LogScanner
+        scanner = watcher.LogScanner()
+        bare = watcher.parse_event(
+            b"412.100 Sys [Info]: /Lotus/Levels/Proc/Zariman/ZarimanDirectionalSurvival/ClientPrio1234.lp"
+        )
+        self.assertIsNotNone(scanner.feed(bare))
+        self.assertIsNone(scanner.feed(ev))
+
+    def test_non_ascii_token_and_malformed_target_return_clean_http_errors(self):
+        def send_raw(payload):
+            with socket.create_connection(("127.0.0.1", self.port), timeout=2.0) as s:
+                s.sendall(payload)
+                return s.recv(4096)
+
+        # Non-ASCII X-Live-Token must return 401 (never TypeError in hmac.compare_digest)
+        raw_tok = (
+            b"GET /state?after=-1 HTTP/1.1\r\n"
+            + f"Host: 127.0.0.1:{self.port}\r\n".encode("ascii")
+            + f"Origin: {watcher.PROD_ORIGIN}\r\n".encode("ascii")
+            + b"X-Live-Token: \xe9\r\n\r\n"
+        )
+        resp = send_raw(raw_tok)
+        self.assertTrue(resp.startswith(b"HTTP/1.1 401 "), resp[:80])
+
+        # Malformed absolute-form target must return 400 (never ValueError in urlsplit)
+        for method in (b"GET", b"OPTIONS"):
+            raw_bad = (
+                method + b" http://[bad]/state HTTP/1.1\r\n"
+                + f"Host: 127.0.0.1:{self.port}\r\n".encode("ascii")
+                + f"Origin: {watcher.PROD_ORIGIN}\r\n\r\n".encode("ascii")
+            )
+            resp = send_raw(raw_bad)
+            self.assertTrue(resp.startswith(b"HTTP/1.1 400 "), resp[:80])
+
+    def test_aborted_long_polls_release_semaphore_slots_promptly(self):
+        # Open and immediately close MAX_CONCURRENT_REQUESTS authenticated long-polls
+        req_bytes = (
+            b"GET /state?after=0 HTTP/1.1\r\n"
+            + f"Host: 127.0.0.1:{self.port}\r\n".encode("ascii")
+            + f"Origin: {watcher.PROD_ORIGIN}\r\n".encode("ascii")
+            + f"X-Live-Token: {self.token}\r\n\r\n".encode("ascii")
+        )
+        for _ in range(watcher.MAX_CONCURRENT_REQUESTS):
+            s = socket.create_connection(("127.0.0.1", self.port), timeout=2.0)
+            s.sendall(req_bytes)
+            s.close()
+
+        # Slots must free up well below the 20s long-poll timeout
+        deadline = time.monotonic() + 2.0
+        authed = {"Origin": watcher.PROD_ORIGIN, "X-Live-Token": self.token}
+        status = 503
+        while time.monotonic() < deadline:
+            status, _, _ = self.request("GET", "/state?after=-1", authed)
+            if status == 200:
+                break
+            time.sleep(0.05)
+        self.assertEqual(status, 200)
+
+    def test_safe_print_handles_legacy_codepages_and_scan_initial_edge_cases(self):
+        # safe_print must never raise UnicodeEncodeError on legacy ASCII/CP437 streams
+        buf = io.BytesIO()
+        stream = io.TextIOWrapper(buf, encoding="ascii")
+        watcher.safe_print("Warframe Tile Scanner \u2014 Live Mode (\u043f\u0440\u0438\u0432\u0435\u0442)", stream=stream)
+        self.assertIn("Warframe Tile Scanner", buf.getvalue().decode("ascii"))
+
+        with tempfile.TemporaryDirectory() as td:
+            log_path = os.path.join(td, "EE.log")
+            # 1. Trailing unterminated .lp line at EOF is completed by poll_once
+            with open(log_path, "wb") as f:
+                f.write(
+                    b"10.000 Sys [Info]: /Lotus/Levels/Proc/Grineer/GrineerGalleonDisruption/FirstCode1234.lp\r\n"
+                    b"20.000 Sys [Info]: /Lotus/Levels/Proc/Zariman/ZarimanDirectionalSurvival/Split"
+                )
+            ev = threading.Event()
+            st = watcher.LiveState(ev)
+            lw = watcher.LogWatcher(log_path, st, ev, quiet=True)
+            lw.scan_initial()
+            self.assertTrue(st.lp and st.lp.endswith("FirstCode1234.lp"))
+            with open(log_path, "ab") as f:
+                f.write(b"Code9999.lp\r\n")
+            lw.poll_once()
+            self.assertTrue(st.lp and st.lp.endswith("SplitCode9999.lp"))
+
+            # 2. Transient PermissionError during scan_initial open() does not skip file history
+            st2 = watcher.LiveState(ev)
+            lw2 = watcher.LogWatcher(log_path, st2, ev, quiet=True)
+            with mock.patch("builtins.open", side_effect=PermissionError("locked")):
+                lw2.scan_initial()
+            self.assertEqual(lw2.offset, 0)
+            lw2.poll_once()
+            self.assertTrue(st2.lp and st2.lp.endswith("SplitCode9999.lp"))
+
+            # 3. Pending launch line before EOF is preserved across scan_initial -> poll_once
+            launch_log = os.path.join(td, "EE_pending_launch.log")
+            with open(launch_log, "wb") as f:
+                f.write(
+                    b"10.000 Sys [Info]: launching level for SolNode100 (/Lotus/Levels/Proc/Grineer/GrineerGalleonDisruption)\r\n"
+                    b"11.000 Sys [Info]: /Lotus/Levels/Proc/Grineer/GrineerGalleonDisruption/FirstCode1234.lp\r\n"
+                    b"20.000 Sys [Info]: launching level for SolNode232 (/Lotus/Levels/Proc/Zariman/ZarimanDirectionalSurvival)\r\n"
+                )
+            st3 = watcher.LiveState(ev)
+            lw3 = watcher.LogWatcher(launch_log, st3, ev, quiet=True)
+            lw3.scan_initial()
+            self.assertEqual(st3.node, "SolNode100")
+            self.assertTrue(st3.lp and st3.lp.endswith("FirstCode1234.lp"))
+            with open(launch_log, "ab") as f:
+                f.write(b"21.000 Sys [Info]: /Lotus/Levels/Proc/Zariman/ZarimanDirectionalSurvival/NextCode5678.lp\r\n")
+            lw3.poll_once()
+            self.assertEqual(st3.node, "SolNode232")
+            self.assertTrue(st3.lp and st3.lp.endswith("NextCode5678.lp"))
+
+            # 4. Pending launch on a fresh log with no prior .lp still attaches node once .lp arrives
+            fresh_log = os.path.join(td, "EE_fresh_launch.log")
+            with open(fresh_log, "wb") as f:
+                f.write(
+                    b"5.000 Sys [Info]: launching level for TauNode42 (/Lotus/Levels/Proc/TauFornax/CasinoToDocksCascade)\r\n"
+                )
+            st4 = watcher.LiveState(ev)
+            lw4 = watcher.LogWatcher(fresh_log, st4, ev, quiet=True)
+            lw4.scan_initial()
+            self.assertIsNone(st4.lp)
+            with open(fresh_log, "ab") as f:
+                f.write(b"6.000 Sys [Info]: /Lotus/Levels/Proc/TauFornax/CasinoToDocksCascade/FreshTau1234.lp\r\n")
+            lw4.poll_once()
+            self.assertEqual(st4.node, "TauNode42")
+            self.assertTrue(st4.lp and st4.lp.endswith("FreshTau1234.lp"))
+
 
 class TestWatcherLogWatching(unittest.TestCase, WatcherTestMixin):
     def setUp(self):
@@ -266,7 +414,11 @@ class TestWatcherLogWatching(unittest.TestCase, WatcherTestMixin):
         with open(self.log_path, "ab") as f:
             f.write(b"15.000 Sys [Info]: /Lotus/Levels/Proc/PlayerShip/Liset/Orbiter1234.lp\r\n")
             f.write(b"16.000 Sys [Warning]: Ignoring dep: /Lotus/Levels/Proc/Orokin/OrokinTowerDefense/WarnIgnored1.lp\r\n")
-        time.sleep(0.6)
+        expected_size = os.path.getsize(self.log_path)
+        deadline = time.monotonic() + 2.0
+        while self.log_watcher.offset < expected_size and time.monotonic() < deadline:
+            time.sleep(0.05)
+        self.assertGreaterEqual(self.log_watcher.offset, expected_size)
 
         # Last mission must still be preserved after returning to Orbiter
         status, _, body = self.request("GET", "/state?after=-1", authed)
