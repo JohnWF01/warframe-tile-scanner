@@ -51,6 +51,7 @@ CLIENT_LOADED_MARKER = "Sys [Info]: Client loaded "
 CLIENT_LOADED_SUFFIX = " with MissionInfo:"
 HUB_MISSION_MARKER = "EidolonMP.lua: Hub mission"
 PLAYERSHIP_MARKER = "/Lotus/Levels/Proc/PlayerShip/"
+SPACE_MARKER = "/Lotus/Levels/Proc/Space/"
 
 LAUNCH_RE = re.compile(
     r"launching level for ([A-Za-z0-9_]{1,64}) \((/Lotus/Levels/Proc/[^)\s]{1,4096})\)"
@@ -101,7 +102,13 @@ def show_error(msg):
 def validate_lp(lp):
     if not isinstance(lp, str) or len(lp) < 24 or len(lp) > MAX_LP_LEN:
         return None
-    if not LP_VALID_RE.match(lp) or ".." in lp or "//" in lp or lp.startswith(PLAYERSHIP_MARKER):
+    if (
+        not LP_VALID_RE.match(lp)
+        or ".." in lp
+        or "//" in lp
+        or lp.startswith(PLAYERSHIP_MARKER)
+        or lp.startswith(SPACE_MARKER)
+    ):
         return None
     parts = lp[len("/Lotus/Levels/Proc/"):].split("/")
     if len(parts) < 3 or any(not p for p in parts) or len(parts[-1]) <= 3:
@@ -198,7 +205,7 @@ def parse_event(raw_bytes):
     idx = line.find(INFO_PROC_MARKER)
     if idx != -1:
         rest = line[idx + len("Sys [Info]: "):].strip()
-        if rest.startswith(PLAYERSHIP_MARKER):
+        if rest.startswith(PLAYERSHIP_MARKER) or rest.startswith(SPACE_MARKER):
             return ("playership",)
         prio_idx = rest.find(".lp: ")
         if prio_idx != -1 and LP_PRIO_SUFFIX_RE.match(rest[prio_idx + 3:]):
@@ -210,7 +217,7 @@ def parse_event(raw_bytes):
         rest = line[s_idx + len(STREAM_PROC_PREFIX):].strip()
         if not STREAM_PREFETCH0_RE.search(rest):
             return None
-        if rest.startswith(PLAYERSHIP_MARKER):
+        if rest.startswith(PLAYERSHIP_MARKER) or rest.startswith(SPACE_MARKER):
             return ("playership",)
         comma_idx = rest.find(".lp, ")
         if comma_idx == -1:

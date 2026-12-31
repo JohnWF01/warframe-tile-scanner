@@ -103,6 +103,10 @@ test("validateLivePayload & normalizeLiveNodeId strictly validate untrusted brid
     null
   );
   assert.equal(
+    validateLivePayload({ seq: 1, lp: "/Lotus/Levels/Proc/Space/SpaceGrineerInterceptionProcLevel/WgwP39zptA.lp", node: null }),
+    null
+  );
+  assert.equal(
     validateLivePayload({ seq: 1, lp: "/Lotus/Levels/Proc/Zariman/../Evil/Code1234.lp", node: null }),
     null
   );

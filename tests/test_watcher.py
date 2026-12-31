@@ -413,6 +413,8 @@ class TestWatcherLogWatching(unittest.TestCase, WatcherTestMixin):
         authed = {"Origin": "http://127.0.0.1:8080", "X-Live-Token": self.token}
         with open(self.log_path, "ab") as f:
             f.write(b"15.000 Sys [Info]: /Lotus/Levels/Proc/PlayerShip/Liset/Orbiter1234.lp\r\n")
+            f.write(b"15.500 Sys [Info]: launching level for SolNode907 (/Lotus/Levels/Proc/Space/SpaceGrineerInterceptionProcLevel)\r\n")
+            f.write(b"15.800 Sys [Info]: /Lotus/Levels/Proc/Space/SpaceGrineerInterceptionProcLevel/WgwP39zptA.lp\r\n")
             f.write(b"16.000 Sys [Warning]: Ignoring dep: /Lotus/Levels/Proc/Orokin/OrokinTowerDefense/WarnIgnored1.lp\r\n")
         expected_size = os.path.getsize(self.log_path)
         deadline = time.monotonic() + 2.0

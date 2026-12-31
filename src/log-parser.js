@@ -6,6 +6,8 @@
 const NODE_MARKER = "launching level for ";
 const NODE_PREFIXES = ["SolNode", "ClanNode", "SettlementNode", "TauNode"];
 const LP_MARKER = "/Lotus/Levels/Proc/";
+const PLAYERSHIP_MARKER = "/Lotus/Levels/Proc/PlayerShip/";
+const SPACE_MARKER = "/Lotus/Levels/Proc/Space/";
 const INFO_PROC_MARKER = "Sys [Info]: /Lotus/Levels/Proc/";
 const STREAM_PROC_PREFIX = "Sys [Info]: ClientImpl::StreamRegion: ";
 const STREAM_PROC_MARKER = `${STREAM_PROC_PREFIX}${LP_MARKER}`;
@@ -440,7 +442,7 @@ export function extractLayoutEntry(line) {
   if (!candidate.endsWith(".lp") || candidate.length < 24 || candidate.length > 4096) return null;
 
   const rel = candidate.slice(LP_MARKER.length);
-  if (rel.startsWith("PlayerShip/")) return null;
+  if (rel.startsWith("PlayerShip/") || rel.startsWith("Space/")) return null;
 
   const parts = rel.split("/");
   if (parts.length < 3 || parts.some((p) => !p)) return null;
@@ -531,8 +533,8 @@ export function createLogScanner() {
       // or active "Sys [Info]: ClientImpl::StreamRegion: /Lotus/Levels/Proc/..., prefetch=0".
       if (LOG_HEADER_RE.test(rawLine) && !isSupportedProcLogLine(rawLine)) return;
 
-      // Returning to Orbiter (PlayerShip) clears any pending mission launch node and dedupe state
-      if (rawLine.includes("/Lotus/Levels/Proc/PlayerShip/")) {
+      // Returning to Orbiter (PlayerShip) or entering unsupported Archwing Space clears pending node and dedupe state
+      if (rawLine.includes(PLAYERSHIP_MARKER) || rawLine.includes(SPACE_MARKER)) {
         activeNode = "";
         activeNodeLevelPath = "";
         pendingNode = "";
@@ -641,7 +643,7 @@ async function parseLogFileReverse(file, onProgress, signal, chunkBytes) {
     if (rawLine.indexOf(".lp") === -1 || rawLine.indexOf(LP_MARKER) === -1) return false;
     if (LOG_HEADER_RE.test(rawLine) && !isSupportedProcLogLine(rawLine)) return false;
 
-    if (rawLine.includes("/Lotus/Levels/Proc/PlayerShip/")) {
+    if (rawLine.includes(PLAYERSHIP_MARKER) || rawLine.includes(SPACE_MARKER)) {
       if (targetLevelPath !== null) {
         stopped = true;
         return true;

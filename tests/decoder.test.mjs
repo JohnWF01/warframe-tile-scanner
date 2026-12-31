@@ -1222,6 +1222,23 @@ test("log-parser parses ClientImpl::StreamRegion (prefetch=0 only), client nodeI
   assert.equal(revHub.runs.length, 1);
   assert.equal(revHub.runs[0].code, "DFCEINOwdEIQqcEi");
   assert.equal(revHub.runs[0].nodeId, "TauNode123");
+
+  // 5. Archwing Space missions are skipped cleanly (same boundary semantics as PlayerShip)
+  const spaceLog = [
+    "1.000 Sys [Info]: launching level for SolNode232 (/Lotus/Levels/Proc/Zariman/ZarimanDirectionalSurvival)",
+    "2.000 Sys [Info]: /Lotus/Levels/Proc/Zariman/ZarimanDirectionalSurvival/GroundRun1234.lp",
+    "3.000 Sys [Info]: launching level for SolNode907 (/Lotus/Levels/Proc/Space/SpaceGrineerInterceptionProcLevel)",
+    "4.000 Sys [Info]: /Lotus/Levels/Proc/Space/SpaceGrineerInterceptionProcLevel/WgwP39zptA.lp",
+  ].join("\n") + "\n";
+  assert.equal(extractLayoutEntry("/Lotus/Levels/Proc/Space/SpaceGrineerInterceptionProcLevel/WgwP39zptA.lp"), null);
+  const fullSpace = parseLogText(spaceLog);
+  assert.equal(fullSpace.runs.length, 1);
+  assert.equal(fullSpace.runs[0].code, "GroundRun1234");
+  assert.equal(fullSpace.runs[0].nodeId, "SolNode232");
+  const revSpace = await parseLogFile(new Blob([spaceLog]), null, { latestOnly: true, chunkBytes: 64 });
+  assert.equal(revSpace.runs.length, 1);
+  assert.equal(revSpace.runs[0].code, "GroundRun1234");
+  assert.equal(revSpace.runs[0].nodeId, "SolNode232");
 });
 
 test("StaticMapStore.loadNavmeshesForSpatial emits onProgress immediately for already-cached packs on multi-pack layouts", async () => {

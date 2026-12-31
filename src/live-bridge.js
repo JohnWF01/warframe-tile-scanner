@@ -12,6 +12,7 @@ const CREDS_KEY = "wfts.live.v1";
 const TAB_MODE_KEY = "wfts.live.tab.v1";
 const LP_MARKER = "/Lotus/Levels/Proc/";
 const PLAYERSHIP_MARKER = "/Lotus/Levels/Proc/PlayerShip/";
+const SPACE_MARKER = "/Lotus/Levels/Proc/Space/";
 const LP_VALID_RE = /^\/Lotus\/Levels\/Proc\/[A-Za-z0-9_./+-]+\.lp$/;
 const NODE_RAW_RE = /^[A-Za-z0-9_]{1,64}$/;
 const NODE_BASE_RE = /^((?:SolNode|ClanNode|SettlementNode|TauNode)\d{1,6})(?:_[A-Za-z0-9_]+)?$/;
@@ -102,7 +103,12 @@ export function validateLivePayload(data) {
   if (data.lp !== null && data.lp !== undefined) {
     if (typeof data.lp !== "string" || data.lp.length < 24 || data.lp.length > MAX_LP_LEN) return null;
     if (!LP_VALID_RE.test(data.lp)) return null;
-    if (data.lp.includes("..") || data.lp.includes("//") || data.lp.startsWith(PLAYERSHIP_MARKER)) return null;
+    if (
+      data.lp.includes("..")
+      || data.lp.includes("//")
+      || data.lp.startsWith(PLAYERSHIP_MARKER)
+      || data.lp.startsWith(SPACE_MARKER)
+    ) return null;
     const parts = data.lp.slice(LP_MARKER.length).split("/");
     if (parts.length < 3 || parts.some((p) => !p) || parts[parts.length - 1].length <= 3) return null;
     lp = data.lp;
