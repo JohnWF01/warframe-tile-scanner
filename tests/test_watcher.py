@@ -379,7 +379,11 @@ class TestWatcherLogWatching(unittest.TestCase, WatcherTestMixin):
         with open(self.log_path, "ab") as f:
             f.write(b"15.000 Sys [Info]: /Lotus/Levels/Proc/PlayerShip/Liset/Orbiter1234.lp\r\n")
             f.write(b"16.000 Sys [Warning]: Ignoring dep: /Lotus/Levels/Proc/Orokin/OrokinTowerDefense/WarnIgnored1.lp\r\n")
-        time.sleep(0.6)
+        expected_size = os.path.getsize(self.log_path)
+        deadline = time.monotonic() + 2.0
+        while self.log_watcher.offset < expected_size and time.monotonic() < deadline:
+            time.sleep(0.05)
+        self.assertGreaterEqual(self.log_watcher.offset, expected_size)
 
         # Last mission must still be preserved after returning to Orbiter
         status, _, body = self.request("GET", "/state?after=-1", authed)

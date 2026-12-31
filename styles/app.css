@@ -2599,7 +2599,7 @@ button.active {
   .btn-rooms-short { display: inline; }
 }
 
-@media (max-width: 960px) {
+@media (max-width: 1060px) {
   :root {
     --topbar-h: 82px;
   }
@@ -2615,6 +2615,13 @@ button.active {
     justify-content: center;
     flex-wrap: wrap;
     row-gap: 4px;
+  }
+}
+
+@media (max-width: 440px) {
+  .topbar-left {
+    flex-wrap: wrap;
+    max-width: 100%;
   }
 }
 

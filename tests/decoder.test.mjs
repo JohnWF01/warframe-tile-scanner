@@ -622,6 +622,7 @@ test("parseLogFile latestOnly reverse scan matches full scan across tiny chunk b
       assert.equal(fwd.lineCount, truth.lineCount);
 
       const rev = await parseLogFile(blob, null, { latestOnly: true, chunkBytes });
+      assert.equal(rev.runs.length, expectedLast ? 1 : 0);
       const actualLast = rev.runs.length > 0 ? rev.runs[0] : null;
       sameRun(actualLast, expectedLast);
       if (truth.runs.length === 0) {
