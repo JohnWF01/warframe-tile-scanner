@@ -15,7 +15,9 @@ import json
 import os
 import re
 import secrets
+import select
 import signal
+import socket
 import struct
 import sys
 import threading
@@ -62,8 +64,16 @@ def safe_print(msg, stream=None):
     target = sys.stdout if stream is None else stream
     if target is None:
         return
+    text = str(msg)
     try:
-        print(msg, file=target, flush=True)
+        print(text, file=target, flush=True)
+    except UnicodeEncodeError:
+        enc = getattr(target, "encoding", None) or "ascii"
+        try:
+            safe = text.encode(enc, errors="replace").decode(enc, errors="replace")
+            print(safe, file=target, flush=True)
+        except (OSError, UnicodeError):
+            pass
     except OSError:
         pass
 
@@ -181,6 +191,18 @@ class LogScanner:
         return (lp, node)
 
 
+def _is_peer_closed(sock):
+    if sock is None:
+        return False
+    try:
+        readable, _, _ = select.select([sock], [], [], 0)
+        if not readable:
+            return False
+        return len(sock.recv(1, socket.MSG_PEEK)) == 0
+    except OSError:
+        return True
+
+
 class LiveState:
     def __init__(self, shutdown_event):
         self.cond = threading.Condition()
@@ -200,14 +222,17 @@ class LiveState:
             self.cond.notify_all()
             return self.seq
 
-    def wait_after(self, after_seq, timeout=LONG_POLL_TIMEOUT_S):
+    def wait_after(self, after_seq, timeout=LONG_POLL_TIMEOUT_S, peer_closed_cb=None):
         deadline = time.monotonic() + timeout
         with self.cond:
             while self.seq <= after_seq and not self.shutdown_event.is_set():
+                if peer_closed_cb is not None and peer_closed_cb():
+                    return None
                 rem = deadline - time.monotonic()
                 if rem <= 0:
                     break
-                self.cond.wait(timeout=rem)
+                wait_s = min(rem, 0.25) if peer_closed_cb is not None else rem
+                self.cond.wait(timeout=wait_s)
             return {"v": WATCHER_VERSION, "seq": self.seq, "lp": self.lp, "node": self.node}
 
     def wake_all(self):
@@ -288,12 +313,15 @@ class LogWatcher(threading.Thread):
             st = os.stat(self.log_path)
         except OSError:
             return
-        self.offset, self.prev_ino, self.prev_birth_ns = st.st_size, st.st_ino, file_birth_ns(st)
         if st.st_size <= 0:
+            self.offset, self.prev_ino, self.prev_birth_ns = 0, st.st_ino, file_birth_ns(st)
             return
 
         collected, target_dir, stopped = [], None, False
         pos, right_tail, right_oversized = st.st_size, b"", False
+        next_offset = st.st_size
+        tail_oversized = False
+        first_chunk = True
 
         def handle_rev(raw):
             nonlocal target_dir, stopped
@@ -328,17 +356,33 @@ class LogWatcher(threading.Thread):
                     if not chunk:
                         break
                     nl_last = chunk.rfind(b"\n")
-                    if nl_last == -1:
-                        if not right_oversized:
-                            if len(chunk) + len(right_tail) > MAX_PARTIAL_LINE_BYTES:
-                                right_tail, right_oversized = b"", True
+                    skip_trailing_eof = False
+                    if first_chunk:
+                        first_chunk = False
+                        if not chunk.endswith(b"\n"):
+                            skip_trailing_eof = True
+                            if nl_last != -1:
+                                frag_len = len(chunk) - (nl_last + 1)
+                                if frag_len <= MAX_PARTIAL_LINE_BYTES:
+                                    next_offset = start + nl_last + 1
+                                else:
+                                    tail_oversized = True
+                            elif start == 0 and len(chunk) <= MAX_PARTIAL_LINE_BYTES:
+                                next_offset = 0
                             else:
-                                right_tail = chunk + right_tail
-                        if start == 0 and not right_oversized and right_tail:
-                            handle_rev(right_tail)
-                            right_tail = b""
+                                tail_oversized = True
+                    if nl_last == -1:
+                        if not skip_trailing_eof:
+                            if not right_oversized:
+                                if len(chunk) + len(right_tail) > MAX_PARTIAL_LINE_BYTES:
+                                    right_tail, right_oversized = b"", True
+                                else:
+                                    right_tail = chunk + right_tail
+                            if start == 0 and not right_oversized and right_tail:
+                                handle_rev(right_tail)
+                                right_tail = b""
                     else:
-                        if not right_oversized:
+                        if not skip_trailing_eof and not right_oversized:
                             merged = chunk[nl_last + 1:] + right_tail
                             if merged:
                                 handle_rev(merged)
@@ -360,6 +404,10 @@ class LogWatcher(threading.Thread):
                     pos = start
         except OSError:
             return
+
+        self.offset, self.prev_ino, self.prev_birth_ns = next_offset, st.st_ino, file_birth_ns(st)
+        self.partial.clear()
+        self.oversized = tail_oversized
 
         last_res = None
         for ev in reversed(collected):
@@ -513,11 +561,24 @@ class LiveRequestHandler(http.server.BaseHTTPRequestHandler):
 
     do_HEAD = do_POST = do_PUT = do_DELETE = do_PATCH = _method_not_allowed
 
+    def _parse_request_target(self, origin):
+        if not self.path.startswith("/"):
+            self._send(400, b"", allow_origin=origin)
+            return None
+        try:
+            return urllib.parse.urlsplit(self.path)
+        except ValueError:
+            self._send(400, b"", allow_origin=origin)
+            return None
+
     def do_OPTIONS(self):
         origin = self._check_host_and_origin()
         if origin is None or self._has_body(origin):
             return
-        if urllib.parse.urlsplit(self.path).path != "/state":
+        parsed = self._parse_request_target(origin)
+        if parsed is None:
+            return
+        if parsed.path != "/state":
             self._send(404, b"", allow_origin=origin)
             return
         self._send(204, b"", allow_origin=origin)
@@ -526,11 +587,14 @@ class LiveRequestHandler(http.server.BaseHTTPRequestHandler):
         origin = self._check_host_and_origin()
         if origin is None or self._has_body(origin):
             return
-        parsed = urllib.parse.urlsplit(self.path)
+        parsed = self._parse_request_target(origin)
+        if parsed is None:
+            return
         if parsed.path != "/state":
             self._send(404, b"", allow_origin=origin)
             return
-        if not hmac.compare_digest(self.headers.get("X-Live-Token", ""), self.server.live_token):
+        tok = self.headers.get("X-Live-Token", "")
+        if not tok.isascii() or not hmac.compare_digest(tok, self.server.live_token):
             self._send(401, b"", allow_origin=origin)
             return
 
@@ -545,9 +609,17 @@ class LiveRequestHandler(http.server.BaseHTTPRequestHandler):
             self._send(503, b"", allow_origin=origin)
             return
         try:
-            payload = self.server.live_state.wait_after(after, LONG_POLL_TIMEOUT_S)
+            payload = self.server.live_state.wait_after(
+                after,
+                LONG_POLL_TIMEOUT_S,
+                peer_closed_cb=lambda: _is_peer_closed(self.connection),
+            )
         finally:
             self.server.req_sem.release()
+
+        if payload is None:
+            self.close_connection = True
+            return
 
         safe = {
             "v": WATCHER_VERSION,

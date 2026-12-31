@@ -234,6 +234,90 @@ class TestWatcherSecurity(unittest.TestCase, WatcherTestMixin):
         self.assertIsNotNone(scanner.feed(bare))
         self.assertIsNone(scanner.feed(ev))
 
+    def test_non_ascii_token_and_malformed_target_return_clean_http_errors(self):
+        def send_raw(payload):
+            with socket.create_connection(("127.0.0.1", self.port), timeout=2.0) as s:
+                s.sendall(payload)
+                return s.recv(4096)
+
+        # Non-ASCII X-Live-Token must return 401 (never TypeError in hmac.compare_digest)
+        raw_tok = (
+            b"GET /state?after=-1 HTTP/1.1\r\n"
+            + f"Host: 127.0.0.1:{self.port}\r\n".encode("ascii")
+            + f"Origin: {watcher.PROD_ORIGIN}\r\n".encode("ascii")
+            + b"X-Live-Token: \xe9\r\n\r\n"
+        )
+        resp = send_raw(raw_tok)
+        self.assertTrue(resp.startswith(b"HTTP/1.1 401 "), resp[:80])
+
+        # Malformed absolute-form target must return 400 (never ValueError in urlsplit)
+        for method in (b"GET", b"OPTIONS"):
+            raw_bad = (
+                method + b" http://[bad]/state HTTP/1.1\r\n"
+                + f"Host: 127.0.0.1:{self.port}\r\n".encode("ascii")
+                + f"Origin: {watcher.PROD_ORIGIN}\r\n\r\n".encode("ascii")
+            )
+            resp = send_raw(raw_bad)
+            self.assertTrue(resp.startswith(b"HTTP/1.1 400 "), resp[:80])
+
+    def test_aborted_long_polls_release_semaphore_slots_promptly(self):
+        # Open and immediately close MAX_CONCURRENT_REQUESTS authenticated long-polls
+        req_bytes = (
+            b"GET /state?after=0 HTTP/1.1\r\n"
+            + f"Host: 127.0.0.1:{self.port}\r\n".encode("ascii")
+            + f"Origin: {watcher.PROD_ORIGIN}\r\n".encode("ascii")
+            + f"X-Live-Token: {self.token}\r\n\r\n".encode("ascii")
+        )
+        for _ in range(watcher.MAX_CONCURRENT_REQUESTS):
+            s = socket.create_connection(("127.0.0.1", self.port), timeout=2.0)
+            s.sendall(req_bytes)
+            s.close()
+
+        # Slots must free up well below the 20s long-poll timeout
+        deadline = time.monotonic() + 2.0
+        authed = {"Origin": watcher.PROD_ORIGIN, "X-Live-Token": self.token}
+        status = 503
+        while time.monotonic() < deadline:
+            status, _, _ = self.request("GET", "/state?after=-1", authed)
+            if status == 200:
+                break
+            time.sleep(0.05)
+        self.assertEqual(status, 200)
+
+    def test_safe_print_handles_legacy_codepages_and_scan_initial_edge_cases(self):
+        # safe_print must never raise UnicodeEncodeError on legacy ASCII/CP437 streams
+        buf = io.BytesIO()
+        stream = io.TextIOWrapper(buf, encoding="ascii")
+        watcher.safe_print("Warframe Tile Scanner \u2014 Live Mode (\u043f\u0440\u0438\u0432\u0435\u0442)", stream=stream)
+        self.assertIn("Warframe Tile Scanner", buf.getvalue().decode("ascii"))
+
+        with tempfile.TemporaryDirectory() as td:
+            log_path = os.path.join(td, "EE.log")
+            # 1. Trailing unterminated .lp line at EOF is completed by poll_once
+            with open(log_path, "wb") as f:
+                f.write(
+                    b"10.000 Sys [Info]: /Lotus/Levels/Proc/Grineer/GrineerGalleonDisruption/FirstCode1234.lp\r\n"
+                    b"20.000 Sys [Info]: /Lotus/Levels/Proc/Zariman/ZarimanDirectionalSurvival/Split"
+                )
+            ev = threading.Event()
+            st = watcher.LiveState(ev)
+            lw = watcher.LogWatcher(log_path, st, ev, quiet=True)
+            lw.scan_initial()
+            self.assertTrue(st.lp and st.lp.endswith("FirstCode1234.lp"))
+            with open(log_path, "ab") as f:
+                f.write(b"Code9999.lp\r\n")
+            lw.poll_once()
+            self.assertTrue(st.lp and st.lp.endswith("SplitCode9999.lp"))
+
+            # 2. Transient PermissionError during scan_initial open() does not skip file history
+            st2 = watcher.LiveState(ev)
+            lw2 = watcher.LogWatcher(log_path, st2, ev, quiet=True)
+            with mock.patch("builtins.open", side_effect=PermissionError("locked")):
+                lw2.scan_initial()
+            self.assertEqual(lw2.offset, 0)
+            lw2.poll_once()
+            self.assertTrue(st2.lp and st2.lp.endswith("SplitCode9999.lp"))
+
 
 class TestWatcherLogWatching(unittest.TestCase, WatcherTestMixin):
     def setUp(self):
