@@ -68,6 +68,8 @@ test("validateLivePayload & normalizeLiveNodeId strictly validate untrusted brid
   assert.equal(normalizeLiveNodeId("SolNode177_EliteAlert"), "SolNode177");
   assert.equal(normalizeLiveNodeId("ClanNode2_Alert"), "ClanNode2");
   assert.equal(normalizeLiveNodeId("SettlementNode12"), "SettlementNode12");
+  assert.equal(normalizeLiveNodeId("TauNode155_Hard"), "TauNode155");
+  assert.equal(normalizeLiveNodeId("TauNode156_HardDaily"), "TauNode156");
   assert.equal(normalizeLiveNodeId("__proto__"), "");
   assert.equal(normalizeLiveNodeId("constructor"), "");
   assert.equal(normalizeLiveNodeId("UnknownPrefix12"), "");

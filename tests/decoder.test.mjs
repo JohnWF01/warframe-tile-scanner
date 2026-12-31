@@ -645,3 +645,59 @@ test("parseLogFile latestOnly reverse scan matches full scan across tiny chunk b
     (err) => err?.name === "AbortError"
   );
 });
+
+test("log-parser parses client/host-migration prio lines, TauNode launches, exact reverse lineCount, and linear dotless scans", async () => {
+  // 1. Client-side & host-migration FSM::LoadLevel prio lines (no bare .lp line)
+  const clientLog = [
+    "10.000 Sys [Info]: FSM::LoadLevel",
+    "10.001 Sys [Info]: /Lotus/Levels/Proc/Orokin/OrokinMoonSurvivalVoidEclipse/ClientCode1234.lp: 0, prio: 1, layer: 0, (0, 0, 0, 1), autonomous: 0",
+    "11.500 Sys [Info]: /Lotus/Levels/Proc/Orokin/OrokinMoonSurvivalVoidEclipse/ClientCode1234.lp(4294967295) finished loading resources, connect mode=0",
+    // Host log that prints both bare .lp and prio line must deduplicate to a single run
+    "20.000 Script [Info]: ThemedSquadOverlay.lua: Lobby::Host_StartMatch: launching level for TauNode155_Hard (/Lotus/Levels/Proc/TauHighMoon/HMFloraDefense)",
+    "20.500 Sys [Info]: /Lotus/Levels/Proc/TauHighMoon/HMFloraDefense/HostTauCode5678.lp",
+    "20.501 Sys [Info]: /Lotus/Levels/Proc/TauHighMoon/HMFloraDefense/HostTauCode5678.lp: 0, prio: 1, layer: 0, (0, 0, 0, 1), autonomous: 0",
+    // Host migration to a new client prio-only layout
+    "95.000 Sys [Info]: FSM::LoadLevel",
+    "95.001 Sys [Info]: /Lotus/Levels/Proc/Zariman/ZarimanDirectionalSurvival/MigratedCode99.lp: 1, prio: 0, layer: 0, (-1, 0, 0, 1), autonomous: 1",
+  ].join("\n") + "\n";
+
+  const full = parseLogText(clientLog);
+  assert.equal(full.runs.length, 3);
+  assert.equal(full.runs[0].code, "ClientCode1234");
+  assert.equal(full.runs[0].nodeId, "");
+  assert.equal(full.runs[1].code, "HostTauCode5678");
+  assert.equal(full.runs[1].nodeId, "TauNode155");
+  assert.equal(full.runs[2].code, "MigratedCode99");
+  assert.equal(full.runs[2].nodeId, "");
+
+  // Reverse latestOnly scan parity across tiny chunk boundaries
+  const rev = await parseLogFile(new Blob([clientLog]), null, { latestOnly: true, chunkBytes: 37 });
+  assert.equal(rev.runs.length, 1);
+  assert.equal(rev.runs[0].code, "MigratedCode99");
+  assert.equal(rev.runs[0].fullPath, "/Lotus/Levels/Proc/Zariman/ZarimanDirectionalSurvival/MigratedCode99.lp");
+
+  // Direct extractLayoutEntry also accepts pasted prio line and rejects finished-loading line
+  assert.equal(
+    extractLayoutEntry("10.001 Sys [Info]: /Lotus/Levels/Proc/Orokin/OrokinMoonSurvivalVoidEclipse/ClientCode1234.lp: 0, prio: 1, layer: 0")?.code,
+    "ClientCode1234"
+  );
+  assert.equal(
+    extractLayoutEntry("11.500 Sys [Info]: /Lotus/Levels/Proc/Orokin/OrokinMoonSurvivalVoidEclipse/ClientCode1234.lp(4294967295) finished loading resources"),
+    null
+  );
+
+  // 2. parseLogFileReverse returns exact lineCount when scanning to byte 0 without early stop
+  const fullReadLog = "filler line\n".repeat(50)
+    + "51.000 Sys [Info]: /Lotus/Levels/Proc/Zariman/ZarimanDirectionalSurvival/OnlyRun1234.lp\n";
+  const revFull = await parseLogFile(new Blob([fullReadLog]), null, { latestOnly: true, chunkBytes: 128 });
+  assert.equal(revFull.runs.length, 1);
+  assert.equal(revFull.lineCount, 51);
+
+  // 3. Linear-time hasLpExt scan on repeated dotless /Lotus/Levels/Proc/ lines
+  const dotless = "    levelOverride=/Lotus/Levels/Proc/Orokin/OrokinTowerDerelictCapture\n".repeat(6000);
+  const t0 = performance.now();
+  const dotlessRes = await parseLogFile(new Blob([dotless]), null, { latestOnly: true });
+  const elapsedMs = performance.now() - t0;
+  assert.equal(dotlessRes.runs.length, 0);
+  assert.ok(elapsedMs < 250, `dotless scan took too long (${elapsedMs.toFixed(1)}ms)`);
+});

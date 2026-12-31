@@ -48,6 +48,7 @@ LAUNCH_RE = re.compile(
     r"launching level for ([A-Za-z0-9_]{1,64}) \((/Lotus/Levels/Proc/[^)\s]{1,4096})\)"
 )
 LP_VALID_RE = re.compile(r"^/Lotus/Levels/Proc/[A-Za-z0-9_./+-]+\.lp$")
+LP_PRIO_SUFFIX_RE = re.compile(r"^: \d+, prio: ")
 NODE_VALID_RE = re.compile(r"^[A-Za-z0-9_]{1,64}$")
 
 TRAY_CLASS_PROD = "WarframeTileScannerTrayWindow"
@@ -139,6 +140,9 @@ def parse_event(raw_bytes):
     rest = line[idx + len("Sys [Info]: "):].strip()
     if rest.startswith(PLAYERSHIP_MARKER):
         return ("playership",)
+    prio_idx = rest.find(".lp: ")
+    if prio_idx != -1 and LP_PRIO_SUFFIX_RE.match(rest[prio_idx + 3:]):
+        rest = rest[:prio_idx + 3]
     lp = validate_lp(rest)
     return ("lp", lp, lp.rsplit("/", 1)[0]) if lp else None
 

@@ -205,6 +205,35 @@ class TestWatcherSecurity(unittest.TestCase, WatcherTestMixin):
             for _ in range(acquired):
                 self.server.req_sem.release()
 
+    def test_parse_event_handles_client_prio_lines_and_deduplicates_host(self):
+        prio_line = (
+            b"412.104 Sys [Info]: /Lotus/Levels/Proc/Zariman/ZarimanDirectionalSurvival/"
+            b"ClientPrio1234.lp: 0, prio: 1, layer: 0, (0, 0, 0, 1), autonomous: 0"
+        )
+        ev = watcher.parse_event(prio_line)
+        self.assertEqual(
+            ev,
+            (
+                "lp",
+                "/Lotus/Levels/Proc/Zariman/ZarimanDirectionalSurvival/ClientPrio1234.lp",
+                "/Lotus/Levels/Proc/Zariman/ZarimanDirectionalSurvival",
+            ),
+        )
+        # Non-prio trailing text on Sys [Info] must remain rejected
+        self.assertIsNone(
+            watcher.parse_event(
+                b"413.000 Sys [Info]: /Lotus/Levels/Proc/Zariman/ZarimanDirectionalSurvival/"
+                b"ClientPrio1234.lp(4294967295) finished loading resources, connect mode=0"
+            )
+        )
+        # Host bare + prio pair deduplicates to one emission in LogScanner
+        scanner = watcher.LogScanner()
+        bare = watcher.parse_event(
+            b"412.100 Sys [Info]: /Lotus/Levels/Proc/Zariman/ZarimanDirectionalSurvival/ClientPrio1234.lp"
+        )
+        self.assertIsNotNone(scanner.feed(bare))
+        self.assertIsNone(scanner.feed(ev))
+
 
 class TestWatcherLogWatching(unittest.TestCase, WatcherTestMixin):
     def setUp(self):
