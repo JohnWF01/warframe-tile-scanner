@@ -271,8 +271,11 @@ function hsvToHex(h, s, v) {
 // Single shared floating dark HSV color picker (used by both Settings and Room Editor)
 let activeColorPicker = null;
 
-export function closeColorPicker() {
+export function closeColorPicker(withinContainer = null) {
   if (!activeColorPicker) return;
+  if (withinContainer && (!activeColorPicker.anchorEl || !withinContainer.contains(activeColorPicker.anchorEl))) {
+    return;
+  }
   const { popEl, anchorEl, onDocDown, onDocKey, onViewportChange } = activeColorPicker;
   document.removeEventListener("pointerdown", onDocDown);
   document.removeEventListener("keydown", onDocKey);
@@ -839,6 +842,10 @@ export function renderRoomEditor(container, spatial, selection, roomLabels, onCl
     } else {
       const norm = normalizeHex(raw);
       if (norm) {
+        if (pendingColor === null && norm === getFallbackColor()) {
+          edColorHex.value = norm;
+          return;
+        }
         pendingColor = norm;
         syncColorUi(norm);
         if (activeColorPicker && activeColorPicker.anchorEl === edColorAnchor && activeColorPicker.popEl._syncFromHex) {

@@ -386,6 +386,7 @@ async function bootstrap() {
   refreshSettings();
 
   function refreshPanels(skipEditorRebuild = false) {
+    lastTooltipKey = null;
     if (activeSpatial) {
       activeSummary = roomLabels.summarizeLayout(activeSpatial);
       renderer.updateSummary(activeSummary);
@@ -477,6 +478,8 @@ async function bootstrap() {
           && (!document.activeElement || !["INPUT", "TEXTAREA", "SELECT"].includes(document.activeElement.tagName))) {
         canvas.focus({ preventScroll: true });
       }
+      lastTooltipKey = null;
+      tooltipEl.classList.add("hidden");
       renderer.setLayout(activeSpatial, activeSummary, new Map());
       renderer.fitView(true);
       refreshPanels();
@@ -502,7 +505,7 @@ async function bootstrap() {
       renderer.setNavmeshes(navMap);
       return true;
     } catch (err) {
-      if (mySeq !== resolveSeq && activeSpatial !== targetSpatial) return false;
+      if (mySeq !== resolveSeq && (!targetSpatial || activeSpatial !== targetSpatial)) return false;
       const msg = `Error: ${err.message || err}`;
       if (isOnLanding()) {
         landingStatus.textContent = msg;
@@ -706,8 +709,6 @@ async function bootstrap() {
       if (activeRun && activeRun.fullPath === lp && activeRun.nodeId === cleanNode) {
         return;
       }
-      lastTooltipKey = null;
-      tooltipEl.classList.add("hidden");
       const parsed = extractLayoutEntry(lp);
       if (!parsed) return;
       const wasInWorkspace = landingView.classList.contains("hidden");
@@ -881,7 +882,7 @@ async function bootstrap() {
     if (!settingsPop.classList.contains("hidden")) {
       settingsPop.classList.add("hidden");
       btnSettings.classList.remove("active");
-      closeColorPicker();
+      closeColorPicker(settingsPop);
     }
   };
 
