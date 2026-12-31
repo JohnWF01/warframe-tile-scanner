@@ -394,13 +394,18 @@ button.active {
   align-items: center;
   gap: 9px;
   min-width: 0;
+  flex: 1;
 }
 .landing-live-text {
   font-size: 11.5px;
+  line-height: 1.4;
   color: #b4c2c4;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
+}
+.landing-live-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
 }
 .landing-live-bar[data-live-status="connected"] {
   border-color: rgba(34, 197, 94, 0.45);
@@ -430,6 +435,17 @@ button.active {
 .btn-landing-live:hover {
   background: var(--gold);
   border-color: var(--gold);
+  color: #0b0c0e;
+}
+.btn-landing-live-retry {
+  background: var(--gold);
+  border-color: var(--gold);
+  color: #0b0c0e;
+  font-weight: 700;
+}
+.btn-landing-live-retry:hover {
+  background: var(--gold-hi);
+  border-color: var(--gold-hi);
   color: #0b0c0e;
 }
 

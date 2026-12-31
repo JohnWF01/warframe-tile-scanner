@@ -99,6 +99,7 @@ async function bootstrap() {
   const landingLiveBar = document.getElementById("landingLiveBar");
   const landingLiveDot = document.getElementById("landingLiveDot");
   const landingLiveText = document.getElementById("landingLiveText");
+  const btnLandingLiveRetry = document.getElementById("btnLandingLiveRetry");
   const btnLandingLive = document.getElementById("btnLandingLive");
 
   const dropOverlay = document.getElementById("dropOverlay");
@@ -639,6 +640,8 @@ async function bootstrap() {
     if (landingLiveBar) landingLiveBar.dataset.liveStatus = status;
 
     if (landingLiveText && btnLandingLive) {
+      const canLandingRetry = status === "error" && Boolean(state.port);
+      btnLandingLiveRetry?.classList.toggle("hidden", !canLandingRetry);
       if (status === "connected") {
         landingLiveText.textContent = `Live · ${state.detail || "Watching EE.log"}`;
         btnLandingLive.textContent = "Manage";
@@ -907,6 +910,7 @@ async function bootstrap() {
   });
   btnCloseLive?.addEventListener("click", () => closeLivePop());
 
+  btnLandingLiveRetry?.addEventListener("click", () => liveBridge.retry());
   btnLiveRetry?.addEventListener("click", () => liveBridge.retry());
   btnLiveDismiss?.addEventListener("click", () => liveBridge.disconnect({ forget: true }));
   btnLiveReconnect?.addEventListener("click", () => liveBridge.reconnect());

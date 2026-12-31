@@ -284,7 +284,7 @@ export class LiveBridge {
     this.runId = 0;
     this.controller = null;
     this.retryTimer = null;
-    this._permStatuses = [];
+    this._permStatus = null;
     this._permWatching = false;
   }
 
@@ -326,25 +326,24 @@ export class LiveBridge {
     }
   }
 
-  _ensurePermissionWatch() {
+  async _ensurePermissionWatch() {
     if (this._permWatching || !this.permissions || typeof this.permissions.query !== "function") return;
     this._permWatching = true;
     for (const name of LOCAL_NET_PERM_NAMES) {
-      Promise.resolve()
-        .then(() => this.permissions.query({ name }))
-        .then((ps) => {
-          if (!ps) return;
-          this._permStatuses.push(ps);
-          const onChange = () => this._onPermissionChange(ps);
-          if (typeof ps.addEventListener === "function") {
-            ps.addEventListener("change", onChange);
-          } else {
-            ps.onchange = onChange;
-          }
-        })
-        .catch(() => {
-          // Permission name unsupported in this browser
-        });
+      try {
+        const ps = await this.permissions.query({ name });
+        if (!ps) continue;
+        this._permStatus = ps;
+        const onChange = () => this._onPermissionChange(ps);
+        if (typeof ps.addEventListener === "function") {
+          ps.addEventListener("change", onChange);
+        } else {
+          ps.onchange = onChange;
+        }
+        return;
+      } catch {
+        // Permission name unsupported in this browser; try next alias
+      }
     }
   }
 
@@ -362,7 +361,11 @@ export class LiveBridge {
   }
 
   _isPermissionDenied() {
-    return this._permStatuses.some((ps) => ps && ps.state === "denied");
+    return this._permStatus?.state === "denied";
+  }
+
+  _isPermissionPrompt() {
+    return this._permStatus?.state === "prompt";
   }
 
   setAvailableCreds(creds) {
@@ -564,7 +567,7 @@ export class LiveBridge {
           this.retryableError = true;
           this._emit(
             "error",
-            "Local network access was blocked — allow it in your browser's site settings, then click Retry."
+            "Local network access is blocked — allow it in browser site settings, then click Retry."
           );
           return;
         }
@@ -576,7 +579,9 @@ export class LiveBridge {
         this.retryableError = true;
         this._emit(
           "error",
-          "Cannot reach watcher — make sure watcher.py is running and click Allow if your browser asks for local network access."
+          this._isPermissionPrompt()
+            ? "Click Retry to allow local network access (make sure watcher.py is running)."
+            : "Cannot reach watcher — make sure watcher.py is running and click Retry."
         );
         return;
       }

@@ -31,7 +31,7 @@
   <link rel="preconnect" href="https://fonts.googleapis.com" />
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
   <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Anton&family=IBM+Plex+Mono:wght@400;500;600;700&family=Inter:wght@400;500;600;700&display=swap" />
-  <link rel="stylesheet" href="./styles/app.css?v=2" />
+  <link rel="stylesheet" href="./styles/app.css?v=3" />
 </head>
 <body>
   <input type="file" id="fileInput" accept=".log,.txt" class="hidden" />
@@ -77,7 +77,10 @@
           <span class="live-dot" id="landingLiveDot" aria-hidden="true"></span>
           <span class="landing-live-text" id="landingLiveText">Auto-update maps live from EE.log</span>
         </div>
-        <button type="button" id="btnLandingLive" class="btn-landing-live">Live Mode</button>
+        <div class="landing-live-actions">
+          <button type="button" id="btnLandingLiveRetry" class="btn-landing-live btn-landing-live-retry hidden">Retry</button>
+          <button type="button" id="btnLandingLive" class="btn-landing-live">Live Mode</button>
+        </div>
       </div>
 
       <div class="landing-divider"><span>or load a .lp code directly</span></div>
