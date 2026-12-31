@@ -223,17 +223,19 @@ test("LiveBridge silent background probe forgets dead watcher without error and 
   const stale = { port: 59998, token: "StaleToken_123456789" };
   saveLiveSession(stale, storage);
 
-  // Silent probe when watcher is stopped: quietly resets to idle and clears stale localStorage
+  // Silent probe when watcher is stopped: retries briefly then quietly resets to idle and clears stale localStorage
   const silentBridge = new LiveBridge({
     fetchImpl: async () => {
       throw new TypeError("Failed to fetch");
     },
     storage,
     tabStorage,
+    initialRetryMs: [10],
   });
   silentBridge.connect(stale, { persist: false, silentOnFail: true });
-  await new Promise((r) => setTimeout(r, 30));
+  await new Promise((r) => setTimeout(r, 50));
   assert.equal(silentBridge.status, "idle");
+  assert.equal(silentBridge.isProbing, false);
   assert.equal(silentBridge.canReconnect, false);
   assert.equal(loadLiveSession(storage), null);
 
@@ -395,4 +397,150 @@ test("LiveBridge marks updateAvailable when connected to older compatible watche
   assert.equal(bridge.watcherVersion, 1);
   assert.equal(bridge.updateAvailable, LATEST_WATCHER_VERSION > 1);
   bridge.disconnect({ forget: true });
+});
+
+test("LiveBridge silent probe reports isProbing, retries transient failures, and preserves creds on 503", async () => {
+  const storage = createFakeStorage();
+  const tabStorage = createFakeStorage();
+  const creds = { port: 55551, token: "ProbeToken_123456789" };
+  saveLiveSession(creds, storage);
+
+  // 1. In-flight silent probe exposes isProbing=true, canReconnect=false, and aborts on disconnect()
+  let aborted = false;
+  let releaseFetch;
+  const probingBridge = new LiveBridge({
+    fetchImpl: (_url, init) => new Promise((_resolve, reject) => {
+      init.signal.addEventListener("abort", () => {
+        aborted = true;
+        const err = new Error("Aborted");
+        err.name = "AbortError";
+        reject(err);
+      });
+      releaseFetch = _resolve;
+    }),
+    storage,
+    tabStorage,
+    initialRetryMs: [10],
+  });
+  probingBridge.connect(creds, { persist: false, silentOnFail: true });
+  assert.equal(probingBridge.status, "idle");
+  assert.equal(probingBridge.isProbing, true);
+  assert.equal(probingBridge.canReconnect, false);
+  probingBridge.disconnect();
+  assert.equal(aborted, true);
+  assert.equal(probingBridge.isProbing, false);
+  assert.equal(probingBridge.canReconnect, true);
+  assert.equal(typeof releaseFetch, "function");
+
+  // 2. Single transient failure during silent probe recovers via retry without wiping localStorage
+  let calls = 0;
+  const retryBridge = new LiveBridge({
+    fetchImpl: async () => {
+      calls++;
+      if (calls === 1) return { ok: false, status: 503, json: async () => ({}) };
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({
+          v: LATEST_WATCHER_VERSION,
+          seq: 1,
+          lp: "/Lotus/Levels/Proc/Zariman/ZarimanDirectionalSurvival/Code1234.lp",
+          node: "SolNode232",
+        }),
+      };
+    },
+    storage,
+    tabStorage,
+    initialRetryMs: [10],
+  });
+  retryBridge.connect(creds, { persist: false, silentOnFail: true });
+  await new Promise((r) => setTimeout(r, 60));
+  assert.equal(retryBridge.status, "connected");
+  assert.equal(calls, 2);
+  assert.deepEqual(loadLiveSession(storage), creds);
+  retryBridge.disconnect();
+
+  // 3. Persistent 503 (watcher alive but busy) does not wipe shared localStorage creds
+  const busyBridge = new LiveBridge({
+    fetchImpl: async () => ({ ok: false, status: 503, json: async () => ({}) }),
+    storage,
+    tabStorage,
+    initialRetryMs: [10],
+  });
+  busyBridge.connect(creds, { persist: false, silentOnFail: true });
+  await new Promise((r) => setTimeout(r, 60));
+  assert.equal(busyBridge.status, "idle");
+  assert.deepEqual(loadLiveSession(storage), creds);
+  assert.equal(busyBridge.canReconnect, true);
+});
+
+test("LiveBridge aborts stalled res.json(), isolates onMission errors, and blocks framed connect()", async () => {
+  const storage = createFakeStorage();
+  const tabStorage = createFakeStorage();
+  const creds = { port: 55552, token: "BodyToken_1234567890" };
+
+  // 1. disconnect() aborts AbortSignal even while res.json() is still pending
+  let bodyAborted = false;
+  const bodyBridge = new LiveBridge({
+    fetchImpl: async (_url, init) => ({
+      ok: true,
+      status: 200,
+      json: () => new Promise((_res, rej) => {
+        init.signal.addEventListener("abort", () => {
+          bodyAborted = true;
+          const err = new Error("Aborted");
+          err.name = "AbortError";
+          rej(err);
+        });
+      }),
+    }),
+    storage,
+    tabStorage,
+  });
+  bodyBridge.connect(creds, { persist: false });
+  await new Promise((r) => setTimeout(r, 20));
+  bodyBridge.disconnect();
+  assert.equal(bodyAborted, true);
+
+  // 2. Sync throw in onMission must not flip connected bridge to reconnecting
+  let pollCount = 0;
+  const statuses = [];
+  const cbBridge = new LiveBridge({
+    onStatus: (s) => statuses.push(s.status),
+    onMission: () => {
+      throw new Error("render boom");
+    },
+    fetchImpl: async () => {
+      pollCount++;
+      if (pollCount > 1) return new Promise(() => {});
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({
+          v: LATEST_WATCHER_VERSION,
+          seq: 1,
+          lp: "/Lotus/Levels/Proc/Zariman/ZarimanDirectionalSurvival/Code1234.lp",
+          node: "SolNode232",
+        }),
+      };
+    },
+    storage,
+    tabStorage,
+  });
+  cbBridge.connect(creds, { persist: false });
+  await new Promise((r) => setTimeout(r, 40));
+  assert.equal(cbBridge.status, "connected");
+  assert.equal(statuses.includes("reconnecting"), false);
+  cbBridge.disconnect();
+
+  // 3. Framed connect() is blocked
+  const framedBridge = new LiveBridge({
+    isFramed: () => true,
+    storage,
+    tabStorage,
+  });
+  assert.equal(framedBridge.connect(creds, { persist: false, silentOnFail: true }), false);
+  assert.equal(framedBridge.status, "idle");
+  assert.equal(framedBridge.connect(creds, { persist: false, silentOnFail: false }), false);
+  assert.equal(framedBridge.status, "error");
 });

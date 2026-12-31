@@ -521,7 +521,7 @@ async function bootstrap() {
 
   async function handleLogFile(file) {
     if (!file) return;
-    if (liveBridge.status !== "idle") {
+    if (liveBridge.status !== "idle" || liveBridge.isProbing) {
       liveBridge.disconnect({ forget: liveBridge.status === "error" });
     }
     cancelActiveScan();
@@ -721,7 +721,7 @@ async function bootstrap() {
 
   const loadManualDirectLp = () => {
     const raw = pasteLpInput.value;
-    if (liveBridge.status !== "idle" && extractLayoutEntry(raw)) {
+    if ((liveBridge.status !== "idle" || liveBridge.isProbing) && extractLayoutEntry(raw)) {
       liveBridge.disconnect({ forget: liveBridge.status === "error" });
     }
     loadDirectLp(raw);
@@ -1203,7 +1203,7 @@ async function bootstrap() {
     const lp = params.lp || "";
     const node = params.node || "";
     if (lp && (!activeRun || activeRun.fullPath !== lp || activeRun.nodeId !== node)) {
-      if (!isBoot && !liveFromHash && liveBridge.status !== "idle") {
+      if (!isBoot && !liveFromHash && (liveBridge.status !== "idle" || liveBridge.isProbing)) {
         liveBridge.disconnect({ forget: liveBridge.status === "error" });
       }
       await loadDirectLp(lp, node, false);
