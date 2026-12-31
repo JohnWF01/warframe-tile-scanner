@@ -1247,6 +1247,10 @@ export class MapCanvasRenderer {
     this.rafId = 0;
     this.lastFrameMs = 0;
 
+    // HiDPI cached room-label sprites for jitter-free sub-pixel orbit rendering
+    this._labelSpriteCache = new Map();
+    this._labelSpriteScale = 0;
+
     this._initGL();
     this._bindEvents();
     this.resize();
@@ -3229,6 +3233,96 @@ export class MapCanvasRenderer {
     ctx.restore();
   }
 
+  _getLabelSprite(title, customColor, catTag, catColor, isSelected, isHovered, hasCallout) {
+    const scale = Math.max(2, Math.min(3, this.dpr || 1));
+    if (this._labelSpriteScale !== scale) {
+      this._labelSpriteCache.clear();
+      this._labelSpriteScale = scale;
+    }
+    const key = `${title}\0${customColor || ""}\0${catTag || ""}\0${catColor || ""}\0${isSelected ? 1 : 0}\0${isHovered ? 1 : 0}\0${hasCallout ? 1 : 0}`;
+    const cached = this._labelSpriteCache.get(key);
+    if (cached) return cached;
+
+    if (typeof document === "undefined") return null;
+
+    const titleFont = isSelected || isHovered
+      ? "600 11.5px system-ui, -apple-system, Segoe UI, sans-serif"
+      : "600 11px system-ui, -apple-system, Segoe UI, sans-serif";
+
+    const mctx = this.octx;
+    mctx.font = titleFont;
+    const titleW = mctx.measureText(title).width;
+    const accentW = customColor ? 3 : 0;
+    const padL = 8;
+    const padR = 8;
+    const catW = catTag ? 12 : 0;
+    const totalW = Math.ceil(accentW + padL + catW + titleW + padR);
+    const pillH = 20;
+    const radius = 4;
+    const pad = 2;
+    const w = totalW + pad * 2;
+    const h = pillH + pad * 2;
+
+    const sc = document.createElement("canvas");
+    sc.width = Math.ceil(w * scale);
+    sc.height = Math.ceil(h * scale);
+    const sctx = sc.getContext("2d");
+    if (!sctx) return null;
+
+    sctx.setTransform(scale, 0, 0, scale, 0, 0);
+    sctx.textBaseline = "middle";
+
+    const x0 = pad;
+    const y0 = pad;
+    const textY = y0 + pillH * 0.5 + 0.5;
+
+    this._roundRect(sctx, x0, y0, totalW, pillH, radius);
+    sctx.fillStyle = isSelected ? "rgba(18, 26, 30, 0.97)" : "rgba(10, 12, 16, 0.92)";
+    sctx.fill();
+
+    if (customColor) {
+      sctx.save();
+      this._roundRect(sctx, x0, y0, totalW, pillH, radius);
+      sctx.clip();
+      const wash = sctx.createLinearGradient(x0, 0, x0 + Math.min(totalW, 84), 0);
+      wash.addColorStop(0, hexToRgba(customColor, 0.22));
+      wash.addColorStop(1, hexToRgba(customColor, 0));
+      sctx.fillStyle = wash;
+      sctx.fillRect(x0, y0, totalW, pillH);
+      sctx.fillStyle = customColor;
+      sctx.fillRect(x0, y0, accentW, pillH);
+      sctx.restore();
+    }
+
+    this._roundRect(sctx, x0 + 0.5, y0 + 0.5, totalW - 1, pillH - 1, radius);
+    sctx.strokeStyle = isSelected
+      ? "#67e8df"
+      : (customColor ? hexToRgba(customColor, 0.42) : "rgba(148, 163, 184, 0.28)");
+    sctx.lineWidth = isSelected ? 1.5 : 1;
+    sctx.stroke();
+
+    let curX = x0 + accentW + padL;
+    sctx.textAlign = "left";
+
+    if (catTag) {
+      sctx.fillStyle = catColor || "#cbd5e1";
+      sctx.font = "700 10px ui-monospace, SFMono-Regular, Consolas, monospace";
+      sctx.fillText(catTag, curX, textY);
+      curX += catW;
+    }
+
+    sctx.fillStyle = isSelected ? "#ccfbf1" : (hasCallout ? "#f8fafc" : "#cbd5e1");
+    sctx.font = titleFont;
+    sctx.fillText(title, curX, textY);
+
+    if (this._labelSpriteCache.size >= 256) {
+      this._labelSpriteCache.clear();
+    }
+    const entry = { canvas: sc, w, h };
+    this._labelSpriteCache.set(key, entry);
+    return entry;
+  }
+
   _drawLabels(ctx, mvp, w, h, zoom) {
     const rooms = this.spatial.rooms;
     const roomInfos = this.summary?.roomInfos || [];
@@ -3279,68 +3373,19 @@ export class MapCanvasRenderer {
     });
 
     ctx.save();
-    ctx.textBaseline = "middle";
+    ctx.imageSmoothingEnabled = true;
+    ctx.imageSmoothingQuality = "high";
     for (const lb of labels) {
       const { rm, info, isSelected, isHovered, sx, sy } = lb;
       const title = info?.callout || rm.name;
       const customColor = info?.color || null;
       const catTag = (rm.cat === "S" || rm.cat === "E" || rm.cat === "O") ? rm.cat : null;
+      const catColor = catTag ? (CATEGORY_COLORS[catTag]?.badge || "#cbd5e1") : "";
 
-      const titleFont = isSelected || isHovered
-        ? "600 11.5px system-ui, -apple-system, Segoe UI, sans-serif"
-        : "600 11px system-ui, -apple-system, Segoe UI, sans-serif";
-
-      ctx.font = titleFont;
-      const titleW = ctx.measureText(title).width;
-      const accentW = customColor ? 3 : 0;
-      const padL = 8;
-      const padR = 8;
-      const catW = catTag ? 12 : 0;
-      const totalW = Math.ceil(accentW + padL + catW + titleW + padR);
-      const pillH = 20;
-      const radius = 4;
-      const x0 = Math.round(sx - totalW * 0.5);
-      const y0 = Math.round(sy - pillH * 0.5);
-      const textY = y0 + pillH * 0.5 + 0.5;
-
-      this._roundRect(ctx, x0, y0, totalW, pillH, radius);
-      ctx.fillStyle = isSelected ? "rgba(18, 26, 30, 0.97)" : "rgba(10, 12, 16, 0.92)";
-      ctx.fill();
-
-      if (customColor) {
-        ctx.save();
-        this._roundRect(ctx, x0, y0, totalW, pillH, radius);
-        ctx.clip();
-        const wash = ctx.createLinearGradient(x0, 0, x0 + Math.min(totalW, 84), 0);
-        wash.addColorStop(0, hexToRgba(customColor, 0.22));
-        wash.addColorStop(1, hexToRgba(customColor, 0));
-        ctx.fillStyle = wash;
-        ctx.fillRect(x0, y0, totalW, pillH);
-        ctx.fillStyle = customColor;
-        ctx.fillRect(x0, y0, accentW, pillH);
-        ctx.restore();
+      const sprite = this._getLabelSprite(title, customColor, catTag, catColor, isSelected, isHovered, Boolean(info?.callout));
+      if (sprite) {
+        ctx.drawImage(sprite.canvas, sx - sprite.w * 0.5, sy - sprite.h * 0.5, sprite.w, sprite.h);
       }
-
-      this._roundRect(ctx, x0 + 0.5, y0 + 0.5, totalW - 1, pillH - 1, radius);
-      ctx.strokeStyle = isSelected
-        ? "#67e8df"
-        : (customColor ? hexToRgba(customColor, 0.42) : "rgba(148, 163, 184, 0.28)");
-      ctx.lineWidth = isSelected ? 1.5 : 1;
-      ctx.stroke();
-
-      let curX = x0 + accentW + padL;
-      ctx.textAlign = "left";
-
-      if (catTag) {
-        ctx.fillStyle = CATEGORY_COLORS[catTag]?.badge || "#cbd5e1";
-        ctx.font = "700 10px ui-monospace, SFMono-Regular, Consolas, monospace";
-        ctx.fillText(catTag, curX, textY);
-        curX += catW;
-      }
-
-      ctx.fillStyle = isSelected ? "#ccfbf1" : (info?.callout ? "#f8fafc" : "#cbd5e1");
-      ctx.font = titleFont;
-      ctx.fillText(title, curX, textY);
     }
     ctx.restore();
   }
