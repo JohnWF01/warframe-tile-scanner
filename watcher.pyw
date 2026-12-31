@@ -423,19 +423,15 @@ class LogWatcher(threading.Thread):
                 return
             kind = ev[0]
             if kind in ("launch", "pending_node"):
+                collected.append(ev)
                 if target_dir is not None:
-                    collected.append(ev)
                     stopped = True
-                else:
-                    collected.clear()
-                    collected.append(ev)
             elif kind == "client_loaded":
                 collected.append(ev)
             elif kind == "playership":
                 if target_dir is not None:
                     stopped = True
                 else:
-                    collected.clear()
                     collected.append(ev)
             else:
                 if target_dir is None:

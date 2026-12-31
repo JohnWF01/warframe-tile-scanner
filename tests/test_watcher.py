@@ -353,6 +353,27 @@ class TestWatcherSecurity(unittest.TestCase, WatcherTestMixin):
             self.assertEqual(st4.node, "TauNode42")
             self.assertTrue(st4.lp and st4.lp.endswith("FreshTau1234.lp"))
 
+            # Mid-mission startup right between launching level and partial .lp line after PlayerShip
+            mid_log = os.path.join(td, "mid_EE.log")
+            with open(mid_log, "wb") as f:
+                f.write(
+                    b"1.000 Sys [Info]: launching level for SolNode167 (/Lotus/Levels/Proc/Infestation/InfestedCorpusShipPurify)\r\n"
+                    b"2.000 Sys [Info]: /Lotus/Levels/Proc/Infestation/InfestedCorpusShipPurify/FirstRun1234.lp\r\n"
+                    b"3.000 Sys [Info]: /Lotus/Levels/Proc/PlayerShip/Liset/Orbiter1234.lp\r\n"
+                    b"4.000 Sys [Info]: launching level for SolNode400 (/Lotus/Levels/Proc/Orokin/OrokinTowerExterminate)\r\n"
+                    b"5.000 Sys [Info]: /Lotus/Levels/Proc/Orokin/OrokinTowerExt"
+                )
+            st5 = watcher.LiveState(ev)
+            lw5 = watcher.LogWatcher(mid_log, st5, ev, quiet=True)
+            lw5.scan_initial()
+            self.assertEqual(st5.node, "SolNode167")
+            self.assertTrue(st5.lp and st5.lp.endswith("FirstRun1234.lp"))
+            with open(mid_log, "ab") as f:
+                f.write(b"erminate/SecondRun5678.lp\r\n")
+            lw5.poll_once()
+            self.assertEqual(st5.node, "SolNode400")
+            self.assertTrue(st5.lp and st5.lp.endswith("SecondRun5678.lp"))
+
 
 class TestWatcherLogWatching(unittest.TestCase, WatcherTestMixin):
     def setUp(self):
