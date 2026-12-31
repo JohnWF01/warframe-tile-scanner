@@ -1223,3 +1223,55 @@ test("log-parser parses ClientImpl::StreamRegion (prefetch=0 only), client nodeI
   assert.equal(revHub.runs[0].code, "DFCEINOwdEIQqcEi");
   assert.equal(revHub.runs[0].nodeId, "TauNode123");
 });
+
+test("StaticMapStore.loadNavmeshesForSpatial emits onProgress immediately for already-cached packs on multi-pack layouts", async () => {
+  const { Readable } = await import("node:stream");
+  const prevFetch = globalThis.fetch;
+  let releaseSecondPack = null;
+  const secondPackGate = new Promise((r) => { releaseSecondPack = r; });
+
+  globalThis.fetch = async (url) => {
+    const rel = String(url).replace(/^\.\/data\//, "");
+    if (rel === "nav/Outpost.json.gz") {
+      await secondPackGate;
+    }
+    const full = path.join(DATA_DIR, rel);
+    if (!fs.existsSync(full)) return new Response("Not Found", { status: 404 });
+    const buf = fs.readFileSync(full);
+    return new Response(Readable.toWeb(Readable.from([buf])), { status: 200 });
+  };
+
+  try {
+    const store = new StaticMapStore("./data");
+    await store.init();
+    // Warm Zariman pack first
+    await store.loadNavPack("Zariman");
+
+    const multiPackSpatial = {
+      rooms: [
+        { prefab: "/Lotus/Levels/Zariman/HubMissionsElevator" },
+        { prefab: "/Lotus/Levels/Outpost/CrpCapRoom5x3" },
+      ],
+      caps: [],
+    };
+    const snapshots = [];
+    const loadPromise = store.loadNavmeshesForSpatial(multiPackSpatial, {
+      includeCaps: false,
+      onProgress(partial) {
+        snapshots.push(new Set(partial.keys()));
+      },
+    });
+    // Allow microtasks for init() + synchronous cache-seed onProgress before Outpost resolves
+    await new Promise((r) => setTimeout(r, 10));
+    assert.equal(snapshots.length, 1, "Expected immediate onProgress snapshot for RAM-cached Zariman pack");
+    assert.ok(snapshots[0].has("/Lotus/Levels/Zariman/HubMissionsElevator"));
+    assert.equal(snapshots[0].has("/Lotus/Levels/Outpost/CrpCapRoom5x3"), false);
+
+    releaseSecondPack();
+    const finalMap = await loadPromise;
+    assert.ok(finalMap.has("/Lotus/Levels/Zariman/HubMissionsElevator"));
+    assert.ok(finalMap.has("/Lotus/Levels/Outpost/CrpCapRoom5x3"));
+  } finally {
+    globalThis.fetch = prevFetch;
+  }
+});

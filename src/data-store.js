@@ -454,6 +454,9 @@ export class StaticMapStore {
     }
 
     if (neededByPack.size > 0) {
+      if (result.size > 0 && typeof onProgress === "function") {
+        onProgress(new Map(result));
+      }
       const failedPacks = [];
       const tasks = Array.from(neededByPack.entries()).map(async ([pk, entries]) => {
         try {

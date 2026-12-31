@@ -175,8 +175,59 @@ async function bootstrap() {
   let resolveSeq = 0;
   let activeScanAbort = null;
   let pendingRunKey = "";
+  let pendingRunSeq = 0;
   let manualLoadInitiated = false;
   let capLoadSeq = 0;
+  let activeRunPillSeq = 0;
+  let activeCapPillSeq = 0;
+
+  function showLoadingPill(text, owner, seq) {
+    if (owner === "run") activeRunPillSeq = seq;
+    else if (owner === "cap") activeCapPillSeq = seq;
+    loadingPill.textContent = text;
+    loadingPill.classList.remove("hidden");
+  }
+
+  function releaseLoadingPill(owner, seq) {
+    if (owner === "run" && activeRunPillSeq === seq) activeRunPillSeq = 0;
+    else if (owner === "cap" && activeCapPillSeq === seq) activeCapPillSeq = 0;
+    if (activeRunPillSeq === 0 && activeCapPillSeq === 0) {
+      loadingPill.classList.add("hidden");
+    }
+  }
+
+  function clearPendingRun(expectedSeq = null) {
+    if (expectedSeq === null || pendingRunSeq === expectedSeq) {
+      pendingRunKey = "";
+      pendingRunSeq = 0;
+    }
+  }
+
+  async function ensureCapsLoadedForSpatial(targetSpatial) {
+    if (!targetSpatial || activeSpatial !== targetSpatial || !renderer.options.caps) return;
+    const cachedFull = store.peekNavmeshesForSpatial(targetSpatial, { includeCaps: true });
+    if (cachedFull !== null) {
+      renderer.setNavmeshes(cachedFull);
+      return;
+    }
+    const myCapSeq = ++capLoadSeq;
+    showLoadingPill("Loading cap geometry…", "cap", myCapSeq);
+    try {
+      const fullNav = await store.loadNavmeshesForSpatial(targetSpatial, {
+        includeCaps: true,
+        onPackError() {
+          if (activeSpatial === targetSpatial) {
+            showToast("Some cap geometry packs failed to load — showing simplified blocks");
+          }
+        },
+      });
+      if (activeSpatial === targetSpatial && renderer.options.caps) {
+        renderer.setNavmeshes(fullNav);
+      }
+    } finally {
+      releaseLoadingPill("cap", myCapSeq);
+    }
+  }
 
   function cancelActiveScan() {
     if (activeScanAbort) {
@@ -457,6 +508,7 @@ async function bootstrap() {
     const isOnLanding = () => !landingView.classList.contains("hidden");
     const runKey = `${run.fullPath}|${run.nodeId || ""}`;
     pendingRunKey = runKey;
+    pendingRunSeq = mySeq;
     let targetSpatial = null;
     let committed = false;
 
@@ -466,16 +518,26 @@ async function bootstrap() {
       landingProgress.classList.add("hidden");
       landingProgressFill.style.width = "0%";
     } else {
-      loadingPill.textContent = "Decoding layout…";
-      loadingPill.classList.remove("hidden");
+      showLoadingPill("Decoding layout…", "run", mySeq);
     }
 
-    const commitLayout = (initialNavMap) => {
+    const commitLayout = (initialNavMap, navIncludedCaps) => {
       committed = true;
       activeRun = run;
       selection = null;
       activeSpatial = targetSpatial;
       activeSummary = roomLabels.summarizeLayout(activeSpatial);
+
+      let navToApply = initialNavMap;
+      let needsAsyncCapUpgrade = false;
+      if (renderer.options.caps && !navIncludedCaps) {
+        const cachedFull = store.peekNavmeshesForSpatial(activeSpatial, { includeCaps: true });
+        if (cachedFull !== null) {
+          navToApply = cachedFull;
+        } else {
+          needsAsyncCapUpgrade = true;
+        }
+      }
 
       const revealedFromLanding = showWorkspace();
       if (revealedFromLanding
@@ -485,7 +547,7 @@ async function bootstrap() {
       }
       lastTooltipKey = null;
       tooltipEl.classList.add("hidden");
-      renderer.setLayout(activeSpatial, activeSummary, initialNavMap);
+      renderer.setLayout(activeSpatial, activeSummary, navToApply);
       refreshPanels(false, true);
       if (!renderer.gl) {
         showToast("WebGL2 is unavailable — 3D geometry cannot render.");
@@ -498,6 +560,10 @@ async function bootstrap() {
         params.set("lp", run.fullPath);
         if (run.nodeId) params.set("node", run.nodeId);
         history.replaceState(null, "", `#${params.toString()}`);
+      }
+
+      if (needsAsyncCapUpgrade) {
+        void ensureCapsLoadedForSpatial(activeSpatial);
       }
     };
 
@@ -516,7 +582,7 @@ async function bootstrap() {
           landingStatus.className = "landing-status error";
           landingProgress.classList.add("hidden");
         } else {
-          loadingPill.classList.add("hidden");
+          releaseLoadingPill("run", mySeq);
           showToast(res.error);
         }
         return false;
@@ -526,7 +592,7 @@ async function bootstrap() {
       const includeCaps = Boolean(renderer.options.caps);
       const cachedNav = store.peekNavmeshesForSpatial(targetSpatial, { includeCaps });
       if (cachedNav !== null) {
-        commitLayout(cachedNav);
+        commitLayout(cachedNav, includeCaps);
         return true;
       }
 
@@ -534,8 +600,7 @@ async function bootstrap() {
         landingStatus.textContent = "Loading 3D geometry…";
         landingStatus.className = "landing-status";
       } else {
-        loadingPill.textContent = "Loading 3D geometry…";
-        loadingPill.classList.remove("hidden");
+        showLoadingPill("Loading 3D geometry…", "run", mySeq);
       }
 
       let latestNav = null;
@@ -545,7 +610,12 @@ async function bootstrap() {
         onProgress(partialNav) {
           latestNav = partialNav;
           if (committed && activeSpatial === targetSpatial) {
-            renderer.setNavmeshes(partialNav);
+            if (renderer.options.caps && !includeCaps) {
+              const cachedFull = store.peekNavmeshesForSpatial(targetSpatial, { includeCaps: true });
+              renderer.setNavmeshes(cachedFull !== null ? cachedFull : partialNav);
+            } else {
+              renderer.setNavmeshes(partialNav);
+            }
           }
         },
         onPackError() {
@@ -568,18 +638,27 @@ async function bootstrap() {
       if (!isCurrent()) return false;
 
       if (raced !== GRACE) {
-        commitLayout(raced);
+        commitLayout(raced, includeCaps);
         return true;
       }
 
       // Grace window elapsed (slow network or huge multi-pack): reveal workspace with boxes/partial nav
-      commitLayout(latestNav || new Map());
-      loadingPill.textContent = "Loading 3D geometry…";
-      loadingPill.classList.remove("hidden");
+      commitLayout(latestNav || new Map(), includeCaps);
+      showLoadingPill("Loading 3D geometry…", "run", mySeq);
 
       const finalNav = await navPromise;
       if (activeSpatial !== targetSpatial) return true;
-      if (finalNav.size > 0 || (latestNav && latestNav.size > 0)) {
+      if (renderer.options.caps && !includeCaps) {
+        const cachedFull = store.peekNavmeshesForSpatial(targetSpatial, { includeCaps: true });
+        if (cachedFull !== null) {
+          renderer.setNavmeshes(cachedFull);
+        } else {
+          if (finalNav.size > 0 || (latestNav && latestNav.size > 0)) {
+            renderer.setNavmeshes(finalNav);
+          }
+          void ensureCapsLoadedForSpatial(targetSpatial);
+        }
+      } else if (finalNav.size > 0 || (latestNav && latestNav.size > 0)) {
         renderer.setNavmeshes(finalNav);
       }
       return true;
@@ -595,12 +674,8 @@ async function bootstrap() {
       }
       return false;
     } finally {
-      if (pendingRunKey === runKey && isCurrent()) {
-        pendingRunKey = "";
-      }
-      if (isCurrent()) {
-        loadingPill.classList.add("hidden");
-      }
+      clearPendingRun(mySeq);
+      releaseLoadingPill("run", mySeq);
     }
   }
 
@@ -612,6 +687,7 @@ async function bootstrap() {
     }
     cancelActiveScan();
     const mySeq = ++resolveSeq;
+    clearPendingRun();
     const scanAbort = new AbortController();
     activeScanAbort = scanAbort;
     const isOnLanding = () => !landingView.classList.contains("hidden");
@@ -622,8 +698,7 @@ async function bootstrap() {
       landingProgress.classList.remove("hidden");
       landingProgressFill.style.width = "0%";
     } else {
-      loadingPill.textContent = `Scanning ${file.name}…`;
-      loadingPill.classList.remove("hidden");
+      showLoadingPill(`Scanning ${file.name}…`, "run", mySeq);
     }
 
     try {
@@ -632,7 +707,7 @@ async function bootstrap() {
         if (isOnLanding()) {
           landingProgressFill.style.width = `${pct}%`;
         } else {
-          loadingPill.textContent = `Scanning ${file.name} (${pct}%)…`;
+          showLoadingPill(`Scanning ${file.name} (${pct}%)…`, "run", mySeq);
         }
       }, { latestOnly: true, signal: scanAbort.signal });
       if (activeScanAbort === scanAbort) activeScanAbort = null;
@@ -645,7 +720,7 @@ async function bootstrap() {
           landingStatus.className = "landing-status error";
           landingProgress.classList.add("hidden");
         } else {
-          loadingPill.classList.add("hidden");
+          releaseLoadingPill("run", mySeq);
           showToast("No mission layouts found in that file.");
         }
         return;
@@ -659,14 +734,17 @@ async function bootstrap() {
       });
     } catch (err) {
       if (activeScanAbort === scanAbort) activeScanAbort = null;
-      if (err?.name === "AbortError" || mySeq !== resolveSeq) return;
+      if (err?.name === "AbortError" || mySeq !== resolveSeq) {
+        releaseLoadingPill("run", mySeq);
+        return;
+      }
       const msg = `Could not read ${file.name}: ${err.message || err}`;
       if (isOnLanding()) {
         landingStatus.textContent = msg;
         landingStatus.className = "landing-status error";
         landingProgress.classList.add("hidden");
       } else {
-        loadingPill.classList.add("hidden");
+        releaseLoadingPill("run", mySeq);
         showToast(msg);
       }
     }
@@ -679,6 +757,7 @@ async function bootstrap() {
       if (onLanding) {
         cancelActiveScan();
         resolveSeq++;
+        clearPendingRun();
         landingProgress.classList.add("hidden");
         landingStatus.textContent = "Paste a valid /Lotus/Levels/Proc/<Region>/<Mission>/<code>.lp line.";
         landingStatus.className = "landing-status error";
@@ -955,39 +1034,9 @@ async function bootstrap() {
   chkCaps.addEventListener("change", async () => {
     const enabled = chkCaps.checked;
     savePrefs({ caps: enabled });
-    if (!enabled || !activeSpatial) {
-      renderer.setOptions({ caps: enabled });
-      return;
-    }
-    const targetSpatial = activeSpatial;
-    const cachedFull = store.peekNavmeshesForSpatial(targetSpatial, { includeCaps: true });
-    if (cachedFull !== null) {
-      renderer.setOptions({ caps: true });
-      renderer.setNavmeshes(cachedFull);
-      return;
-    }
-    renderer.setOptions({ caps: true });
-    const myCapSeq = ++capLoadSeq;
-    const seqAtStart = resolveSeq;
-    loadingPill.textContent = "Loading cap geometry…";
-    loadingPill.classList.remove("hidden");
-    try {
-      const fullNav = await store.loadNavmeshesForSpatial(targetSpatial, {
-        includeCaps: true,
-        onPackError() {
-          if (activeSpatial === targetSpatial) {
-            showToast("Some cap geometry packs failed to load — showing simplified blocks");
-          }
-        },
-      });
-      if (activeSpatial === targetSpatial && chkCaps.checked) {
-        renderer.setNavmeshes(fullNav);
-      }
-    } finally {
-      if (myCapSeq === capLoadSeq && seqAtStart === resolveSeq) {
-        loadingPill.classList.add("hidden");
-      }
-    }
+    renderer.setOptions({ caps: enabled });
+    if (!enabled || !activeSpatial) return;
+    await ensureCapsLoadedForSpatial(activeSpatial);
   });
   bindToggle(chkExos, "exos");
 
