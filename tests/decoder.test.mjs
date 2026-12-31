@@ -841,3 +841,41 @@ test("renderer supports dynamic open-world zHalf, focus+wheel zoom interruption,
     globalThis.performance = prevPerf;
   }
 });
+
+test("RoomLabelStore preserves sibling-inherited colors across callout edits, normalizes default colors, and strips BOM on import", () => {
+  const surv = "/Lotus/Levels/Proc/Zariman/ZarimanDirectionalSurvival";
+  const ext = "/Lotus/Levels/Proc/Zariman/ZarimanDirectionalExterminate";
+  const defaults = {
+    tilesets: {
+      [surv]: {
+        rooms: {
+          IntShuttleBay: { callout: "Hangar" },
+          UnsafeColorRoom: { callout: "Bad", color: "#ff0000;background:url(evil)" },
+        },
+      },
+    },
+  };
+  const mem = new Map();
+  const fakeStorage = {
+    getItem: (k) => (mem.has(k) ? mem.get(k) : null),
+    setItem: (k, v) => mem.set(k, v),
+  };
+
+  const store = new RoomLabelStore(defaults, fakeStorage);
+  store.setRoomOverride(ext, "IntShuttleBay", { color: "#ff0000" });
+  assert.equal(store.getRoomInfo(surv, "IntShuttleBay")?.color, "#ff0000");
+
+  // Editing callout on default tileset room must preserve sibling-inherited color
+  store.setRoomOverride(surv, "IntShuttleBay", { callout: "Big Hangar", color: "#ff0000" });
+  const after = store.getRoomInfo(surv, "IntShuttleBay");
+  assert.equal(after?.callout, "Big Hangar");
+  assert.equal(after?.color, "#ff0000");
+
+  // Default-pack invalid colors are rejected via normalizeHexColor
+  assert.equal(store.getRoomInfo(surv, "UnsafeColorRoom")?.color, null);
+
+  // UTF-8 BOM-prefixed JSON imports cleanly
+  const imported = store.importJson('\uFEFF{"schemaVersion":1,"tilesets":{"/Lotus/Levels/Proc/Zariman/ZarimanDirectionalSurvival":{"IntPark":{"callout":"Park","color":"#22c55e"}}}}', true);
+  assert.equal(imported, 1);
+  assert.equal(store.getRoomInfo(surv, "IntPark")?.callout, "Park");
+});
