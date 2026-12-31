@@ -367,3 +367,30 @@ test("LiveBridge auto-retries immediately when browser local-network permission 
   assert.equal(bridge.status, "connected");
   bridge.disconnect({ forget: true });
 });
+
+test("LiveBridge marks updateAvailable when connected to older compatible watcher v1", async () => {
+  const storage = createFakeStorage();
+  const tabStorage = createFakeStorage();
+  const bridge = new LiveBridge({
+    fetchImpl: async () => ({
+      ok: true,
+      status: 200,
+      json: async () => ({
+        v: 1,
+        seq: 1,
+        lp: "/Lotus/Levels/Proc/Zariman/ZarimanDirectionalSurvival/Code1234.lp",
+        node: "SolNode232",
+      }),
+    }),
+    storage,
+    tabStorage,
+  });
+
+  bridge.connect({ port: 55444, token: "CompatToken_12345678" });
+  await new Promise((r) => setTimeout(r, 40));
+
+  assert.equal(bridge.status, "connected");
+  assert.equal(bridge.watcherVersion, 1);
+  assert.equal(bridge.updateAvailable, LATEST_WATCHER_VERSION > 1);
+  bridge.disconnect({ forget: true });
+});

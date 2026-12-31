@@ -1,7 +1,11 @@
 import http.client
+import importlib.machinery
+import importlib.util
+import io
 import json
 import os
 import socket
+import struct
 import tempfile
 import threading
 import time
@@ -9,7 +13,17 @@ import unittest
 from types import SimpleNamespace
 from unittest import mock
 
-import watcher
+
+def _load_watcher():
+    path = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "watcher.pyw")
+    loader = importlib.machinery.SourceFileLoader("watcher", path)
+    spec = importlib.util.spec_from_loader("watcher", loader)
+    mod = importlib.util.module_from_spec(spec)
+    loader.exec_module(mod)
+    return mod
+
+
+watcher = _load_watcher()
 
 
 class WatcherTestMixin:
@@ -276,7 +290,7 @@ class TestWatcherLogWatching(unittest.TestCase, WatcherTestMixin):
 
     def test_delete_and_recreate_log_on_windows_without_file_lock(self):
         authed = {"Origin": "http://127.0.0.1:8080", "X-Live-Token": self.token}
-        # Must succeed on Windows (proving watcher.py holds no open handle)
+        # Must succeed on Windows (proving watcher.pyw holds no open handle)
         os.remove(self.log_path)
         time.sleep(0.1)
         with open(self.log_path, "wb") as f:
@@ -336,6 +350,169 @@ class TestWatcherLogWatching(unittest.TestCase, WatcherTestMixin):
                 # Must NOT reset offset or re-emit mission #1!
                 self.assertEqual(st_obj.seq, 1)
                 self.assertEqual(w.offset, len(line1) + len(line2))
+
+
+class TestWatcherTrayAndHeadless(unittest.TestCase):
+    def test_tray_icon_png_is_valid_32x32_rgba(self):
+        png = watcher._build_tray_icon_png()
+        self.assertTrue(png.startswith(b"\x89PNG\r\n\x1a\n"))
+        width, height, bit_depth, color_type = struct.unpack(">IIBB", png[16:26])
+        self.assertEqual((width, height, bit_depth, color_type), (32, 32, 8, 6))
+
+    def test_safe_print_handles_pythonw_none_streams(self):
+        with mock.patch.object(watcher.sys, "stdout", None):
+            watcher.safe_print("should not raise under pythonw")
+
+    def test_show_error_writes_to_non_tty_stderr_without_messagebox(self):
+        buf = io.StringIO()
+        with mock.patch.object(watcher.sys, "stderr", buf):
+            if os.name == "nt":
+                import ctypes
+
+                with mock.patch.object(ctypes.windll.user32, "MessageBoxW") as mb:
+                    watcher.show_error("port busy")
+                    mb.assert_not_called()
+            else:
+                watcher.show_error("port busy")
+        self.assertIn("port busy", buf.getvalue())
+
+    @unittest.skipUnless(os.name == "nt", "Windows-only system tray test")
+    def test_show_error_uses_messagebox_only_when_stderr_is_none(self):
+        import ctypes
+
+        with mock.patch.object(watcher.sys, "stderr", None):
+            with mock.patch.object(ctypes.windll.user32, "MessageBoxW") as mb:
+                watcher.show_error("headless failure")
+                mb.assert_called_once()
+
+    @unittest.skipUnless(os.name == "nt", "Windows-only single-instance mutex test")
+    def test_single_instance_mutex_is_atomic(self):
+        name = f"Local\\WarframeTileScannerTestMutex_{os.getpid()}"
+        h1, exists1 = watcher._acquire_single_instance_mutex(name)
+        self.assertIsNotNone(h1)
+        self.assertFalse(exists1)
+        try:
+            h2, exists2 = watcher._acquire_single_instance_mutex(name)
+            self.assertIsNone(h2)
+            self.assertTrue(exists2)
+        finally:
+            watcher._release_single_instance_mutex(h1)
+
+        # After release, mutex can be acquired cleanly again
+        h3, exists3 = watcher._acquire_single_instance_mutex(name)
+        self.assertIsNotNone(h3)
+        self.assertFalse(exists3)
+        watcher._release_single_instance_mutex(h3)
+
+    @unittest.skipUnless(os.name == "nt", "Windows-only system tray test")
+    def test_windows_tray_lifecycle_icon_reopen_and_endsession(self):
+        import ctypes
+
+        shutdown = threading.Event()
+        opened = []
+        ready = threading.Event()
+        cls_name = f"WarframeTileScannerTrayTest_{os.getpid()}_1"
+        tray = watcher.WindowsTray(
+            cls_name,
+            "http://127.0.0.1:8080/#live=55555.TestToken12345678",
+            shutdown,
+            lambda: None,
+            on_ready=ready.set,
+        )
+        tray._open_browser = lambda: opened.append(True)
+
+        result = {}
+
+        def run_tray():
+            result["ok"] = tray.run()
+
+        t = threading.Thread(target=run_tray)
+        t.start()
+        self.assertTrue(ready.wait(timeout=3.0), "Tray did not reach on_ready")
+        self.assertIsNotNone(tray.hwnd, "Tray window did not initialize")
+        self.assertTrue(tray.custom_icon, "Custom 32x32 PNG icon failed to load")
+        self.assertTrue(tray.icon_added, "Shell_NotifyIconW(NIM_ADD) did not succeed")
+
+        # Update tooltip & trigger single-instance reopen signal
+        tray.set_mission("ZarimanDirectionalSurvival")
+        self.assertTrue(watcher._reopen_existing_windows_instance(cls_name))
+
+        deadline = time.monotonic() + 2.0
+        while not opened and time.monotonic() < deadline:
+            time.sleep(0.02)
+        self.assertEqual(len(opened), 1, "Single-instance reopen message did not invoke _open_browser")
+
+        # WM_ENDSESSION with wParam=0 (cancelled logoff) must NOT kill the watcher
+        ctypes.windll.user32.SendMessageW(tray.hwnd, watcher.WindowsTray.WM_ENDSESSION, 0, 0)
+        time.sleep(0.1)
+        self.assertFalse(shutdown.is_set(), "Cancelled WM_ENDSESSION(0) should not stop watcher")
+        self.assertTrue(t.is_alive())
+
+        # WM_ENDSESSION with wParam=1 (real logoff) must remove icon synchronously and exit
+        ctypes.windll.user32.SendMessageW(tray.hwnd, watcher.WindowsTray.WM_ENDSESSION, 1, 0)
+        t.join(timeout=2.0)
+        self.assertFalse(t.is_alive(), "WM_ENDSESSION(1) did not stop WindowsTray")
+        self.assertTrue(shutdown.is_set())
+        self.assertFalse(tray.icon_added)
+        self.assertTrue(result.get("ok"))
+        self.assertIsNone(tray.hwnd)
+
+    @unittest.skipUnless(os.name == "nt", "Windows-only system tray test")
+    def test_taskbar_created_updates_added_and_deletes_icon_on_exit(self):
+        import ctypes
+
+        shutdown = threading.Event()
+        ready = threading.Event()
+        cls_name = f"WarframeTileScannerTrayTest_{os.getpid()}_2"
+        tray = watcher.WindowsTray(
+            cls_name,
+            "http://127.0.0.1:8080/#live=55556.TestToken12345678",
+            shutdown,
+            lambda: None,
+            on_ready=ready.set,
+        )
+
+        calls = []
+
+        def fake_notify(dw_message, _lpdata):
+            calls.append(dw_message)
+            # First NIM_ADD fails (explorer not ready); subsequent calls succeed
+            return 0 if len(calls) == 1 else 1
+
+        orig_notify = ctypes.windll.shell32.Shell_NotifyIconW
+        with mock.patch.object(ctypes.windll.shell32, "Shell_NotifyIconW", side_effect=fake_notify):
+            t = threading.Thread(target=tray.run)
+            t.start()
+            self.assertTrue(ready.wait(timeout=3.0))
+            self.assertFalse(tray.icon_added)
+
+            wm_taskbar = ctypes.windll.user32.RegisterWindowMessageW("TaskbarCreated")
+            ctypes.windll.user32.SendMessageW(tray.hwnd, wm_taskbar, 0, 0)
+            self.assertTrue(tray.icon_added)
+
+            shutdown.set()
+            t.join(timeout=2.0)
+            self.assertFalse(t.is_alive())
+            self.assertFalse(tray.icon_added)
+            self.assertEqual(calls, [watcher.WindowsTray.NIM_ADD, watcher.WindowsTray.NIM_ADD, watcher.WindowsTray.NIM_DELETE])
+        self.assertIsNotNone(orig_notify)
+
+    @unittest.skipUnless(os.name == "nt", "Windows-only single-instance behavior test")
+    def test_single_instance_respects_no_open_and_custom_log(self):
+        # When mutex already exists and --no-open is passed, do NOT post reopen message
+        with mock.patch.object(watcher, "_acquire_single_instance_mutex", return_value=(None, True)):
+            with mock.patch.object(watcher, "_reopen_existing_windows_instance") as reopen:
+                rc = watcher.main(["--no-open"])
+                self.assertEqual(rc, 0)
+                reopen.assert_not_called()
+
+        # When --log is passed, do NOT take the default singleton early-exit path
+        with mock.patch.object(watcher, "_acquire_single_instance_mutex") as acq:
+            with mock.patch.object(watcher, "LiveHTTPServer", side_effect=OSError("stop early")):
+                with mock.patch.object(watcher, "show_error"):
+                    rc = watcher.main(["--no-open", "--log", "custom_EE.log"])
+                    self.assertEqual(rc, 1)
+                    acq.assert_not_called()
 
 
 if __name__ == "__main__":

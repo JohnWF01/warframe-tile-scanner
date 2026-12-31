@@ -5,7 +5,7 @@
  * validates all payloads from 127.0.0.1 as untrusted input, and manages long-polling.
  */
 
-export const LATEST_WATCHER_VERSION = 1;
+export const LATEST_WATCHER_VERSION = 2;
 export const MIN_WATCHER_VERSION = 1;
 
 const CREDS_KEY = "wfts.live.v1";
@@ -489,7 +489,7 @@ export class LiveBridge {
           this._emit("idle", "");
           return;
         }
-        this._emit("error", "Session expired — open watcher.py again.");
+        this._emit("error", "Session expired — open watcher.pyw again.");
         return;
       }
 
@@ -523,7 +523,7 @@ export class LiveBridge {
         this.port = null;
         this.token = null;
         this.lastCreds = null;
-        this._emit("error", `watcher.py v${payload.v} is outdated — download the latest watcher.py.`);
+        this._emit("error", `watcher v${payload.v} is outdated — download the latest watcher.pyw.`);
         return;
       }
 
@@ -580,8 +580,8 @@ export class LiveBridge {
         this._emit(
           "error",
           this._isPermissionPrompt()
-            ? "Click Retry to allow local network access (make sure watcher.py is running)."
-            : "Cannot reach watcher — make sure watcher.py is running and click Retry."
+            ? "Click Retry to allow local network access (make sure watcher.pyw is running)."
+            : "Cannot reach watcher — make sure watcher.pyw is running and click Retry."
         );
         return;
       }

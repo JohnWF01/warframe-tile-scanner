@@ -8,7 +8,7 @@
 
 **Web:** Open the link above, press `Win + R` → `%LOCALAPPDATA%\Warframe`, and drag `EE.log` onto the page. Everything stays local in your browser.
 
-**Live Mode (auto-update):** Download [`watcher.py`](./watcher.py) (requires Python 3.8+, no extra packages) and open it with Python (Right-click → **Open with** → **Python**, or `python watcher.py`). It watches `EE.log` locally over a token-authenticated `127.0.0.1` bridge (no raw logs or PII ever leave your PC) and opens the scanner automatically. First time: click **Allow** if your browser asks for local network access.
+**Live Mode (auto-update):** Download [`watcher.pyw`](./watcher.pyw) (requires Python 3.8+, no extra packages) and double-click it (on Linux/macOS: `python3 watcher.pyw`). On Windows it runs silently in your system tray (right-click the tray icon to open the scanner or quit), watches `EE.log` locally over a token-authenticated `127.0.0.1` bridge (no raw logs or PII ever leave your PC), and opens the scanner automatically. First time: click **Allow** if your browser asks for local network access.
 
 ## Feedback
 
