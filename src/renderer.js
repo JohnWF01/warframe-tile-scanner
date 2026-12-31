@@ -384,7 +384,9 @@ function buildTopologicalSlabGeometry(triIndices, wx, wy, wz, depth = SLAB_DEPTH
  * "Clean" removes small disconnected prop/crate floor islands (< min(8 m², 25% of largest island))
  * and tiny border/cutout loops (< 8 m²) without altering any shader or color behavior.
  */
-export function buildWorldMesh(nav, xform3d) {
+export function buildWorldMesh(nav, xform3d, mode = "both") {
+  const wantClean = mode !== "raw";
+  const wantRaw = mode !== "clean";
   const v = nav.v || [];
   const nv = Math.floor(v.length / 2);
   const vy = nav.vy;
@@ -424,84 +426,119 @@ export function buildWorldMesh(nav, xform3d) {
   const flatTriEnd = flatTris ? flatTris.length - (flatTris.length % 3) : 0;
   const polys = hasLegacyP ? nav.p : (Array.isArray(nav.px) ? nav.px : []);
 
-  // Union-Find connected floor islands so Clean mode cleanly culls tiny prop/crate/railing scraps
-  const ufParent = new Int32Array(nv);
-  for (let i = 0; i < nv; i++) ufParent[i] = i;
-  const ufFind = (x) => {
-    while (ufParent[x] !== x) {
-      ufParent[x] = ufParent[ufParent[x]];
-      x = ufParent[x];
-    }
-    return x;
-  };
-  const ufUnion = (a, b) => {
-    const ra = ufFind(a);
-    const rb = ufFind(b);
-    if (ra !== rb) ufParent[ra] = rb;
-  };
-
   let triCount = flatTriEnd / 3;
-  if (flatTris) {
-    for (let i = 0; i < flatTriEnd; i += 3) {
-      const i0 = flatTris[i];
-      ufUnion(i0, flatTris[i + 1]);
-      ufUnion(i0, flatTris[i + 2]);
-    }
-  }
-  for (let i = 0; i < polys.length; i++) {
-    const poly = polys[i];
-    const len = poly.length;
-    if (len < 3) continue;
-    triCount += len - 2;
-    const p0 = poly[0];
-    for (let k = 1; k < len; k++) ufUnion(p0, poly[k]);
-  }
+  let ufParent = null;
+  let ufFind = null;
+  let compArea = null;
+  let cleanIslandThresh = 0;
 
-  const compArea = new Map();
-  if (flatTris) {
-    for (let i = 0; i < flatTriEnd; i += 3) {
-      const i0 = flatTris[i], i1 = flatTris[i + 1], i2 = flatTris[i + 2];
+  if (wantClean) {
+    // Union-Find connected floor islands so Clean mode cleanly culls tiny prop/crate/railing scraps
+    ufParent = new Int32Array(nv);
+    for (let i = 0; i < nv; i++) ufParent[i] = i;
+    ufFind = (x) => {
+      while (ufParent[x] !== x) {
+        ufParent[x] = ufParent[ufParent[x]];
+        x = ufParent[x];
+      }
+      return x;
+    };
+    const ufUnion = (a, b) => {
+      const ra = ufFind(a);
+      const rb = ufFind(b);
+      if (ra !== rb) ufParent[ra] = rb;
+    };
+
+    if (flatTris) {
+      for (let i = 0; i < flatTriEnd; i += 3) {
+        const i0 = flatTris[i];
+        ufUnion(i0, flatTris[i + 1]);
+        ufUnion(i0, flatTris[i + 2]);
+      }
+    }
+    for (let i = 0; i < polys.length; i++) {
+      const poly = polys[i];
+      const len = poly.length;
+      if (len < 3) continue;
+      triCount += len - 2;
+      const p0 = poly[0];
+      for (let k = 1; k < len; k++) ufUnion(p0, poly[k]);
+    }
+
+    compArea = new Map();
+    if (flatTris) {
+      for (let i = 0; i < flatTriEnd; i += 3) {
+        const i0 = flatTris[i], i1 = flatTris[i + 1], i2 = flatTris[i + 2];
+        const root = ufFind(i0);
+        const x0 = wx[i0], z0 = wz[i0];
+        const area = Math.abs((wx[i1] - x0) * (wz[i2] - z0) - (wx[i2] - x0) * (wz[i1] - z0)) * 0.5;
+        compArea.set(root, (compArea.get(root) || 0) + area);
+      }
+    }
+    for (let i = 0; i < polys.length; i++) {
+      const poly = polys[i];
+      if (poly.length < 3) continue;
+      const i0 = poly[0];
       const root = ufFind(i0);
       const x0 = wx[i0], z0 = wz[i0];
-      const area = Math.abs((wx[i1] - x0) * (wz[i2] - z0) - (wx[i2] - x0) * (wz[i1] - z0)) * 0.5;
-      compArea.set(root, (compArea.get(root) || 0) + area);
+      let polyArea = 0;
+      for (let k = 1; k + 1 < poly.length; k++) {
+        const i1 = poly[k], i2 = poly[k + 1];
+        polyArea += Math.abs((wx[i1] - x0) * (wz[i2] - z0) - (wx[i2] - x0) * (wz[i1] - z0)) * 0.5;
+      }
+      compArea.set(root, (compArea.get(root) || 0) + polyArea);
+    }
+
+    let maxCompArea = 0;
+    for (const a of compArea.values()) {
+      if (a > maxCompArea) maxCompArea = a;
+    }
+    cleanIslandThresh = Math.min(8.0, maxCompArea * 0.25);
+  } else {
+    for (let i = 0; i < polys.length; i++) {
+      const len = polys[i].length;
+      if (len >= 3) triCount += len - 2;
     }
   }
-  for (let i = 0; i < polys.length; i++) {
-    const poly = polys[i];
-    if (poly.length < 3) continue;
-    const i0 = poly[0];
-    const root = ufFind(i0);
-    const x0 = wx[i0], z0 = wz[i0];
-    let polyArea = 0;
-    for (let k = 1; k + 1 < poly.length; k++) {
-      const i1 = poly[k], i2 = poly[k + 1];
-      polyArea += Math.abs((wx[i1] - x0) * (wz[i2] - z0) - (wx[i2] - x0) * (wz[i1] - z0)) * 0.5;
+
+  // If clean-only mode would cull every single triangle, keep all triangles (matches "both" fallback)
+  let cleanKeptCount = 0;
+  if (wantClean && !wantRaw && triCount > 0) {
+    if (flatTris) {
+      for (let i = 0; i < flatTriEnd; i += 3) {
+        if ((compArea.get(ufFind(flatTris[i])) || 0) >= cleanIslandThresh) cleanKeptCount++;
+      }
     }
-    compArea.set(root, (compArea.get(root) || 0) + polyArea);
+    for (let i = 0; i < polys.length; i++) {
+      const poly = polys[i];
+      if (poly.length >= 3 && (compArea.get(ufFind(poly[0])) || 0) >= cleanIslandThresh) {
+        cleanKeptCount += poly.length - 2;
+      }
+    }
   }
+  const cleanKeepAll = wantClean && !wantRaw && cleanKeptCount === 0;
 
-  let maxCompArea = 0;
-  for (const a of compArea.values()) {
-    if (a > maxCompArea) maxCompArea = a;
-  }
-  const cleanIslandThresh = Math.min(8.0, maxCompArea * 0.25);
+  const rawTriVerts = wantRaw ? new Float32Array(triCount * 18) : null;
+  const rawTriIdx = wantRaw ? new Int32Array(triCount * 3) : null;
+  const rawTriCentroidsXZ = wantRaw ? new Float32Array(triCount * 2) : null;
+  const pickTris = wantRaw ? new Float32Array(triCount * 9) : null;
 
-  // Fan-triangulate into raw (all tris) and clean (major islands only) GPU buffers
-  const rawTriVerts = new Float32Array(triCount * 18);
-  const rawTriIdx = new Int32Array(triCount * 3);
-  const rawTriCentroidsXZ = new Float32Array(triCount * 2);
-  const cleanTriList = [];
-  const cleanTriIdxList = [];
-  const cleanTriCentroidList = [];
-  const cleanPickList = [];
-  const pickTris = new Float32Array(triCount * 9);
-  let vPtr = 0;
-  let iPtr = 0;
-  let cPtr = 0;
-  let pPtr = 0;
+  const cleanAllocCount = (wantClean && !wantRaw) ? (cleanKeepAll ? triCount : cleanKeptCount) : 0;
+  const cleanTriVertsBuf = (wantClean && !wantRaw) ? new Float32Array(cleanAllocCount * 18) : null;
+  const cleanTriIdxBuf = (wantClean && !wantRaw) ? new Int32Array(cleanAllocCount * 3) : null;
+  const cleanTriCentroidsBuf = (wantClean && !wantRaw) ? new Float32Array(cleanAllocCount * 2) : null;
+  const cleanPickBuf = (wantClean && !wantRaw) ? new Float32Array(cleanAllocCount * 9) : null;
+
+  const cleanTriList = (wantClean && wantRaw) ? [] : null;
+  const cleanTriIdxList = (wantClean && wantRaw) ? [] : null;
+  const cleanTriCentroidList = (wantClean && wantRaw) ? [] : null;
+  const cleanPickList = (wantClean && wantRaw) ? [] : null;
+
+  let vPtr = 0, iPtr = 0, cPtr = 0, pPtr = 0;
+  let cvPtr = 0, ciPtr = 0, ccPtr = 0, cpPtr = 0;
 
   const emitTri = (i0, i1, i2, polyCx, polyCz, keepInClean) => {
+    if (!wantRaw && !keepInClean) return;
     const x0 = wx[i0], y0 = wy[i0], z0 = wz[i0];
     const x1 = wx[i1], y1 = wy[i1], z1 = wz[i1];
     const x2 = wx[i2], y2 = wy[i2], z2 = wz[i2];
@@ -519,35 +556,51 @@ export function buildWorldMesh(nav, xform3d) {
       nx = 0; ny = 1; nz = 0;
     }
 
-    rawTriVerts[vPtr++] = x0; rawTriVerts[vPtr++] = y0; rawTriVerts[vPtr++] = z0;
-    rawTriVerts[vPtr++] = nx; rawTriVerts[vPtr++] = ny; rawTriVerts[vPtr++] = nz;
-    rawTriVerts[vPtr++] = x1; rawTriVerts[vPtr++] = y1; rawTriVerts[vPtr++] = z1;
-    rawTriVerts[vPtr++] = nx; rawTriVerts[vPtr++] = ny; rawTriVerts[vPtr++] = nz;
-    rawTriVerts[vPtr++] = x2; rawTriVerts[vPtr++] = y2; rawTriVerts[vPtr++] = z2;
-    rawTriVerts[vPtr++] = nx; rawTriVerts[vPtr++] = ny; rawTriVerts[vPtr++] = nz;
-    rawTriIdx[iPtr++] = i0; rawTriIdx[iPtr++] = i1; rawTriIdx[iPtr++] = i2;
-    rawTriCentroidsXZ[cPtr++] = polyCx; rawTriCentroidsXZ[cPtr++] = polyCz;
-
-    if (keepInClean) {
-      cleanTriList.push(
-        x0, y0, z0, nx, ny, nz,
-        x1, y1, z1, nx, ny, nz,
-        x2, y2, z2, nx, ny, nz
-      );
-      cleanTriIdxList.push(i0, i1, i2);
-      cleanTriCentroidList.push(polyCx, polyCz);
-      cleanPickList.push(x0, y0, z0, x1, y1, z1, x2, y2, z2);
+    if (wantRaw) {
+      rawTriVerts[vPtr++] = x0; rawTriVerts[vPtr++] = y0; rawTriVerts[vPtr++] = z0;
+      rawTriVerts[vPtr++] = nx; rawTriVerts[vPtr++] = ny; rawTriVerts[vPtr++] = nz;
+      rawTriVerts[vPtr++] = x1; rawTriVerts[vPtr++] = y1; rawTriVerts[vPtr++] = z1;
+      rawTriVerts[vPtr++] = nx; rawTriVerts[vPtr++] = ny; rawTriVerts[vPtr++] = nz;
+      rawTriVerts[vPtr++] = x2; rawTriVerts[vPtr++] = y2; rawTriVerts[vPtr++] = z2;
+      rawTriVerts[vPtr++] = nx; rawTriVerts[vPtr++] = ny; rawTriVerts[vPtr++] = nz;
+      rawTriIdx[iPtr++] = i0; rawTriIdx[iPtr++] = i1; rawTriIdx[iPtr++] = i2;
+      rawTriCentroidsXZ[cPtr++] = polyCx; rawTriCentroidsXZ[cPtr++] = polyCz;
+      pickTris[pPtr++] = x0; pickTris[pPtr++] = y0; pickTris[pPtr++] = z0;
+      pickTris[pPtr++] = x1; pickTris[pPtr++] = y1; pickTris[pPtr++] = z1;
+      pickTris[pPtr++] = x2; pickTris[pPtr++] = y2; pickTris[pPtr++] = z2;
     }
 
-    pickTris[pPtr++] = x0; pickTris[pPtr++] = y0; pickTris[pPtr++] = z0;
-    pickTris[pPtr++] = x1; pickTris[pPtr++] = y1; pickTris[pPtr++] = z1;
-    pickTris[pPtr++] = x2; pickTris[pPtr++] = y2; pickTris[pPtr++] = z2;
+    if (wantClean && keepInClean) {
+      if (cleanTriVertsBuf) {
+        cleanTriVertsBuf[cvPtr++] = x0; cleanTriVertsBuf[cvPtr++] = y0; cleanTriVertsBuf[cvPtr++] = z0;
+        cleanTriVertsBuf[cvPtr++] = nx; cleanTriVertsBuf[cvPtr++] = ny; cleanTriVertsBuf[cvPtr++] = nz;
+        cleanTriVertsBuf[cvPtr++] = x1; cleanTriVertsBuf[cvPtr++] = y1; cleanTriVertsBuf[cvPtr++] = z1;
+        cleanTriVertsBuf[cvPtr++] = nx; cleanTriVertsBuf[cvPtr++] = ny; cleanTriVertsBuf[cvPtr++] = nz;
+        cleanTriVertsBuf[cvPtr++] = x2; cleanTriVertsBuf[cvPtr++] = y2; cleanTriVertsBuf[cvPtr++] = z2;
+        cleanTriVertsBuf[cvPtr++] = nx; cleanTriVertsBuf[cvPtr++] = ny; cleanTriVertsBuf[cvPtr++] = nz;
+        cleanTriIdxBuf[ciPtr++] = i0; cleanTriIdxBuf[ciPtr++] = i1; cleanTriIdxBuf[ciPtr++] = i2;
+        cleanTriCentroidsBuf[ccPtr++] = polyCx; cleanTriCentroidsBuf[ccPtr++] = polyCz;
+        cleanPickBuf[cpPtr++] = x0; cleanPickBuf[cpPtr++] = y0; cleanPickBuf[cpPtr++] = z0;
+        cleanPickBuf[cpPtr++] = x1; cleanPickBuf[cpPtr++] = y1; cleanPickBuf[cpPtr++] = z1;
+        cleanPickBuf[cpPtr++] = x2; cleanPickBuf[cpPtr++] = y2; cleanPickBuf[cpPtr++] = z2;
+      } else {
+        cleanTriList.push(
+          x0, y0, z0, nx, ny, nz,
+          x1, y1, z1, nx, ny, nz,
+          x2, y2, z2, nx, ny, nz
+        );
+        cleanTriIdxList.push(i0, i1, i2);
+        cleanTriCentroidList.push(polyCx, polyCz);
+        cleanPickList.push(x0, y0, z0, x1, y1, z1, x2, y2, z2);
+      }
+    }
   };
 
   if (flatTris) {
     for (let i = 0; i < flatTriEnd; i += 3) {
       const i0 = flatTris[i], i1 = flatTris[i + 1], i2 = flatTris[i + 2];
-      const keepInClean = (compArea.get(ufFind(i0)) || 0) >= cleanIslandThresh;
+      const keepInClean = wantClean && (cleanKeepAll || (compArea.get(ufFind(i0)) || 0) >= cleanIslandThresh);
+      if (!wantRaw && !keepInClean) continue;
       const polyCx = (wx[i0] + wx[i1] + wx[i2]) / 3;
       const polyCz = (wz[i0] + wz[i1] + wz[i2]) / 3;
       emitTri(i0, i1, i2, polyCx, polyCz, keepInClean);
@@ -558,7 +611,8 @@ export function buildWorldMesh(nav, xform3d) {
     const poly = polys[i];
     if (poly.length < 3) continue;
     const i0 = poly[0];
-    const keepInClean = (compArea.get(ufFind(i0)) || 0) >= cleanIslandThresh;
+    const keepInClean = wantClean && (cleanKeepAll || (compArea.get(ufFind(i0)) || 0) >= cleanIslandThresh);
+    if (!wantRaw && !keepInClean) continue;
     let polySumX = 0, polySumZ = 0;
     for (let m = 0; m < poly.length; m++) {
       polySumX += wx[poly[m]];
@@ -572,50 +626,73 @@ export function buildWorldMesh(nav, xform3d) {
     }
   }
 
-  const hasCleanDiff = cleanTriList.length > 0 && cleanTriList.length < rawTriVerts.length;
-  const cleanTriVerts = hasCleanDiff ? new Float32Array(cleanTriList) : rawTriVerts;
-  const cleanTriIdx = hasCleanDiff ? cleanTriIdxList : rawTriIdx;
-  const cleanTriCentroidsXZ = hasCleanDiff ? cleanTriCentroidList : rawTriCentroidsXZ;
-  const cleanPickTris = hasCleanDiff ? new Float32Array(cleanPickList) : pickTris;
-  const cleanTriCount = hasCleanDiff ? cleanPickList.length / 9 : triCount;
-
   const rawBordersSrc = nav.b || [];
-  const cleanBordersSrc = [];
-  for (let i = 0; i < rawBordersSrc.length; i++) {
-    const loop = rawBordersSrc[i];
-    if (loop.length < 2) continue;
-    const rootArea = compArea.size > 0 ? (compArea.get(ufFind(loop[0])) || 0) : Infinity;
-    if (rootArea < cleanIslandThresh) continue;
-    const isClosed = loop.length >= 4 && loop[0] === loop[loop.length - 1];
-    if (isClosed && polygonAreaXZ(loop, wx, wz) < cleanIslandThresh) continue;
-    cleanBordersSrc.push(simplifyLoop(loop, wx, wy, wz, 0.45 * 0.45));
-  }
-  const effectiveClean = cleanBordersSrc.length > 0 ? cleanBordersSrc : rawBordersSrc;
+  let cleanRes = null;
+  let rawRes = null;
+  let cleanPickTris = null;
+  let cleanTriCount = 0;
+  let cleanSlab = null;
+  let hasCleanDiff = false;
 
-  const cleanSlab = buildTopologicalSlabGeometry(cleanTriIdx, wx, wy, wz, SLAB_DEPTH, cleanTriCentroidsXZ);
-  const rawSlab = hasCleanDiff
-    ? buildTopologicalSlabGeometry(rawTriIdx, wx, wy, wz, SLAB_DEPTH, rawTriCentroidsXZ)
-    : cleanSlab;
+  if (wantClean) {
+    let cleanTriVerts, cleanTriIdx, cleanTriCentroidsXZ;
+    if (cleanTriVertsBuf) {
+      cleanTriVerts = cleanTriVertsBuf;
+      cleanTriIdx = cleanTriIdxBuf;
+      cleanTriCentroidsXZ = cleanTriCentroidsBuf;
+      cleanPickTris = cleanPickBuf;
+      cleanTriCount = cleanAllocCount;
+    } else {
+      hasCleanDiff = cleanTriList.length > 0 && cleanTriList.length < rawTriVerts.length;
+      cleanTriVerts = hasCleanDiff ? new Float32Array(cleanTriList) : rawTriVerts;
+      cleanTriIdx = hasCleanDiff ? cleanTriIdxList : rawTriIdx;
+      cleanTriCentroidsXZ = hasCleanDiff ? cleanTriCentroidList : rawTriCentroidsXZ;
+      cleanPickTris = hasCleanDiff ? new Float32Array(cleanPickList) : pickTris;
+      cleanTriCount = hasCleanDiff ? cleanPickList.length / 9 : triCount;
+    }
 
-  return {
-    clean: {
+    const cleanBordersSrc = [];
+    for (let i = 0; i < rawBordersSrc.length; i++) {
+      const loop = rawBordersSrc[i];
+      if (loop.length < 2) continue;
+      const rootArea = compArea.size > 0 ? (compArea.get(ufFind(loop[0])) || 0) : Infinity;
+      if (rootArea < cleanIslandThresh) continue;
+      const isClosed = loop.length >= 4 && loop[0] === loop[loop.length - 1];
+      if (isClosed && polygonAreaXZ(loop, wx, wz) < cleanIslandThresh) continue;
+      cleanBordersSrc.push(simplifyLoop(loop, wx, wy, wz, 0.45 * 0.45));
+    }
+    const effectiveClean = cleanBordersSrc.length > 0 ? cleanBordersSrc : rawBordersSrc;
+
+    cleanSlab = buildTopologicalSlabGeometry(cleanTriIdx, wx, wy, wz, SLAB_DEPTH, cleanTriCentroidsXZ);
+    cleanRes = {
       triVerts: cleanTriVerts,
       triVertCount: cleanTriVerts.length / 6,
       slabVerts: cleanSlab.slabVerts,
       slabVertCount: cleanSlab.slabVerts.length / 6,
       rimLines: cleanSlab.rimLines,
       lines: buildLineVertices(effectiveClean, wx, wy, wz),
-    },
-    raw: {
+    };
+  }
+
+  if (wantRaw) {
+    const rawSlab = (wantClean && !hasCleanDiff && cleanSlab)
+      ? cleanSlab
+      : buildTopologicalSlabGeometry(rawTriIdx, wx, wy, wz, SLAB_DEPTH, rawTriCentroidsXZ);
+    rawRes = {
       triVerts: rawTriVerts,
       triVertCount: triCount * 3,
       slabVerts: rawSlab.slabVerts,
       slabVertCount: rawSlab.slabVerts.length / 6,
       rimLines: rawSlab.rimLines,
       lines: buildLineVertices(rawBordersSrc, wx, wy, wz),
-    },
+    };
+  }
+
+  return {
+    clean: cleanRes,
+    raw: rawRes,
     pickTris,
-    triCount,
+    triCount: wantRaw ? triCount : 0,
     cleanPickTris,
     cleanTriCount,
     meanCenter: nv > 0 ? [sumX / nv, sumY / nv, sumZ / nv] : [0, 0, 0],
@@ -1283,6 +1360,8 @@ export class MapCanvasRenderer {
     }
     this.batches.clean = null;
     this.batches.raw = null;
+    this._builtModes = { clean: false, raw: false };
+    this._capsBuilt = false;
     this.sceneItems = [];
     this.gpuMeshes.clear();
   }
@@ -1397,14 +1476,57 @@ export class MapCanvasRenderer {
     };
   }
 
-  _getActiveBatch(useClean) {
-    if (useClean) return this.batches.clean;
-    if (!this.batches.raw && this.sceneItems.length > 0) {
-      this.batches.raw = this._buildStaticBatch(this.sceneItems, false);
-      // Free CPU-side raw arrays after lazy GPU upload
-      for (const it of this.sceneItems) it._rawSrc = null;
+  _ensureModeBuilt(useClean) {
+    const modeKey = useClean ? "clean" : "raw";
+    if (this._builtModes?.[modeKey] || this.sceneItems.length === 0) return;
+
+    const srcField = useClean ? "_cleanSrc" : "_rawSrc";
+    for (let i = 0; i < this.sceneItems.length; i++) {
+      const it = this.sceneItems[i];
+      const gm = this.gpuMeshes.get(it.key);
+      if (it._nav) {
+        const mesh = buildWorldMesh(it._nav, it._xform3d, modeKey);
+        it[srcField] = mesh[modeKey];
+        if (gm) {
+          if (useClean) {
+            gm.cleanPickTris = mesh.cleanPickTris;
+            gm.cleanTriCount = mesh.cleanTriCount;
+          } else {
+            gm.pickTris = mesh.pickTris;
+            gm.triCount = mesh.triCount;
+          }
+        }
+      } else if (it._fbRect) {
+        const mesh = buildFallbackQuadMesh(it._fbRect, it._fbY);
+        if (mesh) {
+          it[srcField] = mesh[modeKey];
+          if (gm) {
+            if (useClean) {
+              gm.cleanPickTris = mesh.cleanPickTris;
+              gm.cleanTriCount = mesh.cleanTriCount;
+            } else {
+              gm.pickTris = mesh.pickTris;
+              gm.triCount = mesh.triCount;
+            }
+          }
+        }
+      }
     }
-    return this.batches.raw || this.batches.clean;
+
+    if (this.gl) {
+      this.batches[modeKey] = this._buildStaticBatch(this.sceneItems, useClean);
+    }
+    for (const it of this.sceneItems) it[srcField] = null;
+    if (!this._builtModes) this._builtModes = { clean: false, raw: false };
+    this._builtModes[modeKey] = true;
+  }
+
+  _getActiveBatch(useClean) {
+    const modeKey = useClean ? "clean" : "raw";
+    if (!this.batches[modeKey] && this.sceneItems.length > 0) {
+      this._ensureModeBuilt(useClean);
+    }
+    return this.batches[modeKey] || this.batches.clean || this.batches.raw;
   }
 
   _rebuildGpuScene() {
@@ -1412,10 +1534,15 @@ export class MapCanvasRenderer {
     this._shadowDirty = true;
     if (!this.spatial) return;
 
+    const useClean = Boolean(this.options.clean);
+    const modeKey = useClean ? "clean" : "raw";
+    const includeCaps = Boolean(this.options.caps);
+    this._capsBuilt = includeCaps;
+
     const items = [];
     let nextId = 0;
 
-    const addItem = (key, meta, mesh) => {
+    const addItem = (key, meta, mesh, srcRef) => {
       if (!mesh || nextId >= MAX_BATCH_ITEMS) return;
       const itemId = nextId++;
       this.gpuMeshes.set(key, {
@@ -1433,8 +1560,12 @@ export class MapCanvasRenderer {
         itemId,
         ...meta,
         isFallback: Boolean(mesh.isFallback),
-        _cleanSrc: mesh.clean,
-        _rawSrc: mesh.raw,
+        _nav: srcRef.nav || null,
+        _xform3d: srcRef.xform3d || null,
+        _fbRect: srcRef.fbRect || null,
+        _fbY: srcRef.fbY || 0,
+        _cleanSrc: useClean ? mesh.clean : null,
+        _rawSrc: useClean ? null : mesh.raw,
       });
     };
 
@@ -1442,27 +1573,43 @@ export class MapCanvasRenderer {
       const rm = this.spatial.rooms[i];
       const nav = this.navMap.get(rm.prefab);
       const mesh = nav
-        ? buildWorldMesh(nav, rm.xform3d)
+        ? buildWorldMesh(nav, rm.xform3d, modeKey)
         : buildFallbackQuadMesh(rm.rectXZ, rm.portalCenter[1]);
-      addItem(`r:${rm.idx}`, { isCap: false, roomPos: i, room: rm, idx: rm.idx }, mesh);
+      addItem(
+        `r:${rm.idx}`,
+        { isCap: false, roomPos: i, room: rm, idx: rm.idx },
+        mesh,
+        nav ? { nav, xform3d: rm.xform3d } : { fbRect: rm.rectXZ, fbY: rm.portalCenter[1] }
+      );
     }
 
-    for (let ci = 0; ci < this.spatial.caps.length; ci++) {
-      const cap = this.spatial.caps[ci];
-      if (cap.inaccessible) continue;
-      const nav = cap.hasXform && cap.prefab ? this.navMap.get(cap.prefab) : null;
-      const mesh = nav
-        ? buildWorldMesh(nav, cap.xform3d)
-        : (cap.hasRect && cap.rectXZ ? buildFallbackQuadMesh(cap.rectXZ, cap.pos[1]) : null);
-      addItem(`c:${ci}`, { isCap: true, capIdx: ci, idx: ci }, mesh);
+    if (includeCaps) {
+      for (let ci = 0; ci < this.spatial.caps.length; ci++) {
+        const cap = this.spatial.caps[ci];
+        if (cap.inaccessible) continue;
+        const nav = cap.hasXform && cap.prefab ? this.navMap.get(cap.prefab) : null;
+        const mesh = nav
+          ? buildWorldMesh(nav, cap.xform3d, modeKey)
+          : (cap.hasRect && cap.rectXZ ? buildFallbackQuadMesh(cap.rectXZ, cap.pos[1]) : null);
+        addItem(
+          `c:${ci}`,
+          { isCap: true, capIdx: ci, idx: ci },
+          mesh,
+          nav ? { nav, xform3d: cap.xform3d } : { fbRect: cap.rectXZ, fbY: cap.pos[1] }
+        );
+      }
     }
 
     this.sceneItems = items;
     if (this.gl && items.length > 0) {
-      // Upload merged static Clean batch immediately; drop clean CPU arrays, defer Raw batch lazily!
-      this.batches.clean = this._buildStaticBatch(items, true);
-      for (const it of items) it._cleanSrc = null;
+      // Upload only the active Clean/Raw batch and immediately free CPU vertex arrays
+      this.batches[modeKey] = this._buildStaticBatch(items, useClean);
     }
+    for (const it of items) {
+      it._cleanSrc = null;
+      it._rawSrc = null;
+    }
+    this._builtModes[modeKey] = true;
   }
 
   setCameraSettings(patch) {
@@ -1611,11 +1758,14 @@ export class MapCanvasRenderer {
    */
   _pick3D(sx, sy, state = this.cam) {
     if (!this.spatial) return null;
+    const useClean = this.options.clean;
+    if (this.sceneItems.length > 0 && !this._builtModes?.[useClean ? "clean" : "raw"]) {
+      this._ensureModeBuilt(useClean);
+    }
     const ray = this._screenToRay(sx, sy, state);
     let bestT = 2 * ray.zHalf;
     let bestHit = null;
 
-    const useClean = this.options.clean;
     const testEntry = (kind, idx, obj, mesh) => {
       if (!mesh || !mesh.bounds3d) return;
       const tris = (useClean && mesh.cleanPickTris) ? mesh.cleanPickTris : mesh.pickTris;
@@ -1856,7 +2006,7 @@ export class MapCanvasRenderer {
       this._contextLost = false;
       this.batches = { clean: null, raw: null };
       this._initGL();
-      this.resize();
+      this.resize(true);
       if (this.spatial) this._rebuildGpuScene();
       this._shadowDirty = true;
       this.scheduleRender();
@@ -2068,21 +2218,38 @@ export class MapCanvasRenderer {
     }
   }
 
-  resize() {
+  resize(force = false) {
     const parent = this.canvas.parentElement;
     const w = parent ? parent.clientWidth : window.innerWidth;
     const h = parent ? parent.clientHeight : window.innerHeight;
-    this.dpr = Math.min(window.devicePixelRatio || 1, 2);
+    const nextDpr = Math.min(window.devicePixelRatio || 1, 2);
     // Conservative 1.5x WebGL backing store cap cuts HiDPI fillrate by ~44% while keeping overlay text razor-sharp
-    this.glDpr = Math.min(window.devicePixelRatio || 1, 1.5);
-    this.width = Math.max(1, w);
-    this.height = Math.max(1, h);
-    this._clearZoomGesture(false);
+    const nextGlDpr = Math.min(window.devicePixelRatio || 1, 1.5);
+    const nextW = Math.max(1, w);
+    const nextH = Math.max(1, h);
 
-    const glW = Math.max(1, Math.round(this.width * this.glDpr));
-    const glH = Math.max(1, Math.round(this.height * this.glDpr));
-    const ovW = Math.max(1, Math.round(this.width * this.dpr));
-    const ovH = Math.max(1, Math.round(this.height * this.dpr));
+    const glW = Math.max(1, Math.round(nextW * nextGlDpr));
+    const glH = Math.max(1, Math.round(nextH * nextGlDpr));
+    const ovW = Math.max(1, Math.round(nextW * nextDpr));
+    const ovH = Math.max(1, Math.round(nextH * nextDpr));
+
+    if (!force
+        && this.canvas.width === glW
+        && this.canvas.height === glH
+        && this.overlay.width === ovW
+        && this.overlay.height === ovH
+        && this.width === nextW
+        && this.height === nextH
+        && this.dpr === nextDpr
+        && this.glDpr === nextGlDpr) {
+      return;
+    }
+
+    this.dpr = nextDpr;
+    this.glDpr = nextGlDpr;
+    this.width = nextW;
+    this.height = nextH;
+    this._clearZoomGesture(false);
 
     this.canvas.width = glW;
     this.canvas.height = glH;
@@ -2188,17 +2355,15 @@ export class MapCanvasRenderer {
     this.navMap = navMap || new Map();
     this._rebuildGpuScene();
 
-    const nextMeanY = this._recomputeLayoutBounds();
-    if (nextMeanY !== null) {
-      const dy = nextMeanY - this.layoutMeanY;
-      this.layoutMeanY = nextMeanY;
-      if (!this._userMovedSinceLayout) {
-        this.cam.ty += dy;
-        this.goal.ty += dy;
-        this._syncTargetArray();
+    if (!this._userMovedSinceLayout && this.spatial) {
+      this.fitView(true);
+    } else {
+      const nextMeanY = this._recomputeLayoutBounds();
+      if (nextMeanY !== null) {
+        this.layoutMeanY = nextMeanY;
       }
+      this.scheduleRender();
     }
-    this.scheduleRender();
   }
 
   setOptions(patch) {
@@ -2208,6 +2373,9 @@ export class MapCanvasRenderer {
     }
     Object.assign(this.options, patch);
     if (patch && "caps" in patch && patch.caps !== prevCaps) {
+      if (this.options.caps && !this._capsBuilt && this.spatial) {
+        this._rebuildGpuScene();
+      }
       this._recomputeLayoutBounds();
       if (!this.options.caps) {
         if (this.hoveredHit?.kind === "cap") {
