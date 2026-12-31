@@ -7,9 +7,9 @@ import { fileURLToPath } from "node:url";
 
 import { extractLayoutEntry, extractNodeId, parseLogFile, parseLogText } from "../src/log-parser.js";
 import { decodeCustomBase64, decodeLpCode, solveSpatialLayout, computeMainPath } from "../src/lp-decoder.js";
-import { StaticMapStore } from "../src/data-store.js";
+import { predictGuaranteedNavPack, StaticMapStore } from "../src/data-store.js";
 import { hexToRgba, RoomLabelStore } from "../src/room-labels.js";
-import { buildOrthoViewProjectionMatrix, computeCameraBasis, projectPoint3D, wrapAngleDelta } from "../src/renderer.js";
+import { buildOrthoViewProjectionMatrix, buildWorldMesh, computeCameraBasis, projectPoint3D, wrapAngleDelta } from "../src/renderer.js";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const ROOT = path.resolve(__dirname, "..");
@@ -879,4 +879,151 @@ test("RoomLabelStore preserves sibling-inherited colors across callout edits, no
   const imported = store.importJson('\uFEFF{"schemaVersion":1,"tilesets":{"/Lotus/Levels/Proc/Zariman/ZarimanDirectionalSurvival":{"IntPark":{"callout":"Park","color":"#22c55e"}}}}', true);
   assert.equal(imported, 1);
   assert.equal(store.getRoomInfo(surv, "IntPark")?.callout, "Park");
+});
+
+test("predictGuaranteedNavPack has zero false-positive violations across all static level definitions", () => {
+  const manifest = JSON.parse(fs.readFileSync(path.join(DATA_DIR, "manifest.json"), "utf8"));
+  const navBounds = readGzJson(path.join(DATA_DIR, "nav-bounds.json.gz"));
+  const own = (o, k) => Boolean(o && Object.prototype.hasOwnProperty.call(o, k));
+  const resolveNav = (pf) => {
+    if (!pf) return null;
+    const clean = pf.endsWith(".level") ? pf.slice(0, -6) : pf;
+    return own(manifest.navAliases, clean) ? manifest.navAliases[clean] : clean;
+  };
+  const packFor = (pf) => {
+    const t = resolveNav(pf);
+    if (!t || !own(navBounds, t)) return null;
+    const parts = t.replace(/^\/+/, "").split("/");
+    const pref = parts.length >= 3 ? parts.slice(0, 3).join("/") : t;
+    return own(manifest.navPrefixes, pref) ? manifest.navPrefixes[pref] : null;
+  };
+
+  assert.equal(predictGuaranteedNavPack({ region: "Space", mission: "Anything", levelPath: "/Lotus/Levels/Proc/Space/Anything" }, manifest), null);
+  assert.equal(predictGuaranteedNavPack({ region: "Photobooth", mission: "Zariman", levelPath: "/Lotus/Levels/Proc/Photobooth/Zariman" }, manifest), null);
+
+  let checked = 0;
+  let predicted = 0;
+  for (const [region, fname] of Object.entries(manifest.regions)) {
+    const levels = readGzJson(path.join(DATA_DIR, "levels", fname));
+    for (const [levelPath, def] of Object.entries(levels)) {
+      checked++;
+      const mission = levelPath.split("/").pop();
+      const pred = predictGuaranteedNavPack({ region, mission, levelPath }, manifest);
+      if (!pred) continue;
+      predicted++;
+      assert.ok(own(manifest.navPacks, pred), `Predicted pack ${pred} must exist in manifest.navPacks`);
+      const pl0 = def.pl?.[0] || [];
+      assert.ok(pl0.length > 0, `Predicted level ${levelPath} must have non-empty spawn pool pl[0]`);
+      for (const entry of pl0) {
+        const pk = packFor(entry?.pf);
+        assert.equal(pk, pred, `Spawn tile ${entry?.pf} in ${levelPath} resolved to ${pk}, expected ${pred}`);
+      }
+    }
+  }
+  assert.ok(checked >= 800, `Expected >=800 static levels, got ${checked}`);
+  assert.ok(predicted >= 300, `Expected >=300 predicted levels, got ${predicted}`);
+});
+
+test("StaticMapStore filters absent prefabs via navBounds, supports sync peek, defers caps, and surfaces pack errors", async () => {
+  const { Readable } = await import("node:stream");
+  const prevFetch = globalThis.fetch;
+  const fetchedUrls = [];
+  let failOutpostOnce = false;
+
+  globalThis.fetch = async (url) => {
+    const rel = String(url).replace(/^\.\/data\//, "");
+    fetchedUrls.push(rel);
+    if (failOutpostOnce && rel === "nav/Outpost.json.gz") {
+      failOutpostOnce = false;
+      return new Response("Server Error", { status: 503 });
+    }
+    const full = path.join(DATA_DIR, rel);
+    if (!fs.existsSync(full)) return new Response("Not Found", { status: 404 });
+    const buf = fs.readFileSync(full);
+    return new Response(Readable.toWeb(Readable.from([buf])), { status: 200 });
+  };
+
+  try {
+    const store = new StaticMapStore("./data");
+    await store.init();
+    assert.equal(store._hasNavBounds, true);
+
+    // 1. Absent cap prefab (/Lotus/Levels/Outpost/CrpDefenseExit) must NOT fetch Outpost.json.gz
+    const fakeSpatial = {
+      rooms: [{ prefab: "/Lotus/Levels/Zariman/HubMissionsElevator" }],
+      caps: [{ prefab: "/Lotus/Levels/Outpost/CrpDefenseExit", inaccessible: false }],
+    };
+    assert.equal(store.peekNavmeshesForSpatial(fakeSpatial, { includeCaps: false }), null);
+    const nav1 = await store.loadNavmeshesForSpatial(fakeSpatial, { includeCaps: true });
+    assert.ok(nav1.has("/Lotus/Levels/Zariman/HubMissionsElevator"));
+    assert.equal(nav1.has("/Lotus/Levels/Outpost/CrpDefenseExit"), false);
+    assert.equal(fetchedUrls.includes("nav/Outpost.json.gz"), false, "navBounds guard must skip absent cap pack");
+
+    // 2. Sync peek hits immediately on warm cache
+    const peeked = store.peekNavmeshesForSpatial(fakeSpatial, { includeCaps: true });
+    assert.ok(peeked instanceof Map);
+    assert.equal(peeked.size, 1);
+
+    // 3. Deferred caps skip real cap-only pack until includeCaps: true, and pack errors surface without poisoning cache
+    const capSpatial = {
+      rooms: [{ prefab: "/Lotus/Levels/Zariman/HubMissionsElevator" }],
+      caps: [{ prefab: "/Lotus/Levels/Outpost/CrpCapRoom5x3", inaccessible: false }],
+    };
+    assert.ok(store.peekNavmeshesForSpatial(capSpatial, { includeCaps: false }) instanceof Map);
+    assert.equal(store.peekNavmeshesForSpatial(capSpatial, { includeCaps: true }), null);
+
+    failOutpostOnce = true;
+    const errors = [];
+    const partial = await store.loadNavmeshesForSpatial(capSpatial, {
+      includeCaps: true,
+      onPackError: (packs) => errors.push(...packs),
+    });
+    assert.deepEqual(errors, ["Outpost"]);
+    assert.equal(partial.has("/Lotus/Levels/Outpost/CrpCapRoom5x3"), false);
+    assert.equal(store.navAbsent.has("/Lotus/Levels/Outpost/CrpCapRoom5x3"), false, "Transient errors must not poison navAbsent");
+
+    // Retry succeeds cleanly
+    const recovered = await store.loadNavmeshesForSpatial(capSpatial, { includeCaps: true });
+    assert.ok(recovered.has("/Lotus/Levels/Outpost/CrpCapRoom5x3"));
+  } finally {
+    globalThis.fetch = prevFetch;
+  }
+});
+
+test("buildWorldMesh zero-copy raw & single-mode output matches expanded both-mode bit-for-bit", () => {
+  const idMat = [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1];
+  const samples = [
+    ["Zariman.json.gz", "/Lotus/Levels/Zariman/HubMissionsElevator"],
+    ["1999.json.gz", "/Lotus/Levels/1999/CapAlleyAlcove"],
+    ["OrokinMoon.json.gz", "/Lotus/Levels/OrokinMoon/MoonIntOrrery"],
+  ];
+  for (const [packFile, key] of samples) {
+    const pack = readGzJson(path.join(DATA_DIR, "nav", packFile));
+    const raw = pack[key];
+    assert.ok(raw, `Missing ${key} in ${packFile}`);
+    const polys = [];
+    if (Array.isArray(raw.t)) {
+      for (let i = 0; i + 2 < raw.t.length; i += 3) polys.push([raw.t[i], raw.t[i + 1], raw.t[i + 2]]);
+    }
+    if (Array.isArray(raw.px)) for (const p of raw.px) polys.push(p);
+    const expanded = { v: raw.v || [], vy: raw.vy || [], p: polys, b: raw.b || [] };
+
+    const ref = buildWorldMesh(expanded, idMat, "both");
+    const cOnly = buildWorldMesh(raw, idMat, "clean");
+    const rOnly = buildWorldMesh(raw, idMat, "raw");
+
+    assert.deepEqual(cOnly.clean.triVerts, ref.clean.triVerts);
+    assert.deepEqual(cOnly.clean.slabVerts, ref.clean.slabVerts);
+    assert.deepEqual(cOnly.clean.lines, ref.clean.lines);
+    assert.deepEqual(cOnly.cleanPickTris, ref.cleanPickTris);
+    assert.equal(cOnly.cleanTriCount, ref.cleanTriCount);
+    assert.equal(cOnly.raw, null);
+
+    assert.deepEqual(rOnly.raw.triVerts, ref.raw.triVerts);
+    assert.deepEqual(rOnly.raw.slabVerts, ref.raw.slabVerts);
+    assert.deepEqual(rOnly.raw.lines, ref.raw.lines);
+    assert.deepEqual(rOnly.pickTris, ref.pickTris);
+    assert.equal(rOnly.triCount, ref.triCount);
+    assert.equal(rOnly.clean, null);
+  }
 });
