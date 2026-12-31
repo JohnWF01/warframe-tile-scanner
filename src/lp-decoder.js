@@ -120,7 +120,9 @@ function extractXformXZ(m) {
 
 function parsePortalWidth(kind) {
   if (!kind) return 5;
-  const m = /Portal(\d+)x/.exec(kind);
+  const slash = kind.lastIndexOf("/");
+  const leaf = slash >= 0 ? kind.slice(slash + 1) : kind;
+  const m = /Portal(\d+)x/.exec(leaf) || /(\d+)x\d+m\b/i.exec(leaf);
   if (m) {
     const width = Number(m[1]);
     if (width > 0) return width;
@@ -305,6 +307,7 @@ function decodeBitStream(code, levelPath, bytes, levelDef, gidLookup, useCustomF
 
   // Closed portals -> Door fittings (pools 8..12)
   const doors = [];
+  let doorHitEof = false;
   for (const edge of edges) {
     let poolIndex = 8;
     if (useCustomFittings) {
@@ -314,7 +317,17 @@ function decodeBitStream(code, levelPath, bytes, levelDef, gidLookup, useCustomF
       poolIndex = mode === 0 ? 8 : mode + 8;
     }
     const fitPool = levelDef.pl[poolIndex] || [];
-    const fitIdx = bs.read(bitsRequired(fitPool.length + 1));
+    const fitBits = bitsRequired(fitPool.length + 1);
+    if (!useCustomFittings && fitBits > 0 && bs.remaining() < fitBits) {
+      // Some quest layouts omit the final exit-edge fitting, leaving only zero byte-padding
+      if (doors.length === edges.length - 1 && bs.remaining() < 8 && bs.tailIsZero()) {
+        doors.push({ from: edge.from, to: edge.to, fitting: "NONE" });
+        doorHitEof = true;
+        break;
+      }
+      return { error: "Fitting index out of range" };
+    }
+    const fitIdx = bs.read(fitBits);
     if (fitIdx === null || fitIdx > fitPool.length) {
       return { error: "Fitting index out of range" };
     }
@@ -330,15 +343,23 @@ function decodeBitStream(code, levelPath, bytes, levelDef, gidLookup, useCustomF
   const cinStartCursor = bs.cursor;
   const cinBitsPlus = bitsRequired(cinPool.length + 1);
   const cinBitsExact = bitsRequired(cinPool.length);
-  let cinIdx = bs.read(cinBitsPlus);
   const bdPool = levelDef.pl[14] || [];
   const bdBits = bitsRequired(bdPool.length);
 
   const isTailValid = () => {
     const r = bs.remaining();
-    if (bdBits === 0) return r < 8 && bs.tailIsZero();
-    return r < 8 + bdBits * 8;
+    if (bdBits === 0) return bs.tailIsZero();
+    if (r < bdBits || r >= 8 + bdBits) return false;
+    const saved = bs.cursor;
+    const bdIdx = bs.read(bdBits);
+    const ok = bdIdx !== null && bdIdx < bdPool.length && bs.tailIsZero();
+    bs.cursor = saved;
+    return ok;
   };
+
+  let cinIdx = (doorHitEof && bs.remaining() < cinBitsPlus && bs.tailIsZero())
+    ? cinPool.length
+    : bs.read(cinBitsPlus);
 
   if ((cinIdx === null || cinIdx > cinPool.length || !isTailValid()) && cinBitsExact < cinBitsPlus) {
     bs.cursor = cinStartCursor;
@@ -347,7 +368,9 @@ function decodeBitStream(code, levelPath, bytes, levelDef, gidLookup, useCustomF
       cinIdx = altIdx;
     } else {
       bs.cursor = cinStartCursor;
-      cinIdx = bs.read(cinBitsPlus);
+      cinIdx = (doorHitEof && bs.remaining() < cinBitsPlus && bs.tailIsZero())
+        ? cinPool.length
+        : bs.read(cinBitsPlus);
     }
   }
   if (cinIdx === null || cinIdx > cinPool.length) {
@@ -357,11 +380,13 @@ function decodeBitStream(code, levelPath, bytes, levelDef, gidLookup, useCustomF
 
   const rem = bs.remaining();
   if (bdBits === 0) {
-    if (rem >= 8 || !bs.tailIsZero()) {
+    if (!bs.tailIsZero()) {
       return { error: "Non-zero trailing bits in layout bitstream" };
     }
-  } else if (rem >= 8 + bdBits * 8) {
+  } else if (rem >= 8 + bdBits) {
     return { error: "Excess trailing bits in layout bitstream" };
+  } else if (!isTailValid()) {
+    return { error: "Non-zero trailing bits in layout bitstream" };
   }
 
   return {

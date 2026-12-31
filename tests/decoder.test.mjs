@@ -701,3 +701,52 @@ test("log-parser parses client/host-migration prio lines, TauNode launches, exac
   assert.equal(dotlessRes.runs.length, 0);
   assert.ok(elapsedMs < 250, `dotless scan took too long (${elapsedMs.toFixed(1)}ms)`);
 });
+
+test("decodeLpCode handles quest EOF exit fittings, zero-padded tails, pl[14] validation, and portal width variants", () => {
+  const navBounds = readGzJson(path.join(DATA_DIR, "nav-bounds.json.gz"));
+  const getNavBounds = (pf) => navBounds[pf] || null;
+  const orokinPack = readGzJson(path.join(DATA_DIR, "levels", "Orokin.json.gz"));
+  const grineerPack = readGzJson(path.join(DATA_DIR, "levels", "Grineer.json.gz"));
+  const duviriPack = readGzJson(path.join(DATA_DIR, "levels", "Duviri.json.gz"));
+  const entratiPack = readGzJson(path.join(DATA_DIR, "levels", "EntratiLab.json.gz"));
+
+  // 1. Quest layouts omitting the final exit-edge fitting decode and solve cleanly
+  const moonLp = "/Lotus/Levels/Proc/Orokin/Quests/MoonQuestOrokinPortalOutpost";
+  const moonDec = decodeLpCode("AZGkhfHQBXAw8ORoUoRUgpsYc5jHA3I2kkiI", moonLp, orokinPack[moonLp]);
+  assert.ok(moonDec.layout, `MoonQuest failed: ${moonDec.error}`);
+  assert.equal(moonDec.layout.rooms.length, 16);
+  assert.equal(moonDec.layout.doors.length, 15);
+  assert.equal(moonDec.layout.doors[14].fitting, "NONE");
+  assert.equal(solveSpatialLayout(moonDec.layout, orokinPack[moonLp], getNavBounds).spatial.rooms.length, 16);
+
+  const fortLp = "/Lotus/Levels/Proc/Grineer/Quests/GrineerFortressIntroWarWithinQuest";
+  const fortDec = decodeLpCode("AiYQzkmCGlWGlI-pm22wRIkg", fortLp, grineerPack[fortLp]);
+  assert.ok(fortDec.layout, `WarWithin failed: ${fortDec.error}`);
+  assert.equal(fortDec.layout.rooms.length, 11);
+  assert.equal(fortDec.layout.doors.length, 10);
+  assert.equal(solveSpatialLayout(fortDec.layout, grineerPack[fortLp], getNavBounds).spatial.rooms.length, 11);
+
+  // 2. Duviri quest with extra all-zero trailing padding bytes decodes cleanly, while non-zero tail is rejected
+  const duvLp = "/Lotus/Levels/Proc/Duviri/Quests/DuviriQuestM1Start";
+  const duvDec = decodeLpCode("Z0cJRhUOMDCJTVWtTrnGBP4YayBwbLwjTjYYa4igAAAAAA", duvLp, duviriPack[duvLp]);
+  assert.ok(duvDec.layout, `DuviriQuest failed: ${duvDec.error}`);
+  assert.equal(duvDec.layout.rooms.length, 11);
+  assert.equal(solveSpatialLayout(duvDec.layout, duviriPack[duvLp], getNavBounds).spatial.rooms.length, 11);
+
+  const duvBad = decodeLpCode("Z0cJRhUOMDCJTVWtTrnGBP4YayBwbLwjTjYYa4igAAAAAQ", duvLp, duviriPack[duvLp]);
+  assert.ok(duvBad.error);
+
+  // 3. pl[14] (bdBits > 0) accepts valid bd index + zero pad, rejects non-zero trailing garbage
+  const oceanLp = "/Lotus/Levels/Proc/Grineer/Quests/GrineerOceanSpyMoonQuest";
+  const oceanOk = decodeLpCode("aYLiCEWlHGoDBlb3r+MABgA", oceanLp, grineerPack[oceanLp]);
+  assert.ok(oceanOk.layout, `GrineerOcean valid failed: ${oceanOk.error}`);
+  const oceanCorrupt = decodeLpCode("aYLiCEWlHGoDBlb3r+MABn8", oceanLp, grineerPack[oceanLp]);
+  assert.ok(oceanCorrupt.error, "Corrupted non-zero trailing bits in pl[14] layout should be rejected");
+
+  // 4. parsePortalWidth handles non-Portal<W>x width-bearing doorway names (e.g. HubRearChamber8x13m)
+  const entratiLp = "/Lotus/Levels/Proc/EntratiLab/EntratiSecretLabNecralisk";
+  const entratiDec = decodeLpCode("CUUZEjFEIQgA", entratiLp, entratiPack[entratiLp]);
+  assert.ok(entratiDec.layout);
+  const entratiSpatial = solveSpatialLayout(entratiDec.layout, entratiPack[entratiLp], getNavBounds).spatial;
+  assert.ok(entratiSpatial.doors.some((d) => d.width === 8), "Expected 8m doorway width from HubRearChamber8x13m / StreamToLandscape8x16m");
+});
