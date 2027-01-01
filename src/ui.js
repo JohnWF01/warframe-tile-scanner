@@ -435,7 +435,7 @@ export function renderSettingsPanel(container, state, callbacks) {
     const hex = normalizeHex((state.catColors && state.catColors[item.key]) || DEFAULT_CATEGORY_COLORS[item.key]) || DEFAULT_CATEGORY_COLORS[item.key];
     let chip;
     if (item.dot) {
-      chip = `<span class="legend-exo-wrap"><span class="legend-exo-dot" style="background:${hex};box-shadow:0 0 0 2px #14171d, 0 0 0 3.5px ${hex}"></span></span>`;
+      chip = `<span class="legend-exo-wrap"><span class="legend-exo-dot" style="background:${hex};box-shadow:0 0 0 2px var(--ds-surface), 0 0 0 3.5px ${hex}"></span></span>`;
     } else if (item.door) {
       chip = `<span class="legend-exo-wrap"><span class="legend-door-icon" style="background:${hex}"></span></span>`;
     } else {
@@ -495,7 +495,7 @@ export function renderSettingsPanel(container, state, callbacks) {
     </div>
 
     <div class="settings-footer">
-      <button type="button" id="btnResetColors" class="settings-reset-btn">Reset to Defaults</button>
+      <button type="button" id="btnResetColors" class="settings-reset-btn">Reset Settings</button>
     </div>
   `;
 
@@ -515,7 +515,7 @@ export function renderSettingsPanel(container, state, callbacks) {
     if (chip) {
       if (chip.classList.contains("legend-exo-dot")) {
         chip.style.background = hex;
-        chip.style.boxShadow = `0 0 0 2px #14171d, 0 0 0 3.5px ${hex}`;
+        chip.style.boxShadow = `0 0 0 2px var(--ds-surface), 0 0 0 3.5px ${hex}`;
       } else if (chip.classList.contains("legend-door-icon")) {
         chip.style.background = hex;
       } else {

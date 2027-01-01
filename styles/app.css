@@ -1,15 +1,15 @@
 :root {
   /* Landing Screen Tokens */
   --bg: #0a0a0a;
-  --surface: #121110;
-  --surface-2: #181715;
-  --surface-hover: #211f1d;
-  --border: #2b2926;
-  --border-hi: #5a5650;
+  --surface: #11100f;
+  --surface-2: #191715;
+  --surface-hover: #22201d;
+  --border: #2a2825;
+  --border-hi: #5c5852;
   --text: #f2f0ec;
-  --muted: #8a8a8a;
+  --muted: #9a9690;
   --gold: #26d4c8;
-  --gold-hi: #67e8df;
+  --gold-hi: #4be3d8;
   --gold-paper: #b8f5f0;
   --gold-soft: rgba(38, 212, 200, 0.14);
   --gold-border: rgba(38, 212, 200, 0.55);
@@ -25,21 +25,21 @@
   --ds-font-mono: "IBM Plex Mono", ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
 
   --ds-canvas: #0a0a0a;
-  --ds-surface-sunken: #0d0c0b;
+  --ds-surface-sunken: #0c0b0a;
   --ds-surface: #11100f;
-  --ds-surface-raised: #131211;
-  --ds-surface-overlay: #161513;
-  --ds-surface-hover: #1c1a18;
-  --ds-surface-active: #23211e;
+  --ds-surface-raised: #171614;
+  --ds-surface-overlay: #1b1917;
+  --ds-surface-hover: #22201d;
+  --ds-surface-active: #2a2724;
 
-  --ds-border-subtle: #1f1d1b;
+  --ds-border-subtle: #1e1c1a;
   --ds-border: #2a2825;
-  --ds-border-control: #343230;
-  --ds-border-strong: #5a5650;
+  --ds-border-control: #34322f;
+  --ds-border-strong: #5c5852;
 
   --ds-text: #f2f0ec;
-  --ds-text-subtle: #8a8a8a;
-  --ds-text-muted: #686868;
+  --ds-text-subtle: #9a9690;
+  --ds-text-muted: #86827b;
 
   --ds-accent: #26d4c8;
   --ds-accent-hi: #4be3d8;
@@ -252,11 +252,11 @@ button.active {
   font-weight: 700;
   text-transform: uppercase;
   letter-spacing: 0.08em;
-  color: #67e8df;
+  color: var(--ds-accent-hi);
 }
 .hint-text {
   font-size: 11.5px;
-  color: #9bb8b9;
+  color: var(--ds-text-subtle);
 }
 .keycap {
   display: inline-block;
@@ -300,7 +300,7 @@ button.active {
   font-weight: 700;
   text-transform: uppercase;
   letter-spacing: 0.06em;
-  color: #67e8df;
+  color: var(--ds-accent-hi);
   background: rgba(38, 212, 200, 0.14);
   border: 1px solid rgba(38, 212, 200, 0.48);
   padding: 4px 10px;
@@ -310,12 +310,12 @@ button.active {
 .copy-cmd:hover .copy-cmd-action {
   background: var(--gold);
   border-color: var(--gold);
-  color: #0b0c0e;
+  color: var(--ds-accent-ink);
 }
 .copy-cmd.copied .copy-cmd-action {
   background: #22c55e;
   border-color: #22c55e;
-  color: #0b0c0e;
+  color: var(--ds-accent-ink);
 }
 
 .landing-divider {
@@ -324,7 +324,7 @@ button.active {
   align-items: center;
   gap: 12px;
   margin-top: 6px;
-  color: #6b7280;
+  color: var(--ds-text-muted);
   font-size: 10.5px;
   text-transform: uppercase;
   letter-spacing: 0.08em;
@@ -334,7 +334,7 @@ button.active {
   content: "";
   flex: 1;
   height: 1px;
-  background: #1f2829;
+  background: var(--ds-border);
 }
 
 .paste-bar {
@@ -345,14 +345,14 @@ button.active {
 .paste-bar input {
   flex: 1;
   min-width: 0;
-  background: #0f1415;
-  border: 1px solid #223032;
+  background: var(--ds-surface-sunken);
+  border: 1px solid var(--ds-border);
   border-radius: 0;
   padding: 9px 12px;
   font-size: 12px;
   color: var(--text);
 }
-.paste-bar input::placeholder { color: #64748b; }
+.paste-bar input::placeholder { color: var(--ds-text-muted); }
 .paste-bar input:focus { outline: none; border-color: var(--gold); }
 .btn-lp {
   background: #132021;
@@ -366,23 +366,23 @@ button.active {
 .btn-lp:hover {
   background: var(--gold);
   border-color: var(--gold);
-  color: #0b0c0e;
+  color: var(--ds-accent-ink);
 }
 .btn-accent {
   background: var(--gold);
-  color: #0b0c0e;
+  color: var(--ds-accent-ink);
   border-color: var(--gold);
   font-weight: 700;
   text-transform: uppercase;
   letter-spacing: 0.04em;
   padding: 8px 16px;
 }
-.btn-accent:hover { background: var(--gold-hi); border-color: var(--gold-hi); color: #0b0c0e; }
+.btn-accent:hover { background: var(--gold-hi); border-color: var(--gold-hi); color: var(--ds-accent-ink); }
 
 .landing-live-bar {
   width: 100%;
-  background: #101415;
-  border: 1px solid #222d2f;
+  background: var(--ds-surface-sunken);
+  border: 1px solid var(--ds-border);
   padding: 9px 12px;
   display: flex;
   align-items: center;
@@ -399,7 +399,7 @@ button.active {
 .landing-live-text {
   font-size: 11.5px;
   line-height: 1.4;
-  color: #b4c2c4;
+  color: var(--ds-text-subtle);
 }
 .landing-live-actions {
   display: flex;
@@ -441,7 +441,7 @@ button.active {
 .btn-landing-live:hover {
   background: var(--gold);
   border-color: var(--gold);
-  color: #0b0c0e;
+  color: var(--ds-accent-ink);
 }
 .landing-live-bar[data-live-update="true"] {
   border-color: rgba(38, 212, 200, 0.58);
@@ -449,24 +449,24 @@ button.active {
 .landing-live-bar[data-live-update="true"] .btn-landing-live {
   background: var(--gold);
   border-color: var(--gold);
-  color: #0b0c0e;
+  color: var(--ds-accent-ink);
   font-weight: 700;
 }
 .landing-live-bar[data-live-update="true"] .btn-landing-live:hover {
   background: var(--gold-hi);
   border-color: var(--gold-hi);
-  color: #0b0c0e;
+  color: var(--ds-accent-ink);
 }
 .btn-landing-live-retry {
   background: var(--gold);
   border-color: var(--gold);
-  color: #0b0c0e;
+  color: var(--ds-accent-ink);
   font-weight: 700;
 }
 .btn-landing-live-retry:hover {
   background: var(--gold-hi);
   border-color: var(--gold-hi);
-  color: #0b0c0e;
+  color: var(--ds-accent-ink);
 }
 
 .landing-contact {
@@ -746,9 +746,9 @@ button.active {
 
 .app-shell .tb-btn.active,
 .app-shell .dock-btn.active {
-  background: #171614;
+  background: var(--ds-surface-overlay);
   border-color: #46433e;
-  color: #ffffff;
+  color: var(--ds-text);
 }
 
 /* Split Toolbar Button (Open Log | .lp) */
@@ -1020,10 +1020,10 @@ button.active {
 }
 
 .layer-btn:has(input:checked) {
-  background: #161513;
+  background: var(--ds-surface-overlay);
   border-color: #3d3a36;
   box-shadow: var(--ds-bevel);
-  color: #ffffff;
+  color: var(--ds-text);
 }
 
 .layer-btn:has(input:checked):hover {
@@ -1096,9 +1096,9 @@ button.active {
 }
 
 .app-shell .btn-labels.active {
-  background: #161513;
+  background: var(--ds-surface-overlay);
   border-color: #3d3a36;
-  color: #ffffff;
+  color: var(--ds-text);
 }
 
 .app-shell .btn-labels.active:hover {
@@ -2737,7 +2737,7 @@ button.active {
 .modal-stat-val {
   font-size: 12.5px;
   font-weight: 700;
-  color: #ffffff;
+  color: var(--ds-text);
   background: var(--ds-surface-raised);
   border: 1px solid var(--ds-border-control);
   border-radius: var(--ds-radius-xs);
