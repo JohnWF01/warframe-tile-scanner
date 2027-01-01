@@ -17,6 +17,7 @@ const CLIENT_LOADED_MARKER = "Sys [Info]: Client loaded ";
 const CLIENT_LOADED_SUFFIX = " with MissionInfo:";
 const HUB_MISSION_MARKER = "EidolonMP.lua: Hub mission";
 const LP_PRIO_SUFFIX_RE = /^: \d+, prio: /;
+const LP_VALID_RE = /^\/Lotus\/Levels\/Proc\/[A-Za-z0-9_./+-]+\.lp$/;
 const LOG_HEADER_RE = / \[(?:Info|Diag|Warning|Error)\]: /;
 const MAX_LINE_CHARS = 65536;
 // Any valid UTF-8 byte sequence produces >= ceil(bytes / 3) UTF-16 code units.
@@ -439,7 +440,14 @@ export function extractLayoutEntry(line) {
     }
   }
 
-  if (!candidate.endsWith(".lp") || candidate.length < 24 || candidate.length > 4096) return null;
+  if (
+    !candidate.endsWith(".lp")
+    || candidate.length < 24
+    || candidate.length > 4096
+    || !LP_VALID_RE.test(candidate)
+    || candidate.includes("..")
+    || candidate.includes("//")
+  ) return null;
 
   const rel = candidate.slice(LP_MARKER.length);
   if (rel.startsWith("PlayerShip/") || rel.startsWith("Space/")) return null;

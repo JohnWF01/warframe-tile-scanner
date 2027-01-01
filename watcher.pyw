@@ -186,7 +186,7 @@ def parse_event(raw_bytes):
         m = LAUNCH_RE.search(line)
         if not m:
             return ("launch", None, None)
-        node = validate_node(m.group(1))
+        node = validate_prefixed_node(m.group(1))
         level_dir = m.group(2).rstrip("/")
         if level_dir.endswith(".lp"):
             level_dir = level_dir[:-3]
@@ -415,6 +415,8 @@ class LogWatcher(threading.Thread):
         next_offset = st.st_size
         tail_oversized = False
         first_chunk = True
+        eof_frag_pending = False
+        eof_frag_len = 0
 
         def handle_rev(raw):
             nonlocal target_dir, last_target_idx, stopped
@@ -459,17 +461,25 @@ class LogWatcher(threading.Thread):
                     if first_chunk:
                         first_chunk = False
                         if not chunk.endswith(b"\n"):
-                            skip_trailing_eof = True
-                            if nl_last != -1:
-                                frag_len = len(chunk) - (nl_last + 1)
-                                if frag_len <= MAX_PARTIAL_LINE_BYTES:
-                                    next_offset = start + nl_last + 1
-                                else:
-                                    tail_oversized = True
-                            elif start == 0 and len(chunk) <= MAX_PARTIAL_LINE_BYTES:
-                                next_offset = 0
+                            eof_frag_pending = True
+                    if eof_frag_pending:
+                        skip_trailing_eof = True
+                        if nl_last != -1:
+                            eof_frag_len += len(chunk) - (nl_last + 1)
+                            if eof_frag_len <= MAX_PARTIAL_LINE_BYTES:
+                                next_offset = start + nl_last + 1
                             else:
                                 tail_oversized = True
+                            eof_frag_pending = False
+                        else:
+                            eof_frag_len += len(chunk)
+                            if eof_frag_len > MAX_PARTIAL_LINE_BYTES:
+                                tail_oversized = True
+                                right_oversized = True
+                                eof_frag_pending = False
+                            elif start == 0:
+                                next_offset = 0
+                                eof_frag_pending = False
                     if nl_last == -1:
                         if not skip_trailing_eof:
                             if not right_oversized:
