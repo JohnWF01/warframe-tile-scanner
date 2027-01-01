@@ -174,11 +174,12 @@ export class SessionCoordinator {
   /**
    * Marks a delivered live mission as settled without a full `loadRun` commit
    * (e.g. deduplicated against `activeRun`, node-only in-place update, or unrecoverable live decode error).
-   * Preserves `uncommittedLiveMission` if a manual load interrupted it (`hasPendingManual === true`).
-   * @param {{ interruptedByManual?: boolean }} [opts]
+   * Preserves `uncommittedLiveMission` if a manual load interrupted it (`hasPendingManual === true`)
+   * or if a newer load already superseded this settlement (`superseded === true`).
+   * @param {{ interruptedByManual?: boolean, superseded?: boolean }} [opts]
    */
-  onLiveMissionSettled({ interruptedByManual = false } = {}) {
-    if (!interruptedByManual && !this.hasPendingManual) {
+  onLiveMissionSettled({ interruptedByManual = false, superseded = false } = {}) {
+    if (!interruptedByManual && !superseded && !this.hasPendingManual) {
       this.uncommittedLiveMission = null;
     }
   }

@@ -250,7 +250,9 @@ test("SessionCoordinator defers live missions during manual loads, replays on fa
   assert.deepEqual(sc.onManualLoadSettled(7, { committed: false, liveActive: true }), {
     replayMission: { lp: LP_B, node: "SolNode177" },
   });
-  // Even if a second manual load immediately interrupts the replay and fails, mission B is STILL replayed
+  // Superseded stale live settlement (e.g. older live load's finally firing after a newer live load or replay started)
+  // must NOT wipe the newer uncommitted live mission even when no manual load is currently pending
+  sc.onLiveMissionSettled({ interruptedByManual: false, superseded: true });
   sc.beginManualLoad(8);
   assert.deepEqual(sc.onManualLoadSettled(8, { committed: false, liveActive: true }), {
     replayMission: { lp: LP_B, node: "SolNode177" },
@@ -408,4 +410,565 @@ test("SessionCoordinator + LiveBridge integration: Home pause persists across F5
   assert.equal(f5AfterShare.mode, "manual");
   assert.equal(f5AfterShare.initialLayout?.lp, LP_B);
   assert.equal(f5AfterShare.liveAction.type, "available");
+});
+
+test("resolveBootPlan exhaustive 48-state Cartesian sweep enforces priority, mutual exclusion, and F5 mode stability", () => {
+  const bools = [false, true];
+  const tabModes = [null, "live", "paused"];
+  let checked = 0;
+
+  for (const hasBootLive of bools) {
+    for (const hasShare of bools) {
+      for (const hasSavedRun of bools) {
+        for (const hasSavedLive of bools) {
+          for (const tabMode of tabModes) {
+            checked++;
+            const bootLive = hasBootLive ? CREDS_B : null;
+            const initialShare = hasShare ? { entry: { fullPath: LP_B }, nodeId: "SolNode177" } : null;
+            const savedTabRun = hasSavedRun ? { lp: LP_A, node: "SolNode232" } : null;
+            const savedLive = hasSavedLive ? CREDS_A : null;
+
+            const plan = resolveBootPlan({ bootLive, initialShare, savedTabRun, savedLive, tabMode });
+            const ctx = JSON.stringify({ hasBootLive, hasShare, hasSavedRun, hasSavedLive, tabMode, plan });
+
+            // 1. Live mode iff liveAction connects
+            assert.equal(plan.mode === "live", plan.liveAction.type === "connect", `Mutual exclusion failed: ${ctx}`);
+
+            // 2. Initial layout source matches resolved mode; home never has an initial layout
+            if (plan.initialLayout) {
+              assert.equal(
+                plan.initialLayout.source,
+                plan.mode === "live" ? "live" : "manual",
+                `Layout source mismatch: ${ctx}`
+              );
+            }
+            if (plan.mode === "home") {
+              assert.equal(plan.initialLayout, null, `Home mode must not set initialLayout: ${ctx}`);
+            }
+
+            // 3. Non-live boot preserves savedLive as available (or none if absent)
+            if (plan.mode !== "live") {
+              if (savedLive) {
+                assert.deepEqual(plan.liveAction, { type: "available", creds: savedLive }, `Lost reconnect creds: ${ctx}`);
+              } else {
+                assert.deepEqual(plan.liveAction, { type: "none" }, `Unexpected liveAction without creds: ${ctx}`);
+              }
+            }
+
+            // 4. Priority rules
+            if (bootLive) {
+              assert.equal(plan.mode, "live", ctx);
+              assert.deepEqual(plan.liveAction, { type: "connect", creds: bootLive, silentOnFail: false }, ctx);
+              assert.equal(plan.pauseTabMode, false, ctx);
+            } else if (initialShare) {
+              assert.equal(plan.mode, "manual", ctx);
+              assert.equal(plan.initialLayout?.lp, LP_B, ctx);
+              assert.equal(plan.pauseTabMode, tabMode === "live", ctx);
+            } else if (tabMode === "paused" && !savedTabRun) {
+              assert.equal(plan.mode, "home", `Paused home must never hijack into live: ${ctx}`);
+            }
+
+            // 5. F5 stability after boot settles
+            const nextTabMode = plan.pauseTabMode
+              ? "paused"
+              : plan.liveAction.type === "connect"
+                ? "live"
+                : tabMode;
+            const nextSavedRun = plan.initialLayout
+              ? { lp: plan.initialLayout.lp, node: plan.initialLayout.node }
+              : savedTabRun;
+            const nextSavedLive = bootLive || savedLive;
+
+            const f5Plan = resolveBootPlan({
+              bootLive: null,
+              initialShare: null,
+              savedTabRun: nextSavedRun,
+              savedLive: nextSavedLive,
+              tabMode: nextTabMode,
+            });
+            assert.equal(f5Plan.mode, plan.mode, `F5 reload drifted mode: ${ctx} -> ${JSON.stringify(f5Plan)}`);
+            if (plan.mode === "manual" && plan.initialLayout) {
+              assert.equal(f5Plan.initialLayout?.lp, plan.initialLayout.lp, `F5 reload lost manual layout: ${ctx}`);
+            }
+          }
+        }
+      }
+    }
+  }
+
+  assert.equal(checked, 48);
+});
+
+test("SessionCoordinator bounded BFS state-graph model checker verifies invariants across all reachable async interleavings", () => {
+  const RUNS = [LP_A, LP_B];
+
+  function toLiveSnapshot(liveStatus) {
+    switch (liveStatus) {
+      case "idle_none":
+        return { status: "idle", isActive: false, isProbing: false, canReconnect: false };
+      case "idle_avail":
+        return { status: "idle", isActive: false, isProbing: false, canReconnect: true };
+      case "probing":
+        return { status: "idle", isActive: false, isProbing: true, canReconnect: false };
+      case "connected":
+        return { status: "connected", isActive: true, isProbing: false, canReconnect: false };
+      case "error":
+        return { status: "error", isActive: false, isProbing: false, canReconnect: false };
+      default:
+        throw new Error(`Unknown liveStatus: ${liveStatus}`);
+    }
+  }
+
+  function isLiveActiveOrProbing(liveStatus) {
+    return liveStatus === "connected" || liveStatus === "probing";
+  }
+
+  function savedLiveFor(liveStatus) {
+    return liveStatus === "idle_none" ? null : CREDS_A;
+  }
+
+  function applyDisconnectEffect(state, effect) {
+    if (effect.disconnectLive) {
+      if (effect.disconnectLive.forget) {
+        state.liveStatus = "idle_none";
+        state.tabMode = null;
+      } else {
+        state.liveStatus = state.liveStatus === "idle_none" ? "idle_none" : "idle_avail";
+        state.tabMode = "paused";
+      }
+    } else if (effect.pauseTabMode) {
+      state.tabMode = "paused";
+    }
+  }
+
+  function hydrateCoord(s) {
+    const sc = new SessionCoordinator();
+    sc.pendingManualSeq = s.pendingManualSeq;
+    sc.deferredLiveMission = s.deferred ? { lp: s.deferred, node: "" } : null;
+    sc.uncommittedLiveMission = s.uncommitted ? { lp: s.uncommitted, node: "" } : null;
+    return sc;
+  }
+
+  // Canonicalize opaque sequence numbers so equivalent states collapse cleanly in BFS
+  function canonicalize(raw) {
+    const seqMap = new Map();
+    let nextId = 1;
+    const mapSeq = (n) => {
+      if (!n) return 0;
+      if (!seqMap.has(n)) seqMap.set(n, nextId++);
+      return seqMap.get(n);
+    };
+    const currentLoad = raw.currentLoad
+      ? { kind: raw.currentLoad.kind, run: raw.currentLoad.run, seq: mapSeq(raw.currentLoad.seq) }
+      : null;
+    const staleManualSeq = mapSeq(raw.staleManualSeq);
+    const pendingManualSeq = mapSeq(raw.pendingManualSeq);
+    return {
+      liveStatus: raw.liveStatus,
+      tabMode: raw.tabMode,
+      activeRun: raw.activeRun,
+      currentLoad,
+      staleManualSeq,
+      staleLive: Boolean(raw.staleLive),
+      pendingManualSeq,
+      deferred: raw.deferred || null,
+      uncommitted: raw.uncommitted || null,
+      expectedLive: raw.expectedLive || null,
+    };
+  }
+
+  function stateKey(s) {
+    const cl = s.currentLoad ? `${s.currentLoad.kind[0]}:${s.currentLoad.run}:${s.currentLoad.seq}` : "-";
+    return [
+      s.liveStatus,
+      s.tabMode ?? "-",
+      s.activeRun ?? "-",
+      cl,
+      s.staleManualSeq,
+      s.staleLive ? 1 : 0,
+      s.pendingManualSeq,
+      s.deferred ?? "-",
+      s.uncommitted ?? "-",
+      s.expectedLive ?? "-",
+    ].join("|");
+  }
+
+  function allocSeq(s) {
+    return Math.max(s.currentLoad?.seq || 0, s.staleManualSeq || 0, s.pendingManualSeq || 0) + 1;
+  }
+
+  function supersedeCurrent(s) {
+    if (!s.currentLoad) return;
+    if (s.currentLoad.kind === "manual") {
+      s.staleManualSeq = s.currentLoad.seq;
+    } else {
+      s.staleLive = true;
+    }
+    s.currentLoad = null;
+  }
+
+  function deliverLiveInModel(s, sc, mission) {
+    const lp = mission.lp;
+    const alreadyPendingSame = s.currentLoad && s.currentLoad.run === lp;
+    if (alreadyPendingSame) {
+      // Mirrors main.js: already loading this exact mission, keep uncommittedLiveMission intact
+      return;
+    }
+    if (s.activeRun === lp) {
+      if (s.currentLoad) {
+        supersedeCurrent(s);
+      }
+      sc.onLiveMissionSettled();
+      s.expectedLive = null;
+      return;
+    }
+    supersedeCurrent(s);
+    s.currentLoad = { kind: "live", run: lp, seq: allocSeq(s) };
+  }
+
+  function cloneState(s) {
+    return {
+      ...s,
+      currentLoad: s.currentLoad ? { ...s.currentLoad } : null,
+    };
+  }
+
+  function syncCoordToState(s, sc) {
+    s.pendingManualSeq = sc.pendingManualSeq;
+    s.deferred = sc.deferredLiveMission ? sc.deferredLiveMission.lp : null;
+    s.uncommitted = sc.uncommittedLiveMission ? sc.uncommittedLiveMission.lp : null;
+  }
+
+  function checkStateInvariants(s, trace, actionName) {
+    const fmt = (msg) => `${msg}\nAction: ${actionName}\nTrace: ${trace.join(" -> ")}\nState: ${JSON.stringify(s)}`;
+
+    // Invariant 1: pendingManualSeq mirrors active manual load slot
+    if (s.currentLoad?.kind === "manual") {
+      assert.equal(s.pendingManualSeq, s.currentLoad.seq, fmt("pendingManualSeq diverged from current manual load"));
+    } else {
+      assert.equal(s.pendingManualSeq, 0, fmt("pendingManualSeq leaked with no active manual load"));
+    }
+
+    // Invariant 2: While Live stays active/probing, an expected live mission is NEVER silently dropped
+    if (s.expectedLive && isLiveActiveOrProbing(s.liveStatus)) {
+      const preserved =
+        s.activeRun === s.expectedLive ||
+        (s.currentLoad?.kind === "live" && s.currentLoad.run === s.expectedLive) ||
+        s.deferred === s.expectedLive ||
+        s.uncommitted === s.expectedLive;
+      assert.ok(preserved, fmt(`Live mission ${s.expectedLive} was silently dropped while Live stayed ${s.liveStatus}`));
+    }
+  }
+
+  function stepActions(s) {
+    const nexts = [];
+    const emit = (label, fn) => {
+      const ns = cloneState(s);
+      const sc = hydrateCoord(ns);
+      const postCheck = fn(ns, sc);
+      syncCoordToState(ns, sc);
+      const canon = canonicalize(ns);
+      nexts.push({ label, state: canon, postCheck });
+    };
+
+    // 1. Live mission arrival from watcher (when connected or probing)
+    if (isLiveActiveOrProbing(s.liveStatus)) {
+      for (const lp of RUNS) {
+        emit(`LIVE_MISSION(${lp === LP_A ? "A" : "B"})`, (ns, sc) => {
+          if (ns.liveStatus === "probing") {
+            ns.liveStatus = "connected";
+            ns.tabMode = "live";
+          }
+          ns.expectedLive = lp;
+          const dec = sc.onLiveMission({ lp, node: "" });
+          if (dec.action === "deliver") {
+            deliverLiveInModel(ns, sc, dec.mission);
+          }
+        });
+      }
+    }
+
+    // 2. Manual layout load / EE.log scan start
+    for (const lp of RUNS) {
+      emit(`BEGIN_MANUAL(${lp === LP_A ? "A" : "B"})`, (ns, sc) => {
+        const seq = allocSeq(ns);
+        supersedeCurrent(ns);
+        sc.beginManualLoad(seq);
+        ns.currentLoad = { kind: "manual", run: lp, seq };
+      });
+    }
+
+    // 3. Current load commits
+    if (s.currentLoad) {
+      emit(`COMMIT_${s.currentLoad.kind.toUpperCase()}`, (ns, sc) => {
+        const load = ns.currentLoad;
+        const eff = sc.onLayoutCommitted({
+          seq: load.seq,
+          source: load.kind,
+          liveState: toLiveSnapshot(ns.liveStatus),
+          tabMode: ns.tabMode,
+        });
+        applyDisconnectEffect(ns, eff);
+        ns.activeRun = load.run;
+        ns.currentLoad = null;
+        if (load.kind === "manual") {
+          const settled = sc.onManualLoadSettled(load.seq, {
+            committed: true,
+            liveActive: isLiveActiveOrProbing(ns.liveStatus),
+          });
+          assert.equal(settled.replayMission, null, "Committed manual load must never replay a live mission");
+          ns.expectedLive = null;
+          return (finalState, trace) => {
+            assert.equal(isLiveActiveOrProbing(finalState.liveStatus), false, `Manual commit left Live active: ${trace.join(" -> ")}`);
+            assert.notEqual(finalState.liveStatus, "error", `Manual commit left stale Live error: ${trace.join(" -> ")}`);
+            assert.notEqual(finalState.tabMode, "live", `Manual commit left tabMode="live": ${trace.join(" -> ")}`);
+            const f5 = resolveBootPlan({
+              savedTabRun: { lp: finalState.activeRun, node: "" },
+              savedLive: savedLiveFor(finalState.liveStatus),
+              tabMode: finalState.tabMode,
+            });
+            assert.equal(f5.mode, "manual", `F5 after manual commit hijacked mode: ${trace.join(" -> ")}`);
+            assert.equal(f5.initialLayout?.lp, finalState.activeRun, `F5 after manual commit lost layout: ${trace.join(" -> ")}`);
+          };
+        }
+        ns.expectedLive = null;
+        return null;
+      });
+
+      // 4. Current load fails (decode error / empty EE.log / throw)
+      emit(`FAIL_${s.currentLoad.kind.toUpperCase()}`, (ns, sc) => {
+        const load = ns.currentLoad;
+        const expectedBefore = ns.expectedLive;
+        const liveWasActive = isLiveActiveOrProbing(ns.liveStatus);
+        ns.currentLoad = null;
+        if (load.kind === "manual") {
+          const { replayMission } = sc.onManualLoadSettled(load.seq, {
+            committed: false,
+            liveActive: liveWasActive,
+          });
+          if (!liveWasActive) {
+            assert.equal(replayMission, null, "Failed manual load must not replay when Live is inactive");
+          } else if (expectedBefore && ns.activeRun !== expectedBefore) {
+            assert.equal(replayMission?.lp, expectedBefore, "Failed manual load missed replaying expected live mission");
+          }
+          if (replayMission) {
+            deliverLiveInModel(ns, sc, replayMission);
+          }
+        } else {
+          sc.onLiveMissionSettled({ interruptedByManual: sc.hasPendingManual, superseded: false });
+          if (!sc.hasPendingManual) {
+            ns.expectedLive = null;
+          }
+        }
+      });
+    }
+
+    // 5. Out-of-order finally settlement of a superseded manual load
+    if (s.staleManualSeq) {
+      emit("SETTLE_STALE_MANUAL", (ns, sc) => {
+        const staleSeq = ns.staleManualSeq;
+        ns.staleManualSeq = 0;
+        const { replayMission } = sc.onManualLoadSettled(staleSeq, {
+          committed: false,
+          liveActive: isLiveActiveOrProbing(ns.liveStatus),
+        });
+        assert.equal(replayMission, null, "Stale manual load settlement must never trigger replay");
+      });
+    }
+
+    // 6. Out-of-order finally settlement of a superseded live load
+    if (s.staleLive) {
+      emit("SETTLE_STALE_LIVE", (ns, sc) => {
+        ns.staleLive = false;
+        sc.onLiveMissionSettled({ interruptedByManual: sc.hasPendingManual, superseded: true });
+      });
+    }
+
+    // 7. Same-tab Share URL hashchange
+    for (const lp of RUNS) {
+      emit(`HASH_SHARE(${lp === LP_A ? "A" : "B"})`, (ns, sc) => {
+        const matchesActiveRun = ns.activeRun === lp;
+        const hasDifferentPendingRun = Boolean(ns.currentLoad && ns.currentLoad.run !== lp);
+        const eff = sc.onHashShare({
+          matchesActiveRun,
+          hasDifferentPendingRun,
+          liveState: toLiveSnapshot(ns.liveStatus),
+          tabMode: ns.tabMode,
+        });
+        if (eff.shouldLoad) {
+          const seq = allocSeq(ns);
+          supersedeCurrent(ns);
+          sc.beginManualLoad(seq);
+          ns.currentLoad = { kind: "manual", run: lp, seq };
+          return null;
+        }
+        applyDisconnectEffect(ns, eff);
+        ns.expectedLive = null;
+        return (finalState, trace) => {
+          assert.equal(isLiveActiveOrProbing(finalState.liveStatus), false, `Same-layout Share left Live active: ${trace.join(" -> ")}`);
+          assert.notEqual(finalState.tabMode, "live", `Same-layout Share left tabMode="live": ${trace.join(" -> ")}`);
+          const f5 = resolveBootPlan({
+            savedTabRun: finalState.activeRun ? { lp: finalState.activeRun, node: "" } : null,
+            savedLive: savedLiveFor(finalState.liveStatus),
+            tabMode: finalState.tabMode,
+          });
+          assert.equal(f5.mode, "manual", `F5 after same-layout Share hijacked mode: ${trace.join(" -> ")}`);
+        };
+      });
+    }
+
+    // 8. Return Home (#btnHome)
+    emit("RETURN_HOME", (ns, sc) => {
+      supersedeCurrent(ns);
+      const eff = sc.onReturnHome({
+        liveState: toLiveSnapshot(ns.liveStatus),
+        tabMode: ns.tabMode,
+      });
+      applyDisconnectEffect(ns, eff);
+      ns.activeRun = null;
+      ns.expectedLive = null;
+      return (finalState, trace) => {
+        assert.equal(isLiveActiveOrProbing(finalState.liveStatus), false, `RETURN_HOME left Live active: ${trace.join(" -> ")}`);
+        assert.equal(finalState.pendingManualSeq, 0);
+        assert.equal(finalState.deferred, null);
+        assert.equal(finalState.uncommitted, null);
+        const f5 = resolveBootPlan({
+          savedTabRun: null,
+          savedLive: savedLiveFor(finalState.liveStatus),
+          tabMode: finalState.tabMode,
+        });
+        assert.equal(f5.mode, "home", `F5 after RETURN_HOME hijacked landing: ${trace.join(" -> ")}`);
+      };
+    });
+
+    // 9. Explicit Live takeover (Reconnect / Retry / #live= hashchange)
+    if (s.liveStatus === "idle_avail" || s.liveStatus === "error" || s.liveStatus === "idle_none") {
+      emit("REQUEST_LIVE_TAKEOVER", (ns, sc) => {
+        supersedeCurrent(ns);
+        sc.onLiveRequested();
+        ns.liveStatus = "connected";
+        ns.tabMode = "live";
+        ns.expectedLive = null;
+        return (finalState, trace) => {
+          const f5 = resolveBootPlan({
+            savedTabRun: finalState.activeRun ? { lp: finalState.activeRun, node: "" } : null,
+            savedLive: CREDS_A,
+            tabMode: finalState.tabMode,
+          });
+          assert.equal(f5.mode, "live", `F5 after Live takeover lost live mode: ${trace.join(" -> ")}`);
+        };
+      });
+    }
+
+    // 10. Watcher drops / 401 expiry while connected, or silent probe connects/fails cleanly
+    if (s.liveStatus === "connected") {
+      emit("LIVE_ERROR", (ns) => {
+        ns.liveStatus = "error";
+        ns.expectedLive = null;
+      });
+    } else if (s.liveStatus === "probing") {
+      emit("PROBE_CONNECT_EMPTY", (ns) => {
+        ns.liveStatus = "connected";
+        ns.tabMode = "live";
+      });
+      emit("PROBE_FAIL_SILENT", (ns) => {
+        ns.liveStatus = "idle_none";
+        ns.tabMode = null;
+        ns.expectedLive = null;
+      });
+    }
+
+    // 11. Full browser F5 reload via resolveBootPlan (resets in-flight loads & coordinator, keeps persisted state)
+    emit("F5_RELOAD", (ns, sc) => {
+      const savedTabRun = ns.activeRun ? { lp: ns.activeRun, node: "" } : null;
+      const savedLive = savedLiveFor(ns.liveStatus);
+      const plan = resolveBootPlan({
+        bootLive: null,
+        initialShare: null,
+        savedTabRun,
+        savedLive,
+        tabMode: ns.tabMode,
+      });
+
+      // Reset volatile per-document state on reload
+      ns.currentLoad = null;
+      ns.staleManualSeq = 0;
+      ns.staleLive = false;
+      ns.activeRun = null;
+      ns.expectedLive = null;
+      sc.pendingManualSeq = 0;
+      sc.deferredLiveMission = null;
+      sc.uncommittedLiveMission = null;
+
+      if (plan.pauseTabMode) {
+        ns.tabMode = "paused";
+      }
+      if (plan.initialLayout) {
+        const seq = allocSeq(ns);
+        if (plan.initialLayout.source === "manual") {
+          sc.beginManualLoad(seq);
+        }
+        ns.currentLoad = { kind: plan.initialLayout.source, run: plan.initialLayout.lp, seq };
+      }
+      if (plan.liveAction.type === "connect") {
+        ns.liveStatus = plan.liveAction.silentOnFail ? "probing" : "connected";
+      } else if (plan.liveAction.type === "available") {
+        ns.liveStatus = "idle_avail";
+      } else {
+        ns.liveStatus = "idle_none";
+      }
+    });
+
+    return nexts;
+  }
+
+  const INITIAL_STATES = [
+    { liveStatus: "connected", tabMode: "live", activeRun: LP_A },
+    { liveStatus: "probing", tabMode: null, activeRun: null },
+    { liveStatus: "idle_avail", tabMode: "paused", activeRun: LP_A },
+    { liveStatus: "error", tabMode: "live", activeRun: LP_A },
+    { liveStatus: "idle_none", tabMode: null, activeRun: null },
+  ].map((init) => canonicalize({
+    ...init,
+    currentLoad: null,
+    staleManualSeq: 0,
+    staleLive: false,
+    pendingManualSeq: 0,
+    deferred: null,
+    uncommitted: null,
+    expectedLive: null,
+  }));
+
+  const MAX_STATES = 25000;
+  const visited = new Set();
+  const queue = [];
+
+  for (let i = 0; i < INITIAL_STATES.length; i++) {
+    const s = INITIAL_STATES[i];
+    visited.add(stateKey(s));
+    queue.push({ state: s, depth: 0, trace: [`INIT#${i}(${s.liveStatus})`] });
+  }
+
+  let transitions = 0;
+  let head = 0;
+  while (head < queue.length && visited.size < MAX_STATES) {
+    const { state, depth, trace } = queue[head++];
+
+    for (const { label, state: nextState, postCheck } of stepActions(state)) {
+      transitions++;
+      const nextTrace = [...trace, label];
+      checkStateInvariants(nextState, nextTrace, label);
+      if (postCheck) postCheck(nextState, nextTrace);
+
+      const key = stateKey(nextState);
+      if (!visited.has(key)) {
+        visited.add(key);
+        queue.push({ state: nextState, depth: depth + 1, trace: nextTrace });
+      }
+    }
+  }
+
+  assert.equal(head, queue.length, `State space exceeded MAX_STATES (${MAX_STATES}) before full exhaustion`);
+  assert.ok(visited.size >= 400, `Expected broad reachable state graph, only visited ${visited.size} states`);
+  assert.ok(transitions >= 4000, `Expected thousands of checked transitions, only ran ${transitions}`);
 });

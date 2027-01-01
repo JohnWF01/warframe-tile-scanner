@@ -753,7 +753,10 @@ async function bootstrap() {
           void deliverLiveMission(replayMission);
         }
       } else if (!committed) {
-        session.onLiveMissionSettled({ interruptedByManual: session.hasPendingManual });
+        session.onLiveMissionSettled({
+          interruptedByManual: session.hasPendingManual,
+          superseded: !isCurrent(),
+        });
       }
     }
   }
@@ -977,12 +980,27 @@ async function bootstrap() {
   async function deliverLiveMission({ lp, node }) {
     const cleanNode = node || "";
     const key = `${lp}|${cleanNode}`;
-    if ((activeRun && activeRun.fullPath === lp && activeRun.nodeId === cleanNode)
-        || pendingRunKey === key) {
+    if (pendingRunKey === key) {
+      // Already loading this exact live mission; keep uncommittedLiveMission tracked until commit
+      return;
+    }
+    if (activeRun && activeRun.fullPath === lp && activeRun.nodeId === cleanNode) {
+      if (pendingRunKey) {
+        resolveSeq++;
+        clearPendingRun();
+        activeRunPillSeq = 0;
+        if (activeCapPillSeq === 0) loadingPill.classList.add("hidden");
+      }
       session.onLiveMissionSettled();
       return;
     }
     if (activeRun && activeRun.fullPath === lp && activeSpatial) {
+      if (pendingRunKey) {
+        resolveSeq++;
+        clearPendingRun();
+        activeRunPillSeq = 0;
+        if (activeCapPillSeq === 0) loadingPill.classList.add("hidden");
+      }
       activeRun = { ...activeRun, nodeId: cleanNode };
       refreshPanels(true, true);
       saveTabRun(activeRun.fullPath, cleanNode);
