@@ -135,7 +135,7 @@ button.active {
 }
 
 /* =========================================================================
-   Landing Dropzone Screen — Architectural Blueprint Drafting Sheet
+   Landing Dropzone Screen — Illustrated Warframe Architectural Drafting Sheet
    ========================================================================= */
 .landing {
   min-height: 100vh;
@@ -143,14 +143,12 @@ button.active {
   flex-direction: column;
   align-items: center;
   justify-content: center;
-  padding: 36px 20px;
-  background-color: #f2ebd9;
-  background-image:
-    linear-gradient(to right, rgba(43, 41, 38, 0.07) 1px, transparent 1px),
-    linear-gradient(to bottom, rgba(43, 41, 38, 0.07) 1px, transparent 1px),
-    linear-gradient(to right, rgba(43, 41, 38, 0.13) 1px, transparent 1px),
-    linear-gradient(to bottom, rgba(43, 41, 38, 0.13) 1px, transparent 1px);
-  background-size: 28px 28px, 28px 28px, 112px 112px, 112px 112px;
+  padding: 28px 20px;
+  background-color: #f1e9d7;
+  background-image: url("../assets/landing-bg.webp?v=3");
+  background-size: cover;
+  background-position: center;
+  background-repeat: no-repeat;
   position: relative;
 }
 
@@ -158,72 +156,121 @@ button.active {
   position: relative;
   z-index: 1;
   width: 100%;
-  max-width: 608px;
-  padding: 28px 28px 24px;
-  border-radius: 4px;
-  background: var(--ds-surface);
-  border: 1.5px solid var(--ink);
-  box-shadow: var(--arch-shadow-lg);
+  max-width: 584px;
+  border-radius: 6px;
+  background: #fbf8f1;
+  border: 2px solid var(--ink);
+  box-shadow:
+    0 18px 42px -16px rgba(34, 28, 20, 0.30);
+  display: flex;
+  flex-direction: column;
+  overflow: visible;
+}
+
+/* Pen-and-ink hatched architectural offset shadow behind the landing card */
+.landing-card::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  transform: translate(10px, 10px);
+  border-radius: 6px;
+  border: 1.5px solid rgba(24, 24, 24, 0.42);
+  background: repeating-linear-gradient(
+    -45deg,
+    rgba(24, 24, 24, 0.22) 0px,
+    rgba(24, 24, 24, 0.22) 1.5px,
+    transparent 1.5px,
+    transparent 5.5px
+  );
+  z-index: -1;
+  pointer-events: none;
+}
+
+.landing-header {
+  width: 100%;
+  padding: 26px 28px 22px;
+  background: var(--ink);
+  border-radius: 4px 4px 0 0;
+  border-bottom: 1.5px solid var(--ink);
   display: flex;
   flex-direction: column;
   align-items: center;
-  gap: 13px;
+  gap: 6px;
+}
+
+.landing-body {
+  width: 100%;
+  padding: 26px 28px 24px;
+  background: #fbf8f1;
+  border-radius: 0 0 4px 4px;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 17px;
 }
 
 .landing-title {
   margin: 0;
   font-family: var(--font-display);
-  font-size: clamp(34px, 5vw, 46px);
+  font-size: clamp(34px, 4.8vw, 44px);
   font-weight: 400;
-  letter-spacing: 0.05em;
+  letter-spacing: 0.055em;
   text-transform: uppercase;
-  line-height: 1.05;
-  color: var(--ink);
+  line-height: 1.02;
+  color: #ffffff;
   text-align: center;
 }
 .title-accent {
-  color: var(--crimson);
+  color: #e8564a;
 }
 
 .landing-desc {
-  margin: 0 0 4px 0;
+  margin: 0;
   text-align: center;
-  color: var(--muted);
+  color: #b8b2a8;
   font-size: 13px;
-  line-height: 1.5;
+  line-height: 1.45;
 }
-.landing-desc strong { color: var(--ink); font-weight: 700; }
+.landing-desc strong { color: #ffffff; font-weight: 700; }
 
 .dropzone {
   width: 100%;
-  min-height: 204px;
-  border: 1.5px dashed var(--ink-soft);
-  border-radius: 3px;
-  background: #f5efe1;
+  min-height: 242px;
+  border: 1.5px dashed var(--ink);
+  border-radius: 4px;
+  background-color: #f0eadc;
+  box-shadow: inset 0 1px 3px rgba(24, 24, 24, 0.05);
   display: flex;
   flex-direction: column;
   align-items: center;
   justify-content: center;
-  gap: 9px;
+  gap: 10px;
   padding: 32px 24px;
   cursor: pointer;
-  transition: border-color 120ms ease, background 120ms ease, box-shadow 120ms ease;
+  transition: border-color 120ms ease, background-color 120ms ease, box-shadow 120ms ease;
 }
 .dropzone:hover,
 .dropzone:focus-visible,
 .dropzone.dragover {
   outline: none;
-  border-color: var(--teal);
+  border-color: var(--teal-deep);
   border-style: solid;
-  background: #edf6f4;
+  background-color: #e4f2ef;
   box-shadow: inset 0 0 0 1px rgba(23, 165, 152, 0.25);
 }
 
 .drop-icon {
-  width: 40px;
-  height: 40px;
+  width: 38px;
+  height: 38px;
   color: var(--ink);
   margin-bottom: 2px;
+  transition: color 120ms ease, transform 120ms ease;
+}
+.dropzone:hover .drop-icon,
+.dropzone:focus-visible .drop-icon,
+.dropzone.dragover .drop-icon {
+  color: var(--teal-deep);
+  transform: translateY(-2px);
 }
 
 .drop-main {
@@ -234,7 +281,8 @@ button.active {
 }
 .drop-sub {
   font-size: 11.5px;
-  color: var(--muted);
+  font-weight: 500;
+  color: var(--ds-text-subtle);
 }
 
 .progress-track {
@@ -263,11 +311,11 @@ button.active {
 
 .hint-box {
   width: 100%;
-  background: #f5efe1;
-  border: 1px solid var(--ds-border-control);
-  border-left: 3px solid var(--crimson);
+  background: #f3eee2;
+  border: 1.5px solid var(--ink-soft);
   border-radius: 3px;
-  padding: 11px 14px;
+  box-shadow: 2px 2px 0 rgba(24, 24, 24, 0.09);
+  padding: 14px 15px;
   display: flex;
   flex-direction: column;
   gap: 9px;
@@ -287,7 +335,7 @@ button.active {
 }
 .hint-text {
   font-size: 11.5px;
-  color: var(--ds-text-subtle);
+  color: var(--ink-soft);
 }
 .keycap {
   display: inline-block;
@@ -295,7 +343,7 @@ button.active {
   font-size: 10.5px;
   font-weight: 700;
   color: var(--ink);
-  background: #fdfbf6;
+  background: #ffffff;
   border: 1px solid var(--ink-soft);
   border-bottom: 2px solid var(--ink);
   border-radius: 2px;
@@ -309,11 +357,11 @@ button.active {
   align-items: center;
   justify-content: space-between;
   gap: 14px;
-  padding: 7px 7px 7px 12px;
-  background: #fdfbf6;
-  border: 1px solid var(--ds-border-control);
+  padding: 6px 6px 6px 11px;
+  background: #ffffff;
+  border: 1.5px solid var(--ink-soft);
   border-radius: 3px;
-  box-shadow: none;
+  box-shadow: inset 0 1px 2px rgba(24, 24, 24, 0.05);
   text-align: left;
 }
 .copy-cmd:hover {
@@ -358,9 +406,9 @@ button.active {
   align-items: center;
   gap: 12px;
   margin-top: 2px;
-  color: var(--ds-text-muted);
+  color: var(--ds-text-subtle);
   font-size: 10.5px;
-  font-weight: 600;
+  font-weight: 700;
   text-transform: uppercase;
   letter-spacing: 0.08em;
 }
@@ -369,7 +417,7 @@ button.active {
   content: "";
   flex: 1;
   height: 1px;
-  background: var(--ds-border);
+  background: rgba(24, 24, 24, 0.22);
 }
 
 .paste-bar {
@@ -380,15 +428,16 @@ button.active {
 .paste-bar input {
   flex: 1;
   min-width: 0;
-  background: #fdfbf6;
-  border: 1px solid var(--ds-border-control);
+  background: #ffffff;
+  border: 1.5px solid var(--ink-soft);
   border-radius: 3px;
-  padding: 9px 12px;
+  box-shadow: inset 0 1px 2px rgba(24, 24, 24, 0.05);
+  padding: 8px 12px;
   font-size: 12px;
   color: var(--ink);
   transition: border-color 110ms ease;
 }
-.paste-bar input::placeholder { color: var(--ds-text-muted); }
+.paste-bar input::placeholder { color: #7a746a; }
 .paste-bar input:focus {
   outline: none;
   border-color: var(--teal);
@@ -396,12 +445,13 @@ button.active {
 .btn-lp {
   background: var(--ink);
   color: #ffffff;
-  border: 1px solid var(--ink);
+  border: 1.5px solid var(--ink);
   border-radius: 3px;
+  box-shadow: var(--arch-shadow-xs);
   font-weight: 700;
   text-transform: uppercase;
   letter-spacing: 0.05em;
-  padding: 8px 14px;
+  padding: 8px 15px;
 }
 .btn-lp:hover {
   background: var(--teal);
@@ -425,10 +475,11 @@ button.active {
 
 .landing-live-bar {
   width: 100%;
-  background: #f5efe1;
-  border: 1px solid var(--ds-border-control);
+  background: #f3eee2;
+  border: 1.5px solid var(--ink-soft);
   border-radius: 3px;
-  padding: 9px 12px;
+  box-shadow: 2px 2px 0 rgba(24, 24, 24, 0.09);
+  padding: 12px 14px;
   display: flex;
   align-items: center;
   justify-content: space-between;
@@ -442,9 +493,10 @@ button.active {
   flex: 1;
 }
 .landing-live-text {
-  font-size: 11.5px;
+  font-size: 12px;
+  font-weight: 500;
   line-height: 1.4;
-  color: var(--ds-text-subtle);
+  color: var(--ink);
 }
 .landing-live-actions {
   display: flex;
@@ -454,37 +506,37 @@ button.active {
 }
 .landing-live-bar[data-live-status="connected"] {
   border-color: var(--teal-deep);
-  background: rgba(23, 165, 152, 0.12);
+  background: #e4f4f1;
 }
-.landing-live-bar[data-live-status="connected"] .landing-live-text { color: #0c5750; font-weight: 600; }
+.landing-live-bar[data-live-status="connected"] .landing-live-text { color: #0c5750; font-weight: 700; }
 .landing-live-bar[data-live-status="connecting"],
 .landing-live-bar[data-live-status="reconnecting"] {
   border-color: #b88228;
-  background: rgba(216, 144, 68, 0.12);
+  background: #fbf1df;
 }
 .landing-live-bar[data-live-status="paused"] {
   border-color: #b88228;
-  background: rgba(216, 144, 68, 0.12);
+  background: #fbf1df;
 }
 .landing-live-bar[data-live-status="paused"] .landing-live-text { color: #734d12; font-weight: 600; }
 .landing-live-bar[data-live-status="error"] {
   border-color: var(--crimson);
-  background: var(--crimson-soft);
+  background: #fbe8e6;
 }
 .landing-live-bar[data-live-status="error"] .landing-live-text { color: var(--ds-danger-text); font-weight: 600; }
 .btn-landing-live {
   flex-shrink: 0;
-  background: #fdfbf6;
-  border: 1px solid var(--ink-soft);
-  color: var(--ink);
+  background: var(--teal);
+  border: 1.5px solid var(--teal-deep);
+  color: #ffffff;
   font-size: 11px;
   font-weight: 700;
   text-transform: uppercase;
   letter-spacing: 0.05em;
-  padding: 5px 10px;
+  padding: 5px 11px;
 }
 .btn-landing-live:hover {
-  background: var(--teal);
+  background: var(--teal-hi);
   border-color: var(--teal-deep);
   color: #ffffff;
 }
@@ -501,19 +553,23 @@ button.active {
   color: #ffffff;
 }
 .btn-landing-live-retry {
-  background: var(--teal);
-  border-color: var(--teal-deep);
+  background: var(--ink);
+  border-color: var(--ink);
   color: #ffffff;
   font-weight: 700;
 }
 .btn-landing-live-retry:hover {
-  background: var(--teal-hi);
+  background: var(--teal);
+  border-color: var(--teal-deep);
   color: #ffffff;
 }
 
 .landing-contact {
-  margin-top: 8px;
+  width: 100%;
+  margin-top: 2px;
   margin-bottom: 0;
+  padding-top: 12px;
+  border-top: 1px solid rgba(24, 24, 24, 0.14);
   text-align: center;
   font-size: 12px;
   color: var(--muted);
