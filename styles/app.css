@@ -805,7 +805,6 @@ button.active {
 .btn-rooms-short { display: none; }
 
 /* Inline Monospace Keycap Badge */
-.btn-key,
 .dock-key {
   font-size: 10px;
   font-weight: 600;
@@ -819,9 +818,7 @@ button.active {
   transition: color 90ms ease, border-color 90ms ease;
 }
 
-.dock-btn.active .dock-key,
-.layer-btn:has(input:checked) .btn-key,
-.btn-labels.active .btn-key {
+.dock-btn.active .dock-key {
   color: #b5b2ac;
   border-color: #3d3a36;
 }
@@ -948,6 +945,11 @@ button.active {
 /* =========================================================================
    Layer Toggle Buttons (Clean / Doors / Caps / Exos / Labels)
    ========================================================================= */
+.layer-seg {
+  display: inline-flex;
+  align-items: center;
+}
+
 .layer-btn {
   position: relative;
   height: 28px;
@@ -970,6 +972,31 @@ button.active {
     background 90ms ease,
     border-color 90ms ease,
     color 90ms ease;
+}
+
+.layer-seg .layer-btn {
+  border-radius: 0;
+  margin-left: -1px;
+}
+
+.layer-seg .layer-btn:first-child {
+  margin-left: 0;
+  border-top-left-radius: var(--ds-radius-sm);
+  border-bottom-left-radius: var(--ds-radius-sm);
+}
+
+.layer-seg .layer-btn:last-child {
+  border-top-right-radius: var(--ds-radius-sm);
+  border-bottom-right-radius: var(--ds-radius-sm);
+}
+
+.layer-seg .layer-btn:has(input:checked) {
+  z-index: 1;
+}
+
+.layer-seg .layer-btn:hover,
+.layer-seg .layer-btn:has(input:focus-visible) {
+  z-index: 2;
 }
 
 .layer-btn input {
@@ -1014,6 +1041,18 @@ button.active {
   background: var(--ds-accent);
   border-radius: 0 0 2px 2px;
   pointer-events: none;
+}
+
+.layer-seg .layer-btn:has(input:checked)::after {
+  border-radius: 0;
+}
+
+.layer-seg .layer-btn:first-child:has(input:checked)::after {
+  border-bottom-left-radius: 2px;
+}
+
+.layer-seg .layer-btn:last-child:has(input:checked)::after {
+  border-bottom-right-radius: 2px;
 }
 
 .layer-label {
@@ -2834,7 +2873,6 @@ button.active {
    Responsive Adaptations
    ========================================================================= */
 @media (max-width: 1200px) {
-  .btn-key { display: none; }
   .btn-rooms-full { display: none; }
   .btn-rooms-short { display: inline; }
 }

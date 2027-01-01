@@ -145,31 +145,30 @@
 
       <!-- Zone 2: Map Layers & Room Labels -->
       <div class="topbar-group topbar-center" role="group" aria-label="Map layers">
-        <label class="layer-btn" title="Hide tiny floating navmesh islands and simplify borders (C)">
-          <input type="checkbox" id="chkClean" checked />
-          <span class="layer-label">Clean</span>
-          <kbd class="btn-key mono">C</kbd>
-        </label>
-        <label class="layer-btn" title="Show doorway connectors between rooms">
-          <input type="checkbox" id="chkDoors" checked />
-          <span class="layer-label">Doors</span>
-        </label>
-        <label class="layer-btn" title="Show accessible dead-end cap rooms">
-          <input type="checkbox" id="chkCaps" />
-          <span class="layer-label">Caps</span>
-        </label>
-        <label class="layer-btn layer-btn-exo" title="Show Void Cascade Exolizer spawn locations (E)">
-          <input type="checkbox" id="chkExos" checked />
-          <span class="exo-dot" aria-hidden="true"></span>
-          <span class="layer-label">Exos</span>
-          <kbd class="btn-key mono">E</kbd>
-        </label>
+        <div class="layer-seg" role="group" aria-label="Layer visibility">
+          <label class="layer-btn" title="Hide tiny floating navmesh islands and simplify borders (C)">
+            <input type="checkbox" id="chkClean" checked />
+            <span class="layer-label">Clean</span>
+          </label>
+          <label class="layer-btn" title="Show doorway connectors between rooms">
+            <input type="checkbox" id="chkDoors" checked />
+            <span class="layer-label">Doors</span>
+          </label>
+          <label class="layer-btn" title="Show accessible dead-end cap rooms">
+            <input type="checkbox" id="chkCaps" />
+            <span class="layer-label">Caps</span>
+          </label>
+          <label class="layer-btn layer-btn-exo" title="Show Void Cascade Exolizer spawn locations (E)">
+            <input type="checkbox" id="chkExos" checked />
+            <span class="exo-dot" aria-hidden="true"></span>
+            <span class="layer-label">Exos</span>
+          </label>
+        </div>
         <span class="toolbar-sep" aria-hidden="true"></span>
         <button type="button" id="btnLabels" class="tb-btn btn-labels active" title="Cycle room labels: Named → All → Off (L)">
           <span class="btn-text">Labels</span>
           <span class="label-mode-sep" aria-hidden="true"></span>
           <span class="label-mode-badge mono" id="labelModeBadge">Named</span>
-          <kbd class="btn-key mono">L</kbd>
         </button>
       </div>
 
@@ -377,6 +376,14 @@
           <div class="help-row"><span>Pan map</span><span class="kbd">Left Drag · WASD</span></div>
           <div class="help-row"><span>Orbit camera</span><span class="kbd">Right Drag · Shift+Drag</span></div>
           <div class="help-row"><span>Iso view</span><span class="kbd">1</span></div>
+        </div>
+      </div>
+      <div class="help-group">
+        <div class="help-group-title">Layers</div>
+        <div class="help-card">
+          <div class="help-row"><span>Toggle Clean</span><span class="kbd">C</span></div>
+          <div class="help-row"><span>Toggle Exos</span><span class="kbd">E</span></div>
+          <div class="help-row"><span>Cycle Labels</span><span class="kbd">L</span></div>
         </div>
       </div>
       <div class="help-group">
