@@ -1,22 +1,74 @@
 /**
  * Hardware-accelerated 3D WebGL2 Orthographic CAD renderer.
- * Features:
- * - True 3D Orthographic rendering with 24-bit hardware Z-buffer & MSAA (zero distortion, zero clipping)
- * - Shaded walkable floor meshes (slope/ramp lighting + multi-tier height contrast)
- * - Crisp 3D architectural border outlines + dark slab underside rims
- * - Procedural anti-aliased GPU reference floor grid with smooth radial fade
- * - Ground-locked horizontal XZ pan (never drifts off-floor) + free vertical pan in side view
- * - Zero-jump center-ray auto-pivot turntable orbit across full -90°..+90° vertical range
- * - Exact Möller-Trumbore 3D orthographic ray-triangle picking at any camera angle
- * - Synced HiDPI 2D overlay canvas for razor-sharp room labels, doors, & Exolizers
+ * Orchestrates static GPU batching, baked hardware-bilinear cel cast shadows,
+ * ground-locked pan/orbit/zoom camera controls, and the synced HiDPI 2D overlay.
+ *
+ * Modular architecture:
+ * - ./renderer-palette.js  : color palette, room tints, and default camera/visual settings
+ * - ./renderer-geometry.js : 3D math, picking, and topological navmesh/slab/outline/crease builder
+ * - ./renderer-shaders.js  : GLSL ES 3.00 shaders & WebGL2 program helpers
+ * - ./renderer-overlay.js  : HiDPI 2D canvas overlay for doors, Exolizers, and room callouts
  */
 
-import { hexToRgba, normalizeHexColor } from "./room-labels.js";
+import {
+  DEFAULT_CAMERA_SETTINGS,
+  DEFAULT_CATEGORY_COLORS,
+  DEFAULT_VISUAL_SETTINGS,
+  applyCategoryColors,
+  getCategoryColor,
+  getRoomColorHex,
+  getRoomIdleTint,
+  hexToRgb01,
+} from "./renderer-palette.js";
+import {
+  DEG_TO_RAD,
+  MAX_ZOOM,
+  MIN_ZOOM,
+  SLAB_DEPTH,
+  Z_HALF,
+  buildFallbackQuadMesh,
+  buildOrthoViewProjectionMatrix,
+  buildWorldMesh,
+  clamp,
+  computeCameraBasis,
+  computeTightCameraFit,
+  lerp,
+  projectPoint3D,
+  rayIntersectsAABB,
+  rayIntersectsMesh,
+  transformNavVertex,
+  wrapAngleDelta,
+} from "./renderer-geometry.js";
+import {
+  BACKDROP_FS,
+  BACKDROP_VS,
+  FLOOR_FS,
+  FLOOR_VS,
+  GRID_FS,
+  GRID_VS,
+  LINE_FS,
+  LINE_VS,
+  SHADOW_FS,
+  SHADOW_VS,
+  createProgram,
+} from "./renderer-shaders.js";
+import { MapOverlayRenderer } from "./renderer-overlay.js";
 
-const DEG_TO_RAD = Math.PI / 180;
-const MIN_ZOOM = 0.2;
-const MAX_ZOOM = 32;
-const Z_HALF = 2500;
+// Re-export public API so existing imports from "./renderer.js" remain stable
+export {
+  DEFAULT_CAMERA_SETTINGS,
+  DEFAULT_CATEGORY_COLORS,
+  DEFAULT_VISUAL_SETTINGS,
+  applyCategoryColors,
+  buildOrthoViewProjectionMatrix,
+  buildWorldMesh,
+  computeCameraBasis,
+  computeTightCameraFit,
+  getCategoryColor,
+  projectPoint3D,
+  wrapAngleDelta,
+};
+
 const TOP_PITCH = 90;
 const MIN_PITCH = -90;
 const GROUND_PAN_MIN_PITCH = 20;
@@ -25,1499 +77,11 @@ const ZOOM_ANCHOR_DEADZONE_PX = 32; // Absorbs human hand micro-shakes while rol
 const ZOOM_GESTURE_HOLD_MS = 450;   // Keeps the same anchor across brief pauses when scrolling in & out
 const ZOOM_HOVER_SUPPRESS_MS = 160; // Prevents 1000Hz micro-shake hover raycasts & tooltip flicker mid-scroll
 
-export const DEFAULT_CAMERA_SETTINGS = {
-  orbitSensitivity: 1.0,
-  zoomSensitivity: 1.0,
-  invertOrbitY: false,
-};
-
-export const DEFAULT_VISUAL_SETTINGS = {
-  shadows: true, // Baked overhead GPU drop shadows from upper decks onto lower floors
-};
-
-const SLAB_DEPTH = 1.45;
-const SHADOW_SIZE = 1024;
+const SHADOW_SIZE = 2048;
 const MAX_BATCH_ITEMS = 1024;
-// Slightly angled overhead sun (~24° off vertical) so overhanging decks cast unmistakable height-offset shadows
+// Slightly angled overhead sun (~24 deg off vertical) so overhanging decks cast clear architectural shadows
 const SUN_LEN = Math.hypot(0.28, 0.91, 0.31);
 const SUN_DIR = [0.28 / SUN_LEN, 0.91 / SUN_LEN, 0.31 / SUN_LEN];
-
-export const DEFAULT_CATEGORY_COLORS = {
-  // Architectural gouache / technical drafting palette on warm drafting paper
-  S: "#62a37a",       // Drafting sage-emerald
-  E: "#d89044",       // Drafting warm ochre
-  DEFAULT: "#7ea3b8", // Drafting steel-cerulean
-  // Connectors: neutral architectural drafting stone (pops cleanly off cream paper)
-  C: "#c0b9a9",
-  // Rare/unique rooms
-  O: "#c29364",       // Drafting terracotta-tan
-  B: "#c8463a",       // Technical crimson
-  D: "#998eb5",       // Muted drafting lavender
-  EXO: "#17a598",     // Crisp architectural teal-jade
-  DOOR: "#faf6ec",    // Crisp ivory diamond with technical ink outline
-};
-
-// Curated architectural gouache washes for distinct named landmark rooms
-// (used only when no custom room color or custom DEFAULT category color is set)
-const ARCH_ROOM_WASHES = [
-  "#8fb6ae", // Celadon sage-teal (e.g. Park)
-  "#789eb8", // Drafting steel-blue (e.g. Brig)
-  "#c09366", // Warm terracotta-tan (e.g. Amphi)
-  "#8c99b5", // Muted drafting indigo
-  "#a6ae84", // Dusty sage-ochre
-];
-
-const ARCH_ROOM_PRESETS = {
-  IntPark: "#8fb6ae",
-  IntParkB: "#8fb6ae",
-  IntParkC: "#8fb6ae",
-  IntCellBlockA: "#789eb8",
-  IntAmphitheatre: "#c09366",
-  IntShuttleBay: "#789eb8",
-  IntSchool: "#c09366",
-  IntHydroponics: "#8fb6ae",
-  IntCargoBay: "#a6ae84",
-  IntLivingQuarters: "#8c99b5",
-  IntIndoctrinationHall: "#c09366",
-  IntMelicaLab: "#8c99b5",
-  IntLunaroCourt: "#789eb8",
-};
-
-const CATEGORY_COLORS = {
-  S: { stroke: "#62a37a", fill: "rgba(98, 163, 122, 0.28)", badge: "#62a37a" },
-  E: { stroke: "#d89044", fill: "rgba(216, 144, 68, 0.28)", badge: "#d89044" },
-  O: { stroke: "#c29364", fill: "rgba(194, 147, 100, 0.28)", badge: "#c29364" },
-  B: { stroke: "#c8463a", fill: "rgba(200, 70, 58, 0.28)", badge: "#c8463a" },
-  C: { stroke: "#c0b9a9", fill: "rgba(192, 185, 169, 0.24)", badge: "#8c8577" },
-  L: { stroke: "#c0b9a9", fill: "rgba(192, 185, 169, 0.24)", badge: "#8c8577" },
-  Lg: { stroke: "#c0b9a9", fill: "rgba(192, 185, 169, 0.24)", badge: "#8c8577" },
-  D: { stroke: "#998eb5", fill: "rgba(153, 142, 181, 0.26)", badge: "#998eb5" },
-  DEFAULT: { stroke: "#7ea3b8", fill: "rgba(126, 163, 184, 0.24)", badge: "#7ea3b8" },
-  EXO: { stroke: "#17a598", fill: "rgba(23, 165, 152, 0.34)", badge: "#17a598" },
-  DOOR: { stroke: "#faf6ec", fill: "rgba(250, 246, 236, 0.96)", badge: "#faf6ec" },
-};
-
-const CATEGORY_TINT = {
-  S: 0.86,
-  E: 0.88,
-  O: 0.84,
-  B: 0.84,
-  D: 0.72,
-  DEFAULT: 0.78,
-  C: 0.20,
-  L: 0.20,
-  Lg: 0.20,
-};
-
-export function getCategoryColor(cat) {
-  return (CATEGORY_COLORS[cat] || CATEGORY_COLORS.DEFAULT).stroke;
-}
-
-export function applyCategoryColors(customColors = {}) {
-  const get = (k) => (customColors && normalizeHexColor(customColors[k])) || DEFAULT_CATEGORY_COLORS[k];
-  for (const key of ["S", "E", "O", "B"]) {
-    const hex = get(key);
-    CATEGORY_COLORS[key] = { stroke: hex, fill: hexToRgba(hex, 0.14), badge: hex };
-  }
-  const connHex = get("C");
-  const connStyle = { stroke: connHex, fill: hexToRgba(connHex, 0.08), badge: connHex };
-  CATEGORY_COLORS.C = connStyle;
-  CATEGORY_COLORS.L = connStyle;
-  CATEGORY_COLORS.Lg = connStyle;
-
-  const deadHex = get("D");
-  CATEGORY_COLORS.D = { stroke: deadHex, fill: hexToRgba(deadHex, 0.12), badge: deadHex };
-
-  const defHex = get("DEFAULT");
-  CATEGORY_COLORS.DEFAULT = { stroke: defHex, fill: hexToRgba(defHex, 0.10), badge: defHex };
-
-  const exoHex = get("EXO");
-  CATEGORY_COLORS.EXO = { stroke: exoHex, fill: hexToRgba(exoHex, 0.34), badge: exoHex };
-
-  const doorHex = get("DOOR");
-  CATEGORY_COLORS.DOOR = { stroke: doorHex, fill: hexToRgba(doorHex, 0.85), badge: doorHex };
-}
-
-function clamp(v, lo, hi) {
-  return v < lo ? lo : (v > hi ? hi : v);
-}
-
-function lerp(a, b, t) {
-  return a + (b - a) * t;
-}
-
-function hexToRgb01(hex) {
-  const clean = String(hex || "").replace("#", "");
-  if (clean.length !== 6) return [0.58, 0.64, 0.72];
-  const r = parseInt(clean.slice(0, 2), 16) / 255;
-  const g = parseInt(clean.slice(2, 4), 16) / 255;
-  const b = parseInt(clean.slice(4, 6), 16) / 255;
-  return Number.isFinite(r) && Number.isFinite(g) && Number.isFinite(b)
-    ? [r, g, b]
-    : [0.58, 0.64, 0.72];
-}
-
-/**
- * Orthonormal 3D camera basis for any yaw and pitch (-90..+90 deg).
- * - right: screen +X
- * - up:    screen +Y (world +Y when pitch = 0)
- * - fwd:   points from target toward the camera
- */
-export function computeCameraBasis(yawDeg, pitchDeg) {
-  const yaw = yawDeg * DEG_TO_RAD;
-  const pitch = pitchDeg * DEG_TO_RAD;
-  const cy = Math.cos(yaw);
-  const sy = Math.sin(yaw);
-  const cp = Math.cos(pitch);
-  const sp = Math.sin(pitch);
-  return {
-    rx: cy,
-    ry: 0,
-    rz: sy,
-    ux: -sy * sp,
-    uy: cp,
-    uz: cy * sp,
-    fx: sy * cp,
-    fy: sp,
-    fz: -cy * cp,
-  };
-}
-
-/**
- * Shortest signed angular delta from `fromDeg` to `toDeg` in (-180, 180].
- */
-export function wrapAngleDelta(fromDeg, toDeg) {
-  let d = ((toDeg - fromDeg) % 360 + 540) % 360 - 180;
-  if (d === -180) d = 180;
-  return d;
-}
-
-/**
- * Builds column-major WebGL 4x4 Orthographic View-Projection matrix centered on `target`.
- * `zoom` is CSS pixels per world meter. Larger dot(p - target, fwd) = closer to viewer (smaller ndcZ).
- */
-export function buildOrthoViewProjectionMatrix(target, yawDeg, pitchDeg, zoom, width, height, zHalf = Z_HALF) {
-  const b = computeCameraBasis(yawDeg, pitchDeg);
-  const tx = target[0], ty = target[1], tz = target[2];
-  const halfDepth = Math.max(Z_HALF, Number.isFinite(zHalf) ? zHalf : Z_HALF);
-
-  const sx = (2 * zoom) / Math.max(1, width);
-  const sy = (2 * zoom) / Math.max(1, height);
-  const sz = -1 / halfDepth;
-
-  const dotR = -(b.rx * tx + b.ry * ty + b.rz * tz);
-  const dotU = -(b.ux * tx + b.uy * ty + b.uz * tz);
-  const dotF = -(b.fx * tx + b.fy * ty + b.fz * tz);
-
-  const mvp = new Float32Array(16);
-  mvp[0] = sx * b.rx;
-  mvp[1] = sy * b.ux;
-  mvp[2] = sz * b.fx;
-  mvp[3] = 0;
-
-  mvp[4] = sx * b.ry;
-  mvp[5] = sy * b.uy;
-  mvp[6] = sz * b.fy;
-  mvp[7] = 0;
-
-  mvp[8] = sx * b.rz;
-  mvp[9] = sy * b.uz;
-  mvp[10] = sz * b.fz;
-  mvp[11] = 0;
-
-  mvp[12] = sx * dotR;
-  mvp[13] = sy * dotU;
-  mvp[14] = sz * dotF;
-  mvp[15] = 1;
-
-  return {
-    mvp,
-    basis: b,
-    viewDir: [b.fx, b.fy, b.fz],
-    target: [tx, ty, tz],
-    zoom,
-    zHalf: halfDepth,
-  };
-}
-
-/**
- * Computes tight camera-space orthographic framing for a set of per-room 3D bounding boxes
- * while avoiding overlap with an optional top-left HUD obstacle rect (e.g. #breakdownHud).
- * Pure function exported for direct unit testing.
- */
-export function computeTightCameraFit(roomBoxes3D, basis, width, height, hudRect = null) {
-  if (!roomBoxes3D || roomBoxes3D.length === 0 || width <= 0 || height <= 0) return null;
-
-  const b = basis;
-  let minR = Infinity, maxR = -Infinity;
-  let minU = Infinity, maxU = -Infinity;
-  let minF = Infinity, maxF = -Infinity;
-  const projRooms = [];
-
-  for (let i = 0; i < roomBoxes3D.length; i++) {
-    const box = roomBoxes3D[i];
-    let rMin = Infinity, rMax = -Infinity;
-    let uMin = Infinity, uMax = -Infinity;
-    const xs = [box[0], box[3]];
-    const ys = [box[1], box[4]];
-    const zs = [box[2], box[5]];
-    for (let xi = 0; xi < 2; xi++) {
-      const x = xs[xi];
-      for (let yi = 0; yi < 2; yi++) {
-        const y = ys[yi];
-        for (let zi = 0; zi < 2; zi++) {
-          const z = zs[zi];
-          const r = x * b.rx + y * b.ry + z * b.rz;
-          const u = x * b.ux + y * b.uy + z * b.uz;
-          const f = x * b.fx + y * b.fy + z * b.fz;
-          if (r < rMin) rMin = r;
-          if (r > rMax) rMax = r;
-          if (u < uMin) uMin = u;
-          if (u > uMax) uMax = u;
-          if (f < minF) minF = f;
-          if (f > maxF) maxF = f;
-        }
-      }
-    }
-    if (rMin < minR) minR = rMin;
-    if (rMax > maxR) maxR = rMax;
-    if (uMin < minU) minU = uMin;
-    if (uMax > maxU) maxU = uMax;
-    projRooms.push({ rMin, rMax, uMin, uMax });
-  }
-
-  if (!Number.isFinite(minR)) return null;
-
-  const spanR = Math.max(20, maxR - minR);
-  const spanU = Math.max(20, maxU - minU);
-  const midR = (minR + maxR) * 0.5;
-  const midU = (minU + maxU) * 0.5;
-  const midF = (minF + maxF) * 0.5;
-
-  const padX = Math.min(52, Math.max(28, width * 0.04));
-  const padTop = Math.min(52, Math.max(28, height * 0.05));
-  const padBottom = Math.min(64, Math.max(36, height * 0.07));
-  const fullLeft = padX;
-  const fullRight = Math.max(fullLeft + 120, width - padX);
-  const fullTop = padTop;
-  const fullBottom = Math.max(fullTop + 120, height - padBottom);
-
-  const fitBox = (left, top, right, bottom) => {
-    const bw = Math.max(120, right - left);
-    const bh = Math.max(120, bottom - top);
-    const zoom = clamp(Math.min(bw / spanR, bh / spanU), MIN_ZOOM, 12);
-    return { zoom, cx: (left + right) * 0.5, cy: (top + bottom) * 0.5 };
-  };
-
-  const centered = fitBox(fullLeft, fullTop, fullRight, fullBottom);
-
-  let best = centered;
-  if (hudRect && hudRect.right > hudRect.left && hudRect.bottom > hudRect.top) {
-    const hLeft = Math.max(0, hudRect.left - 12);
-    const hTop = Math.max(0, hudRect.top - 12);
-    const hRight = hudRect.right + 18;
-    const hBottom = hudRect.bottom + 18;
-
-    const overlapsHud = (cand) => {
-      for (let i = 0; i < projRooms.length; i++) {
-        const rm = projRooms[i];
-        const sx0 = cand.cx + (rm.rMin - midR) * cand.zoom;
-        const sx1 = cand.cx + (rm.rMax - midR) * cand.zoom;
-        const sy0 = cand.cy - (rm.uMax - midU) * cand.zoom;
-        const sy1 = cand.cy - (rm.uMin - midU) * cand.zoom;
-        if (sx1 > hLeft && sx0 < hRight && sy1 > hTop && sy0 < hBottom) return true;
-      }
-      return false;
-    };
-
-    if (overlapsHud(centered)) {
-      const candidates = [];
-
-      // 1. Minimal horizontal nudge right at full centered zoom (if right-side slack exists)
-      let reqShiftX = 0;
-      let reqShiftY = 0;
-      for (let i = 0; i < projRooms.length; i++) {
-        const rm = projRooms[i];
-        const sx0 = centered.cx + (rm.rMin - midR) * centered.zoom;
-        const sx1 = centered.cx + (rm.rMax - midR) * centered.zoom;
-        const sy0 = centered.cy - (rm.uMax - midU) * centered.zoom;
-        const sy1 = centered.cy - (rm.uMin - midU) * centered.zoom;
-        if (sx1 > hLeft && sx0 < hRight && sy1 > hTop && sy0 < hBottom) {
-          reqShiftX = Math.max(reqShiftX, hRight - sx0);
-          reqShiftY = Math.max(reqShiftY, hBottom - sy0);
-        }
-      }
-      const slackRight = fullRight - (centered.cx + (maxR - midR) * centered.zoom);
-      if (reqShiftX > 0 && reqShiftX <= slackRight) {
-        const nudgedR = { zoom: centered.zoom, cx: centered.cx + reqShiftX, cy: centered.cy };
-        if (!overlapsHud(nudgedR)) candidates.push(nudgedR);
-      }
-      const slackBottom = fullBottom - (centered.cy - (minU - midU) * centered.zoom);
-      if (reqShiftY > 0 && reqShiftY <= slackBottom) {
-        const nudgedD = { zoom: centered.zoom, cx: centered.cx, cy: centered.cy + reqShiftY };
-        if (!overlapsHud(nudgedD)) candidates.push(nudgedD);
-      }
-
-      // 2. Fit cleanly in safe box to the right of HUD (wide screens)
-      if (fullRight - hRight >= 180) {
-        candidates.push(fitBox(hRight, fullTop, fullRight, fullBottom));
-      }
-      // 3. Fit cleanly in safe box below HUD (narrow / portrait screens)
-      if (fullBottom - hBottom >= 180) {
-        candidates.push(fitBox(fullLeft, hBottom, fullRight, fullBottom));
-      }
-
-      if (candidates.length > 0) {
-        // Prefer largest zoom; break ties by smallest displacement from screen center
-        const scx = width * 0.5;
-        const scy = height * 0.5;
-        candidates.sort((a, c) => {
-          if (Math.abs(c.zoom - a.zoom) > 1e-4) return c.zoom - a.zoom;
-          return Math.hypot(a.cx - scx, a.cy - scy) - Math.hypot(c.cx - scx, c.cy - scy);
-        });
-        best = candidates[0];
-      }
-    }
-  }
-
-  const desiredR = midR - (best.cx - width * 0.5) / best.zoom;
-  const desiredU = midU + (best.cy - height * 0.5) / best.zoom;
-  return {
-    tx: desiredR * b.rx + desiredU * b.ux + midF * b.fx,
-    ty: desiredR * b.ry + desiredU * b.uy + midF * b.fy,
-    tz: desiredR * b.rz + desiredU * b.uz + midF * b.fz,
-    zoom: best.zoom,
-  };
-}
-
-/**
- * Projects a 3D world point through a column-major WebGL MVP matrix into CSS screen pixels.
- * Returns [sx, sy, clipW, ndcZ]. `clipW <= 0` means behind camera.
- */
-export function projectPoint3D(x, y, z, mvp, width, height) {
-  const cx = mvp[0] * x + mvp[4] * y + mvp[8] * z + mvp[12];
-  const cy = mvp[1] * x + mvp[5] * y + mvp[9] * z + mvp[13];
-  const cz = mvp[2] * x + mvp[6] * y + mvp[10] * z + mvp[14];
-  const cw = mvp[3] * x + mvp[7] * y + mvp[11] * z + mvp[15];
-  if (cw <= 1e-4) return [NaN, NaN, cw, 2];
-  const invW = 1 / cw;
-  const ndcX = cx * invW;
-  const ndcY = cy * invW;
-  const ndcZ = cz * invW;
-  return [
-    (ndcX * 0.5 + 0.5) * width,
-    (0.5 - ndcY * 0.5) * height,
-    cw,
-    ndcZ,
-  ];
-}
-
-function transformNavVertex(lx, ly, lz, m) {
-  return [
-    lx * m[0] + ly * m[4] + lz * m[8] + m[12],
-    lx * m[1] + ly * m[5] + lz * m[9] + m[13],
-    lx * m[2] + ly * m[6] + lz * m[10] + m[14],
-  ];
-}
-
-function polygonAreaXZ(loop, wx, wz) {
-  let area = 0;
-  const n = loop.length;
-  for (let i = 0; i < n; i++) {
-    const a = loop[i];
-    const b = loop[(i + 1) % n];
-    area += wx[a] * wz[b] - wx[b] * wz[a];
-  }
-  return Math.abs(area) * 0.5;
-}
-
-function simplifyLoop(loop, wx, wy, wz, minDistSq) {
-  if (loop.length <= 4) return loop;
-  const out = [loop[0]];
-  let prev = loop[0];
-  for (let i = 1; i < loop.length - 1; i++) {
-    const cur = loop[i];
-    const dx = wx[cur] - wx[prev];
-    const dy = wy[cur] - wy[prev];
-    const dz = wz[cur] - wz[prev];
-    if (dx * dx + dy * dy + dz * dz >= minDistSq) {
-      out.push(cur);
-      prev = cur;
-    }
-  }
-  out.push(loop[loop.length - 1]);
-  return out.length >= 3 ? out : loop;
-}
-
-function buildLineVertices(loops, wx, wy, wz) {
-  let segCount = 0;
-  for (let i = 0; i < loops.length; i++) {
-    const n = loops[i].length;
-    if (n >= 2) segCount += n - 1;
-  }
-  const out = new Float32Array(segCount * 6);
-  let ptr = 0;
-  for (let i = 0; i < loops.length; i++) {
-    const loop = loops[i];
-    const n = loop.length;
-    if (n < 2) continue;
-    for (let k = 0; k < n - 1; k++) {
-      const a = loop[k];
-      const b = loop[k + 1];
-      out[ptr++] = wx[a];
-      out[ptr++] = wy[a];
-      out[ptr++] = wz[a];
-      out[ptr++] = wx[b];
-      out[ptr++] = wy[b];
-      out[ptr++] = wz[b];
-    }
-  }
-  return out;
-}
-
-/**
- * Extrudes true topological open boundary edges (count === 1 across the kept triangles)
- * downward by `depth` meters with mathematically guaranteed outward-facing normals.
- * Encodes `bottomFrac` (0 at top, 1 at bottom) in `normal.y` for smooth slab AO in shader,
- * and also emits the matching bottom rim line segments for crisp dark underside separation.
- */
-function buildTopologicalSlabGeometry(triIndices, wx, wy, wz, depth = SLAB_DEPTH, triCentroidsXZ = null) {
-  const edgeMap = new Map();
-  const addEdge = (u, v, ox, oz) => {
-    const a = u < v ? u : v;
-    const b = u < v ? v : u;
-    const key = a * 1048576 + b;
-    const cur = edgeMap.get(key);
-    if (!cur) {
-      edgeMap.set(key, { u, v, ox, oz, count: 1 });
-    } else {
-      cur.count++;
-    }
-  };
-
-  for (let i = 0, ti = 0; i < triIndices.length; i += 3, ti += 2) {
-    const a = triIndices[i], b = triIndices[i + 1], c = triIndices[i + 2];
-    const area2 = Math.abs(
-      (wx[b] - wx[a]) * (wz[c] - wz[a]) - (wz[b] - wz[a]) * (wx[c] - wx[a])
-    );
-    if (area2 > 1e-4 || !triCentroidsXZ) {
-      addEdge(a, b, wx[c], wz[c]);
-      addEdge(b, c, wx[a], wz[a]);
-      addEdge(c, a, wx[b], wz[b]);
-    } else {
-      // Collinear fan triangle: use parent polygon centroid so outward slab normal never flips
-      const cx = triCentroidsXZ[ti];
-      const cz = triCentroidsXZ[ti + 1];
-      addEdge(a, b, cx, cz);
-      addEdge(b, c, cx, cz);
-      addEdge(c, a, cx, cz);
-    }
-  }
-
-  let segCount = 0;
-  for (const e of edgeMap.values()) {
-    if (e.count === 1) segCount++;
-  }
-  if (segCount === 0) {
-    return { slabVerts: new Float32Array(0), rimLines: new Float32Array(0) };
-  }
-
-  const out = new Float32Array(segCount * 36);
-  const rim = new Float32Array(segCount * 6);
-  let ptr = 0;
-  let rPtr = 0;
-  for (const e of edgeMap.values()) {
-    if (e.count !== 1) continue;
-    const x0 = wx[e.u], y0 = wy[e.u], z0 = wz[e.u];
-    const x1 = wx[e.v], y1 = wy[e.v], z1 = wz[e.v];
-    const ex = x1 - x0;
-    const ez = z1 - z0;
-    const len = Math.hypot(ex, ez);
-    if (len < 0.04) continue;
-
-    let nx = ez / len;
-    let nz = -ex / len;
-    // Flip normal if it points toward the interior reference point (opposite vertex or polygon centroid)
-    const ix = e.ox - (x0 + x1) * 0.5;
-    const iz = e.oz - (z0 + z1) * 0.5;
-    if (nx * ix + nz * iz > 0) {
-      nx = -nx;
-      nz = -nz;
-    }
-
-    const y0b = y0 - depth;
-    const y1b = y1 - depth;
-
-    // Tri 1: top0, top1, bot1 (normal.y stores bottomFrac: 0 = top, 1 = bottom)
-    out[ptr++] = x0; out[ptr++] = y0;  out[ptr++] = z0;  out[ptr++] = nx; out[ptr++] = 0; out[ptr++] = nz;
-    out[ptr++] = x1; out[ptr++] = y1;  out[ptr++] = z1;  out[ptr++] = nx; out[ptr++] = 0; out[ptr++] = nz;
-    out[ptr++] = x1; out[ptr++] = y1b; out[ptr++] = z1;  out[ptr++] = nx; out[ptr++] = 1; out[ptr++] = nz;
-    // Tri 2: top0, bot1, bot0
-    out[ptr++] = x0; out[ptr++] = y0;  out[ptr++] = z0;  out[ptr++] = nx; out[ptr++] = 0; out[ptr++] = nz;
-    out[ptr++] = x1; out[ptr++] = y1b; out[ptr++] = z1;  out[ptr++] = nx; out[ptr++] = 1; out[ptr++] = nz;
-    out[ptr++] = x0; out[ptr++] = y0b; out[ptr++] = z0;  out[ptr++] = nx; out[ptr++] = 1; out[ptr++] = nz;
-
-    // Underside bottom rim edge for crisp dark separation over lower floors
-    rim[rPtr++] = x0; rim[rPtr++] = y0b; rim[rPtr++] = z0;
-    rim[rPtr++] = x1; rim[rPtr++] = y1b; rim[rPtr++] = z1;
-  }
-
-  return {
-    slabVerts: ptr === out.length ? out : out.subarray(0, ptr),
-    rimLines: rPtr === rim.length ? rim : rim.subarray(0, rPtr),
-  };
-}
-
-/**
- * Builds world-space 3D triangle meshes (clean vs raw), crisp 3D border lines,
- * exact topological floor slab skirts, 3D AABB, and compact picking arrays for a tile navmesh.
- *
- * "Clean" removes small disconnected prop/crate floor islands (< min(8 m², 25% of largest island))
- * and tiny border/cutout loops (< 8 m²) without altering any shader or color behavior.
- */
-export function buildWorldMesh(nav, xform3d, mode = "both") {
-  const wantClean = mode !== "raw";
-  const wantRaw = mode !== "clean";
-  const v = nav.v || [];
-  const nv = Math.floor(v.length / 2);
-  const vy = nav.vy;
-  const hasVy = Array.isArray(vy) && vy.length === nv;
-
-  const wx = new Float32Array(nv);
-  const wy = new Float32Array(nv);
-  const wz = new Float32Array(nv);
-
-  let sumX = 0, sumY = 0, sumZ = 0;
-  let minX = Infinity, minY = Infinity, minZ = Infinity;
-  let maxX = -Infinity, maxY = -Infinity, maxZ = -Infinity;
-
-  for (let i = 0; i < nv; i++) {
-    const lx = v[i * 2];
-    const lz = v[i * 2 + 1];
-    const ly = hasVy ? vy[i] : 0;
-    const p = transformNavVertex(lx, ly, lz, xform3d);
-    const x = p[0], y = p[1], z = p[2];
-    wx[i] = x;
-    wy[i] = y;
-    wz[i] = z;
-    sumX += x;
-    sumY += y;
-    sumZ += z;
-    if (x < minX) minX = x;
-    if (x > maxX) maxX = x;
-    if (y < minY) minY = y;
-    if (y > maxY) maxY = y;
-    if (z < minZ) minZ = z;
-    if (z > maxZ) maxZ = z;
-  }
-
-  // Supports both zero-copy raw packed format (flat `t` + optional `px`) and expanded `p`
-  const hasLegacyP = Array.isArray(nav.p);
-  const flatTris = !hasLegacyP && Array.isArray(nav.t) ? nav.t : null;
-  const flatTriEnd = flatTris ? flatTris.length - (flatTris.length % 3) : 0;
-  const polys = hasLegacyP ? nav.p : (Array.isArray(nav.px) ? nav.px : []);
-
-  let triCount = flatTriEnd / 3;
-  let ufParent = null;
-  let ufFind = null;
-  let compArea = null;
-  let cleanIslandThresh = 0;
-
-  if (wantClean) {
-    // Union-Find connected floor islands so Clean mode cleanly culls tiny prop/crate/railing scraps
-    ufParent = new Int32Array(nv);
-    for (let i = 0; i < nv; i++) ufParent[i] = i;
-    ufFind = (x) => {
-      while (ufParent[x] !== x) {
-        ufParent[x] = ufParent[ufParent[x]];
-        x = ufParent[x];
-      }
-      return x;
-    };
-    const ufUnion = (a, b) => {
-      const ra = ufFind(a);
-      const rb = ufFind(b);
-      if (ra !== rb) ufParent[ra] = rb;
-    };
-
-    if (flatTris) {
-      for (let i = 0; i < flatTriEnd; i += 3) {
-        const i0 = flatTris[i];
-        ufUnion(i0, flatTris[i + 1]);
-        ufUnion(i0, flatTris[i + 2]);
-      }
-    }
-    for (let i = 0; i < polys.length; i++) {
-      const poly = polys[i];
-      const len = poly.length;
-      if (len < 3) continue;
-      triCount += len - 2;
-      const p0 = poly[0];
-      for (let k = 1; k < len; k++) ufUnion(p0, poly[k]);
-    }
-
-    compArea = new Map();
-    if (flatTris) {
-      for (let i = 0; i < flatTriEnd; i += 3) {
-        const i0 = flatTris[i], i1 = flatTris[i + 1], i2 = flatTris[i + 2];
-        const root = ufFind(i0);
-        const x0 = wx[i0], z0 = wz[i0];
-        const area = Math.abs((wx[i1] - x0) * (wz[i2] - z0) - (wx[i2] - x0) * (wz[i1] - z0)) * 0.5;
-        compArea.set(root, (compArea.get(root) || 0) + area);
-      }
-    }
-    for (let i = 0; i < polys.length; i++) {
-      const poly = polys[i];
-      if (poly.length < 3) continue;
-      const i0 = poly[0];
-      const root = ufFind(i0);
-      const x0 = wx[i0], z0 = wz[i0];
-      let polyArea = 0;
-      for (let k = 1; k + 1 < poly.length; k++) {
-        const i1 = poly[k], i2 = poly[k + 1];
-        polyArea += Math.abs((wx[i1] - x0) * (wz[i2] - z0) - (wx[i2] - x0) * (wz[i1] - z0)) * 0.5;
-      }
-      compArea.set(root, (compArea.get(root) || 0) + polyArea);
-    }
-
-    let maxCompArea = 0;
-    for (const a of compArea.values()) {
-      if (a > maxCompArea) maxCompArea = a;
-    }
-    cleanIslandThresh = Math.min(8.0, maxCompArea * 0.25);
-  } else {
-    for (let i = 0; i < polys.length; i++) {
-      const len = polys[i].length;
-      if (len >= 3) triCount += len - 2;
-    }
-  }
-
-  // If clean-only mode would cull every single triangle, keep all triangles (matches "both" fallback)
-  let cleanKeptCount = 0;
-  if (wantClean && !wantRaw && triCount > 0) {
-    if (flatTris) {
-      for (let i = 0; i < flatTriEnd; i += 3) {
-        if ((compArea.get(ufFind(flatTris[i])) || 0) >= cleanIslandThresh) cleanKeptCount++;
-      }
-    }
-    for (let i = 0; i < polys.length; i++) {
-      const poly = polys[i];
-      if (poly.length >= 3 && (compArea.get(ufFind(poly[0])) || 0) >= cleanIslandThresh) {
-        cleanKeptCount += poly.length - 2;
-      }
-    }
-  }
-  const cleanKeepAll = wantClean && !wantRaw && cleanKeptCount === 0;
-
-  const rawTriVerts = wantRaw ? new Float32Array(triCount * 18) : null;
-  const rawTriIdx = wantRaw ? new Int32Array(triCount * 3) : null;
-  const rawTriCentroidsXZ = wantRaw ? new Float32Array(triCount * 2) : null;
-  const pickTris = wantRaw ? new Float32Array(triCount * 9) : null;
-
-  const cleanAllocCount = (wantClean && !wantRaw) ? (cleanKeepAll ? triCount : cleanKeptCount) : 0;
-  const cleanTriVertsBuf = (wantClean && !wantRaw) ? new Float32Array(cleanAllocCount * 18) : null;
-  const cleanTriIdxBuf = (wantClean && !wantRaw) ? new Int32Array(cleanAllocCount * 3) : null;
-  const cleanTriCentroidsBuf = (wantClean && !wantRaw) ? new Float32Array(cleanAllocCount * 2) : null;
-  const cleanPickBuf = (wantClean && !wantRaw) ? new Float32Array(cleanAllocCount * 9) : null;
-
-  const cleanTriList = (wantClean && wantRaw) ? [] : null;
-  const cleanTriIdxList = (wantClean && wantRaw) ? [] : null;
-  const cleanTriCentroidList = (wantClean && wantRaw) ? [] : null;
-  const cleanPickList = (wantClean && wantRaw) ? [] : null;
-
-  let vPtr = 0, iPtr = 0, cPtr = 0, pPtr = 0;
-  let cvPtr = 0, ciPtr = 0, ccPtr = 0, cpPtr = 0;
-
-  const emitTri = (i0, i1, i2, polyCx, polyCz, keepInClean) => {
-    if (!wantRaw && !keepInClean) return;
-    const x0 = wx[i0], y0 = wy[i0], z0 = wz[i0];
-    const x1 = wx[i1], y1 = wy[i1], z1 = wz[i1];
-    const x2 = wx[i2], y2 = wy[i2], z2 = wz[i2];
-
-    const e1x = x1 - x0, e1y = y1 - y0, e1z = z1 - z0;
-    const e2x = x2 - x0, e2y = y2 - y0, e2z = z2 - z0;
-    let nx = e1y * e2z - e1z * e2y;
-    let ny = e1z * e2x - e1x * e2z;
-    let nz = e1x * e2y - e1y * e2x;
-    const len = Math.hypot(nx, ny, nz);
-    if (len > 1e-6) {
-      const inv = (ny < 0 ? -1 : 1) / len;
-      nx *= inv; ny *= inv; nz *= inv;
-    } else {
-      nx = 0; ny = 1; nz = 0;
-    }
-
-    if (wantRaw) {
-      rawTriVerts[vPtr++] = x0; rawTriVerts[vPtr++] = y0; rawTriVerts[vPtr++] = z0;
-      rawTriVerts[vPtr++] = nx; rawTriVerts[vPtr++] = ny; rawTriVerts[vPtr++] = nz;
-      rawTriVerts[vPtr++] = x1; rawTriVerts[vPtr++] = y1; rawTriVerts[vPtr++] = z1;
-      rawTriVerts[vPtr++] = nx; rawTriVerts[vPtr++] = ny; rawTriVerts[vPtr++] = nz;
-      rawTriVerts[vPtr++] = x2; rawTriVerts[vPtr++] = y2; rawTriVerts[vPtr++] = z2;
-      rawTriVerts[vPtr++] = nx; rawTriVerts[vPtr++] = ny; rawTriVerts[vPtr++] = nz;
-      rawTriIdx[iPtr++] = i0; rawTriIdx[iPtr++] = i1; rawTriIdx[iPtr++] = i2;
-      rawTriCentroidsXZ[cPtr++] = polyCx; rawTriCentroidsXZ[cPtr++] = polyCz;
-      pickTris[pPtr++] = x0; pickTris[pPtr++] = y0; pickTris[pPtr++] = z0;
-      pickTris[pPtr++] = x1; pickTris[pPtr++] = y1; pickTris[pPtr++] = z1;
-      pickTris[pPtr++] = x2; pickTris[pPtr++] = y2; pickTris[pPtr++] = z2;
-    }
-
-    if (wantClean && keepInClean) {
-      if (cleanTriVertsBuf) {
-        cleanTriVertsBuf[cvPtr++] = x0; cleanTriVertsBuf[cvPtr++] = y0; cleanTriVertsBuf[cvPtr++] = z0;
-        cleanTriVertsBuf[cvPtr++] = nx; cleanTriVertsBuf[cvPtr++] = ny; cleanTriVertsBuf[cvPtr++] = nz;
-        cleanTriVertsBuf[cvPtr++] = x1; cleanTriVertsBuf[cvPtr++] = y1; cleanTriVertsBuf[cvPtr++] = z1;
-        cleanTriVertsBuf[cvPtr++] = nx; cleanTriVertsBuf[cvPtr++] = ny; cleanTriVertsBuf[cvPtr++] = nz;
-        cleanTriVertsBuf[cvPtr++] = x2; cleanTriVertsBuf[cvPtr++] = y2; cleanTriVertsBuf[cvPtr++] = z2;
-        cleanTriVertsBuf[cvPtr++] = nx; cleanTriVertsBuf[cvPtr++] = ny; cleanTriVertsBuf[cvPtr++] = nz;
-        cleanTriIdxBuf[ciPtr++] = i0; cleanTriIdxBuf[ciPtr++] = i1; cleanTriIdxBuf[ciPtr++] = i2;
-        cleanTriCentroidsBuf[ccPtr++] = polyCx; cleanTriCentroidsBuf[ccPtr++] = polyCz;
-        cleanPickBuf[cpPtr++] = x0; cleanPickBuf[cpPtr++] = y0; cleanPickBuf[cpPtr++] = z0;
-        cleanPickBuf[cpPtr++] = x1; cleanPickBuf[cpPtr++] = y1; cleanPickBuf[cpPtr++] = z1;
-        cleanPickBuf[cpPtr++] = x2; cleanPickBuf[cpPtr++] = y2; cleanPickBuf[cpPtr++] = z2;
-      } else {
-        cleanTriList.push(
-          x0, y0, z0, nx, ny, nz,
-          x1, y1, z1, nx, ny, nz,
-          x2, y2, z2, nx, ny, nz
-        );
-        cleanTriIdxList.push(i0, i1, i2);
-        cleanTriCentroidList.push(polyCx, polyCz);
-        cleanPickList.push(x0, y0, z0, x1, y1, z1, x2, y2, z2);
-      }
-    }
-  };
-
-  if (flatTris) {
-    for (let i = 0; i < flatTriEnd; i += 3) {
-      const i0 = flatTris[i], i1 = flatTris[i + 1], i2 = flatTris[i + 2];
-      const keepInClean = wantClean && (cleanKeepAll || (compArea.get(ufFind(i0)) || 0) >= cleanIslandThresh);
-      if (!wantRaw && !keepInClean) continue;
-      const polyCx = (wx[i0] + wx[i1] + wx[i2]) / 3;
-      const polyCz = (wz[i0] + wz[i1] + wz[i2]) / 3;
-      emitTri(i0, i1, i2, polyCx, polyCz, keepInClean);
-    }
-  }
-
-  for (let i = 0; i < polys.length; i++) {
-    const poly = polys[i];
-    if (poly.length < 3) continue;
-    const i0 = poly[0];
-    const keepInClean = wantClean && (cleanKeepAll || (compArea.get(ufFind(i0)) || 0) >= cleanIslandThresh);
-    if (!wantRaw && !keepInClean) continue;
-    let polySumX = 0, polySumZ = 0;
-    for (let m = 0; m < poly.length; m++) {
-      polySumX += wx[poly[m]];
-      polySumZ += wz[poly[m]];
-    }
-    const polyCx = polySumX / poly.length;
-    const polyCz = polySumZ / poly.length;
-
-    for (let k = 1; k + 1 < poly.length; k++) {
-      emitTri(i0, poly[k], poly[k + 1], polyCx, polyCz, keepInClean);
-    }
-  }
-
-  const rawBordersSrc = nav.b || [];
-  let cleanRes = null;
-  let rawRes = null;
-  let cleanPickTris = null;
-  let cleanTriCount = 0;
-  let cleanSlab = null;
-  let hasCleanDiff = false;
-
-  if (wantClean) {
-    let cleanTriVerts, cleanTriIdx, cleanTriCentroidsXZ;
-    if (cleanTriVertsBuf) {
-      cleanTriVerts = cleanTriVertsBuf;
-      cleanTriIdx = cleanTriIdxBuf;
-      cleanTriCentroidsXZ = cleanTriCentroidsBuf;
-      cleanPickTris = cleanPickBuf;
-      cleanTriCount = cleanAllocCount;
-    } else {
-      hasCleanDiff = cleanTriList.length > 0 && cleanTriList.length < rawTriVerts.length;
-      cleanTriVerts = hasCleanDiff ? new Float32Array(cleanTriList) : rawTriVerts;
-      cleanTriIdx = hasCleanDiff ? cleanTriIdxList : rawTriIdx;
-      cleanTriCentroidsXZ = hasCleanDiff ? cleanTriCentroidList : rawTriCentroidsXZ;
-      cleanPickTris = hasCleanDiff ? new Float32Array(cleanPickList) : pickTris;
-      cleanTriCount = hasCleanDiff ? cleanPickList.length / 9 : triCount;
-    }
-
-    const cleanBordersSrc = [];
-    for (let i = 0; i < rawBordersSrc.length; i++) {
-      const loop = rawBordersSrc[i];
-      if (loop.length < 2) continue;
-      const rootArea = compArea.size > 0 ? (compArea.get(ufFind(loop[0])) || 0) : Infinity;
-      if (rootArea < cleanIslandThresh) continue;
-      const isClosed = loop.length >= 4 && loop[0] === loop[loop.length - 1];
-      if (isClosed && polygonAreaXZ(loop, wx, wz) < cleanIslandThresh) continue;
-      cleanBordersSrc.push(simplifyLoop(loop, wx, wy, wz, 0.45 * 0.45));
-    }
-    const effectiveClean = cleanBordersSrc.length > 0 ? cleanBordersSrc : rawBordersSrc;
-
-    cleanSlab = buildTopologicalSlabGeometry(cleanTriIdx, wx, wy, wz, SLAB_DEPTH, cleanTriCentroidsXZ);
-    cleanRes = {
-      triVerts: cleanTriVerts,
-      triVertCount: cleanTriVerts.length / 6,
-      slabVerts: cleanSlab.slabVerts,
-      slabVertCount: cleanSlab.slabVerts.length / 6,
-      rimLines: cleanSlab.rimLines,
-      lines: buildLineVertices(effectiveClean, wx, wy, wz),
-    };
-  }
-
-  if (wantRaw) {
-    const rawSlab = (wantClean && !hasCleanDiff && cleanSlab)
-      ? cleanSlab
-      : buildTopologicalSlabGeometry(rawTriIdx, wx, wy, wz, SLAB_DEPTH, rawTriCentroidsXZ);
-    rawRes = {
-      triVerts: rawTriVerts,
-      triVertCount: triCount * 3,
-      slabVerts: rawSlab.slabVerts,
-      slabVertCount: rawSlab.slabVerts.length / 6,
-      rimLines: rawSlab.rimLines,
-      lines: buildLineVertices(rawBordersSrc, wx, wy, wz),
-    };
-  }
-
-  return {
-    clean: cleanRes,
-    raw: rawRes,
-    pickTris,
-    triCount: wantRaw ? triCount : 0,
-    cleanPickTris,
-    cleanTriCount,
-    meanCenter: nv > 0 ? [sumX / nv, sumY / nv, sumZ / nv] : [0, 0, 0],
-    meanY: nv > 0 ? sumY / nv : 0,
-    bounds3d: nv > 0 ? [minX, minY, minZ, maxX, maxY, maxZ] : null,
-  };
-}
-
-function buildFallbackQuadMesh(rectXZ, y) {
-  if (!rectXZ || rectXZ.length < 3) return null;
-  let minX = Infinity, maxX = -Infinity, minZ = Infinity, maxZ = -Infinity;
-  for (const [x, z] of rectXZ) {
-    if (x < minX) minX = x;
-    if (x > maxX) maxX = x;
-    if (z < minZ) minZ = z;
-    if (z > maxZ) maxZ = z;
-  }
-  const triCount = rectXZ.length - 2;
-  const triVerts = new Float32Array(triCount * 18);
-  const pickTris = new Float32Array(triCount * 9);
-  const p0 = rectXZ[0];
-  let vPtr = 0, pPtr = 0;
-  for (let k = 1; k + 1 < rectXZ.length; k++) {
-    const p1 = rectXZ[k];
-    const p2 = rectXZ[k + 1];
-    triVerts[vPtr++] = p0[0]; triVerts[vPtr++] = y; triVerts[vPtr++] = p0[1];
-    triVerts[vPtr++] = 0; triVerts[vPtr++] = 1; triVerts[vPtr++] = 0;
-    triVerts[vPtr++] = p1[0]; triVerts[vPtr++] = y; triVerts[vPtr++] = p1[1];
-    triVerts[vPtr++] = 0; triVerts[vPtr++] = 1; triVerts[vPtr++] = 0;
-    triVerts[vPtr++] = p2[0]; triVerts[vPtr++] = y; triVerts[vPtr++] = p2[1];
-    triVerts[vPtr++] = 0; triVerts[vPtr++] = 1; triVerts[vPtr++] = 0;
-
-    pickTris[pPtr++] = p0[0]; pickTris[pPtr++] = y; pickTris[pPtr++] = p0[1];
-    pickTris[pPtr++] = p1[0]; pickTris[pPtr++] = y; pickTris[pPtr++] = p1[1];
-    pickTris[pPtr++] = p2[0]; pickTris[pPtr++] = y; pickTris[pPtr++] = p2[1];
-  }
-  const lines = new Float32Array(rectXZ.length * 6);
-  let lPtr = 0;
-  for (let i = 0; i < rectXZ.length; i++) {
-    const a = rectXZ[i];
-    const b = rectXZ[(i + 1) % rectXZ.length];
-    lines[lPtr++] = a[0]; lines[lPtr++] = y; lines[lPtr++] = a[1];
-    lines[lPtr++] = b[0]; lines[lPtr++] = y; lines[lPtr++] = b[1];
-  }
-  const shared = {
-    triVerts,
-    triVertCount: triCount * 3,
-    slabVerts: new Float32Array(0),
-    slabVertCount: 0,
-    rimLines: new Float32Array(0),
-    lines,
-  };
-  return {
-    clean: shared,
-    raw: shared,
-    pickTris,
-    triCount,
-    cleanPickTris: pickTris,
-    cleanTriCount: triCount,
-    meanCenter: [(minX + maxX) * 0.5, y, (minZ + maxZ) * 0.5],
-    meanY: y,
-    bounds3d: [minX, y - 0.5, minZ, maxX, y + 0.5, maxZ],
-    isFallback: true,
-  };
-}
-
-/**
- * Fast slab test for ray vs 3D AABB [minX, minY, minZ, maxX, maxY, maxZ].
- * Returns entry distance t >= 0 or Infinity on miss.
- */
-function rayIntersectsAABB(ox, oy, oz, dx, dy, dz, b) {
-  let tmin = -Infinity;
-  let tmax = Infinity;
-
-  if (Math.abs(dx) > 1e-8) {
-    const inv = 1 / dx;
-    let t1 = (b[0] - ox) * inv;
-    let t2 = (b[3] - ox) * inv;
-    if (t1 > t2) { const tmp = t1; t1 = t2; t2 = tmp; }
-    if (t1 > tmin) tmin = t1;
-    if (t2 < tmax) tmax = t2;
-  } else if (ox < b[0] || ox > b[3]) {
-    return Infinity;
-  }
-
-  if (Math.abs(dy) > 1e-8) {
-    const inv = 1 / dy;
-    let t1 = (b[1] - oy) * inv;
-    let t2 = (b[4] - oy) * inv;
-    if (t1 > t2) { const tmp = t1; t1 = t2; t2 = tmp; }
-    if (t1 > tmin) tmin = t1;
-    if (t2 < tmax) tmax = t2;
-  } else if (oy < b[1] || oy > b[4]) {
-    return Infinity;
-  }
-
-  if (Math.abs(dz) > 1e-8) {
-    const inv = 1 / dz;
-    let t1 = (b[2] - oz) * inv;
-    let t2 = (b[5] - oz) * inv;
-    if (t1 > t2) { const tmp = t1; t1 = t2; t2 = tmp; }
-    if (t1 > tmin) tmin = t1;
-    if (t2 < tmax) tmax = t2;
-  } else if (oz < b[2] || oz > b[5]) {
-    return Infinity;
-  }
-
-  if (tmax < 0 || tmin > tmax) return Infinity;
-  return tmin >= 0 ? tmin : 0;
-}
-
-/**
- * Two-sided Möller-Trumbore ray-triangle intersection against packed Float32Array.
- */
-function rayIntersectsMesh(ox, oy, oz, dx, dy, dz, pickTris, triCount, maxT) {
-  let bestT = maxT;
-  const EPS = 1e-6;
-  for (let i = 0; i < triCount; i++) {
-    const base = i * 9;
-    const x0 = pickTris[base], y0 = pickTris[base + 1], z0 = pickTris[base + 2];
-    const e1x = pickTris[base + 3] - x0;
-    const e1y = pickTris[base + 4] - y0;
-    const e1z = pickTris[base + 5] - z0;
-    const e2x = pickTris[base + 6] - x0;
-    const e2y = pickTris[base + 7] - y0;
-    const e2z = pickTris[base + 8] - z0;
-
-    const px = dy * e2z - dz * e2y;
-    const py = dz * e2x - dx * e2z;
-    const pz = dx * e2y - dy * e2x;
-    const det = e1x * px + e1y * py + e1z * pz;
-    if (det > -EPS && det < EPS) continue;
-
-    const invDet = 1 / det;
-    const tx = ox - x0, ty = oy - y0, tz = oz - z0;
-    const u = (tx * px + ty * py + tz * pz) * invDet;
-    if (u < 0 || u > 1) continue;
-
-    const qx = ty * e1z - tz * e1y;
-    const qy = tz * e1x - tx * e1z;
-    const qz = tx * e1y - ty * e1x;
-    const v = (dx * qx + dy * qy + dz * qz) * invDet;
-    if (v < 0 || u + v > 1) continue;
-
-    const t = (e2x * qx + e2y * qy + e2z * qz) * invDet;
-    if (t > 0.1 && t < bestT) bestT = t;
-  }
-  return bestT;
-}
-
-// =============================================================================
-// Shaders (GLSL ES 3.00 for WebGL2 — single-batch static CAD + height-aware shadows)
-// =============================================================================
-
-// =============================================================================
-// Procedural Tileable 256x256 Washi Paper + Sumi-e Brush + Kintsugi Gold Texture
-// Generated once on GPU init (~2ms), sampled in 1 hardware fetch per fragment.
-// R: Mulberry washi fiber & cold-press tooth
-// G: Smooth wet-on-wet sumi-e ink wash clouding
-// B: Vertical dry-brush sumi strokes (cliff crags & shadow hatching)
-// A: Organic kintsugi gold-leaf vein & fleck mask
-// =============================================================================
-function buildProceduralPaperInkData(size = 256) {
-  const data = new Uint8Array(size * size * 4);
-  const hash = (ix, iy, period, seed) => {
-    const x = ((ix % period) + period) % period;
-    const y = ((iy % period) + period) % period;
-    let n = (x * 374761393 + y * 668265263 + seed * 1442695041) | 0;
-    n = (n ^ (n >>> 13)) * 1274126177;
-    return ((n ^ (n >>> 16)) >>> 0) / 4294967295;
-  };
-  const vNoise = (u, v, freq, seed) => {
-    const x = u * freq;
-    const y = v * freq;
-    const ix = Math.floor(x);
-    const iy = Math.floor(y);
-    const fx = x - ix;
-    const fy = y - iy;
-    const sx = fx * fx * (3 - 2 * fx);
-    const sy = fy * fy * (3 - 2 * fy);
-    const a = hash(ix, iy, freq, seed);
-    const b = hash(ix + 1, iy, freq, seed);
-    const c = hash(ix, iy + 1, freq, seed);
-    const d = hash(ix + 1, iy + 1, freq, seed);
-    return (a + (b - a) * sx) + ((c + (d - c) * sx) - (a + (b - a) * sx)) * sy;
-  };
-
-  for (let y = 0; y < size; y++) {
-    const v = y / size;
-    for (let x = 0; x < size; x++) {
-      const u = x / size;
-      // R: Washi paper tooth + delicate organic mulberry fibers
-      const tooth = vNoise(u, v, 32, 1) * 0.55 + vNoise(u, v, 64, 2) * 0.45;
-      const fiberA = vNoise(u * 1.0, v * 0.25, 16, 3);
-      const fiberB = vNoise(u * 0.25, v * 1.0, 16, 4);
-      const washi = clamp(tooth * 0.65 + Math.abs(fiberA - 0.5) * 0.55 + Math.abs(fiberB - 0.5) * 0.45, 0, 1);
-
-      // G: Multi-octave wet-on-wet sumi-e ink wash
-      const w1 = vNoise(u, v, 4, 5);
-      const w2 = vNoise(u + w1 * 0.14, v - w1 * 0.12, 8, 6);
-      const w3 = vNoise(u, v, 16, 7);
-      const wash = clamp(w1 * 0.45 + w2 * 0.37 + w3 * 0.18, 0, 1);
-
-      // B: Vertical dry-brush sumi strokes for rocky cliffs & hatched shadows
-      const strokeBroad = vNoise(u, v, 16, 8);
-      const strokeVert = vNoise(u, v * 0.25, 32, 9);
-      const dryBrush = clamp(strokeBroad * 0.38 + strokeVert * 0.62, 0, 1);
-
-      // A: Ridged kintsugi gold-leaf veins + fine gold dust flecks
-      const ridgeSrc = vNoise(u + w1 * 0.18, v + w2 * 0.18, 6, 10);
-      const ridge = 1.0 - Math.min(1.0, Math.abs(ridgeSrc - 0.5) * 14.0);
-      const fleck = vNoise(u, v, 48, 11) > 0.87 ? 0.85 : 0.0;
-      const gold = clamp(ridge * ridge * 0.95 + fleck * 0.55, 0, 1);
-
-      const idx = (y * size + x) * 4;
-      data[idx] = Math.round(washi * 255);
-      data[idx + 1] = Math.round(wash * 255);
-      data[idx + 2] = Math.round(dryBrush * 255);
-      data[idx + 3] = Math.round(gold * 255);
-    }
-  }
-  return data;
-}
-
-const BACKDROP_VS = `#version 300 es
-precision highp float;
-layout(location = 0) in vec2 aQuad;
-out vec2 vUv;
-void main() {
-  vUv = aQuad * 0.5 + 0.5;
-  gl_Position = vec4(aQuad, 0.9999, 1.0);
-}
-`;
-
-const BACKDROP_FS = `#version 300 es
-precision highp float;
-in vec2 vUv;
-uniform vec2 uPanOffset;
-uniform sampler2D uPaperTex;
-out vec4 outColor;
-void main() {
-  // Clean warm architectural drafting paper (#f3ecda center -> #ebe1c8 soft edge)
-  vec4 pFine = texture(uPaperTex, vUv * vec2(5.2, 3.4));
-  vec4 pBroad = texture(uPaperTex, vUv * vec2(1.5, 1.1) + uPanOffset * 0.006);
-
-  vec3 warmPaper = vec3(0.953, 0.925, 0.855);
-  vec3 edgePaper = vec3(0.916, 0.878, 0.788);
-  vec2 ctr = vUv - 0.5;
-  float vig = smoothstep(0.28, 0.90, length(ctr * vec2(1.0, 1.14)));
-  vec3 col = mix(warmPaper, edgePaper, vig * 0.68);
-
-  // Subtle fine cold-press drafting paper tooth (clean, zero clutter)
-  col *= mix(0.984, 1.012, pFine.r);
-  col *= mix(0.990, 1.008, pBroad.g);
-
-  outColor = vec4(col, 1.0);
-}
-`;
-
-const SHADOW_VS = `#version 300 es
-precision highp float;
-layout(location = 0) in vec3 aPos;
-layout(location = 2) in float aItemId;
-uniform mat4 uLightMVP;
-uniform sampler2D uItemTex;
-void main() {
-  int id = int(aItemId + 0.5);
-  float visible = texelFetch(uItemTex, ivec2(id, 2), 0).a;
-  if (visible < 0.5) {
-    gl_Position = vec4(2.0, 2.0, 2.0, 1.0);
-    return;
-  }
-  gl_Position = uLightMVP * vec4(aPos, 1.0);
-}
-`;
-
-const SHADOW_FS = `#version 300 es
-precision mediump float;
-void main() {}
-`;
-
-const FLOOR_VS = `#version 300 es
-precision highp float;
-layout(location = 0) in vec3 aPos;
-layout(location = 1) in vec3 aNormal;
-layout(location = 2) in float aItemId;
-uniform mat4 uMVP;
-uniform float uIsSlab;
-uniform sampler2D uItemTex;
-out vec3 vWorldPos;
-out vec3 vNormal;
-out vec3 vColor;
-out vec3 vStyle; // x: tint, y: highlight, z: alpha
-void main() {
-  int id = int(aItemId + 0.5);
-  vec4 row0 = texelFetch(uItemTex, ivec2(id, 0), 0); // rgb, tint
-  vec4 row2 = texelFetch(uItemTex, ivec2(id, 2), 0); // hi, floorAlpha, unused, visible
-  if (row2.a < 0.5) {
-    gl_Position = vec4(2.0, 2.0, 2.0, 1.0);
-    vWorldPos = aPos;
-    vNormal = aNormal;
-    vColor = row0.rgb;
-    vStyle = vec3(0.0);
-    return;
-  }
-  vWorldPos = aPos;
-  vNormal = aNormal;
-  vColor = row0.rgb;
-  vStyle = vec3(row0.a, row2.r, uIsSlab > 0.5 ? 1.0 : row2.g);
-  gl_Position = uMVP * vec4(aPos, 1.0);
-}
-`;
-
-const FLOOR_FS = `#version 300 es
-precision highp float;
-in vec3 vWorldPos;
-in vec3 vNormal;
-in vec3 vColor;
-in vec3 vStyle; // x: tintStrength, y: highlight, z: alpha
-uniform vec3 uViewDir;
-uniform vec3 uTarget;
-uniform float uDepthSpan;
-uniform float uIsSlab;      // 0 = floor, 1 = topological extruded floor slab
-uniform mat4 uLightMVP;
-uniform vec4 uShadowParams; // x: enabled (0 or 1), y: depthBias, z: invShadowSize, w: lightSpanMeters
-uniform highp sampler2D uShadowMap;
-uniform sampler2D uPaperTex;
-out vec4 outColor;
-
-// Height-proportional drop shadow (PCSS-lite):
-// Low overhangs cast tight, dark contact shadows; high upper decks cast softer, lighter shadows.
-float computeHeightShadow(vec3 worldPos) {
-  if (uShadowParams.x < 0.5) return 1.0;
-  vec4 lc = uLightMVP * vec4(worldPos, 1.0);
-  vec3 uv = lc.xyz * 0.5 + 0.5;
-  if (uv.x < 0.002 || uv.x > 0.998 || uv.y < 0.002 || uv.y > 0.998 || uv.z > 0.999) {
-    return 1.0;
-  }
-  float bias = uShadowParams.y;
-  float invSize = uShadowParams.z;
-  float spanM = uShadowParams.w;
-  float refZ = uv.z - bias;
-
-  // 1. Tight blocker search to measure exact overhang height in meters (instant early-out when unoccluded!)
-  float sRad = 2.0 * invSize;
-  float dC = texture(uShadowMap, uv.xy).r;
-  float d1 = texture(uShadowMap, uv.xy + vec2( sRad,  sRad)).r;
-  float d2 = texture(uShadowMap, uv.xy + vec2(-sRad,  sRad)).r;
-  float d3 = texture(uShadowMap, uv.xy + vec2( sRad, -sRad)).r;
-  float d4 = texture(uShadowMap, uv.xy + vec2(-sRad, -sRad)).r;
-
-  float blockerSum = 0.0;
-  float blockerCnt = 0.0;
-  if (dC < refZ) { blockerSum += dC; blockerCnt += 1.0; }
-  if (d1 < refZ) { blockerSum += d1; blockerCnt += 1.0; }
-  if (d2 < refZ) { blockerSum += d2; blockerCnt += 1.0; }
-  if (d3 < refZ) { blockerSum += d3; blockerCnt += 1.0; }
-  if (d4 < refZ) { blockerSum += d4; blockerCnt += 1.0; }
-
-  if (blockerCnt < 0.5) return 1.0;
-
-  float avgBlocker = blockerSum / blockerCnt;
-  float dropMeters = max(0.0, (refZ - avgBlocker) * spanM);
-  float heightT = clamp(dropMeters / 16.0, 0.0, 1.0);
-
-  // 2. Variable-radius rotated 5-tap PCF: tight under low catwalks, smooth & soft under high balconies
-  float pRad = mix(0.65, 2.75, heightT) * invSize;
-  float lit = (dC >= refZ ? 0.20 : 0.0);
-  lit += (texture(uShadowMap, uv.xy + vec2( pRad,  pRad * 0.45)).r >= refZ ? 0.20 : 0.0);
-  lit += (texture(uShadowMap, uv.xy + vec2(-pRad, -pRad * 0.45)).r >= refZ ? 0.20 : 0.0);
-  lit += (texture(uShadowMap, uv.xy + vec2(-pRad * 0.45,  pRad)).r >= refZ ? 0.20 : 0.0);
-  lit += (texture(uShadowMap, uv.xy + vec2( pRad * 0.45, -pRad)).r >= refZ ? 0.20 : 0.0);
-
-  // 3. Height-proportional contrast: low overhangs cast darker contact shadows, high decks cast airier shadows
-  float minLight = mix(0.32, 0.62, heightT);
-  return mix(minLight, 1.0, lit);
-}
-
-// Single-pass Architectural Technical Illustration + Gouache Wash + Ink Linework
-void main() {
-  vec3 bg = vec3(0.945, 0.916, 0.844); // Warm architectural drafting paper
-  vec3 penInk = vec3(0.095, 0.092, 0.088);
-  vec3 tealHi = vec3(0.14, 0.68, 0.63);
-  vec3 V = normalize(uViewDir);
-  vec3 keyDir = normalize(vec3(0.28, 0.91, 0.31));
-  float shadowMul = computeHeightShadow(vWorldPos);
-
-  vec4 paperS = texture(uPaperTex, vWorldPos.xz * 0.035);
-  vec4 detailS = texture(uPaperTex, vWorldPos.xz * 0.17);
-
-  vec3 col;
-  if (uIsSlab > 0.5) {
-    // Crisp Architectural Cutaway Side Slab (shaded darker tone of the room's own gouache pigment)
-    float bottomFrac = clamp(vNormal.y, 0.0, 1.0);
-    vec3 horizN = vec3(vNormal.x, 0.0, vNormal.z);
-    float hLen = length(horizN);
-    vec3 N = hLen > 1e-4 ? (horizN / hLen) : vec3(0.0, 0.0, 1.0);
-
-    vec3 sideKey = normalize(vec3(0.64, 0.28, 0.72));
-    float sideNdl = max(dot(N, sideKey), 0.0);
-    float celBand = smoothstep(0.22, 0.36, sideNdl);
-
-    vec3 baseStone = vec3(0.755, 0.730, 0.678);
-    vec3 roomTint = mix(baseStone, vColor, clamp(vStyle.x, 0.0, 0.88));
-    // Cool-shaded architectural side face (54% shadow side, 74% lit side)
-    vec3 darkSide = roomTint * vec3(0.50, 0.51, 0.54);
-    vec3 litSide  = roomTint * vec3(0.72, 0.71, 0.70);
-    vec3 slabCol  = mix(darkSide, litSide, celBand) * mix(0.78, 1.0, shadowMul);
-    slabCol *= mix(0.95, 1.04, detailS.r);
-
-    // Crisp technical pen top & bottom rim lines
-    float topInk = 1.0 - smoothstep(0.0, 0.11, bottomFrac);
-    float botInk = smoothstep(0.86, 1.0, bottomFrac);
-    col = mix(slabCol, penInk, max(topInk * 0.82, botInk * 0.78));
-    col = mix(col, tealHi, vStyle.y * 0.22);
-  } else {
-    vec3 N = normalize(vNormal);
-    if (dot(N, V) < 0.0) N = -N;
-    float slopeContrast = 1.0 - abs(N.y);
-
-    // Clean Architectural Gouache Wash on warm stone base (#c4beb1)
-    vec3 archStone = vec3(0.770, 0.745, 0.692);
-    float washMod = mix(0.95, 1.05, paperS.g);
-    vec3 pigment = mix(archStone, vColor, clamp(vStyle.x * washMod, 0.0, 0.88));
-    // Subtle cold-press watercolor paper tooth
-    pigment *= mix(0.968, 1.026, detailS.r);
-
-    // Clean 3-band technical illustration cel shading
-    float ndl = max(dot(N, keyDir), 0.0);
-    float litVal = ndl * shadowMul;
-    float midBand = smoothstep(0.24, 0.36, litVal);
-    float hiBand  = smoothstep(0.78, 0.88, litVal);
-    vec3 shadowTint = vec3(0.68, 0.69, 0.73);
-    vec3 midTint    = vec3(0.97, 0.965, 0.945);
-    vec3 hiTint     = vec3(1.06, 1.05, 1.01);
-    vec3 celTint    = mix(shadowTint, midTint, midBand);
-    celTint         = mix(celTint, hiTint, hiBand);
-    col = pigment * celTint;
-
-    // 1. Crisp Architectural Staircase Treads on sloped ramps & steps
-    if (slopeContrast > 0.08) {
-      float yCoord = vWorldPos.y * 1.15;
-      float sDist = abs(fract(yCoord) - 0.5) / max(fwidth(yCoord), 1e-4);
-      float stairInk = (1.0 - clamp(sDist * 0.78, 0.0, 1.0)) * smoothstep(0.08, 0.22, slopeContrast);
-      col = mix(col, penInk, stairInk * 0.58);
-    }
-
-    // 2. Subtle fine diagonal technical pen-hatching inside deep overhang cast shadows
-    if (shadowMul < 0.78) {
-      float hCoord = (vWorldPos.x + vWorldPos.z) * 0.62;
-      float hDist = abs(fract(hCoord) - 0.5) / max(fwidth(hCoord), 1e-4);
-      float hatchLine = (1.0 - clamp(hDist * 0.80, 0.0, 1.0));
-      float shadowDepth = smoothstep(0.78, 0.38, shadowMul);
-      col = mix(col, penInk, hatchLine * shadowDepth * 0.28);
-    }
-
-    // 3. Clean highlight on hover/selection
-    col = mix(col, vec3(0.98, 0.99, 0.96), vStyle.y * 0.24);
-  }
-
-  // Gentle architectural atmospheric fade for distant rooms
-  float depthBehind = max(0.0, dot(uTarget - vWorldPos, V));
-  float cue = smoothstep(uDepthSpan * 0.35, uDepthSpan * 1.95, depthBehind) * 0.16;
-  col = mix(col, bg, cue);
-
-  outColor = vec4(clamp(col, 0.0, 1.0), vStyle.z);
-}
-`;
-
-const LINE_VS = `#version 300 es
-precision highp float;
-layout(location = 0) in vec3 aPos;
-layout(location = 1) in float aItemId;
-uniform mat4 uMVP;
-uniform float uLineMode; // 0 = crisp technical black ink borders, 2 = cutaway slab underside rims
-uniform sampler2D uItemTex;
-out vec3 vWorldPos;
-out vec4 vColor;
-void main() {
-  int id = int(aItemId + 0.5);
-  vec4 row2 = texelFetch(uItemTex, ivec2(id, 2), 0); // hi, floorAlpha, unused, visible
-  if (row2.a < 0.5) {
-    gl_Position = vec4(2.0, 2.0, 2.0, 1.0);
-    vWorldPos = aPos;
-    vColor = vec4(0.0);
-    return;
-  }
-  if (uLineMode > 1.5) {
-    vColor = vec4(0.11, 0.105, 0.10, 0.82);
-  } else {
-    vec4 row1 = texelFetch(uItemTex, ivec2(id, 1), 0); // edgeRgb, edgeAlpha
-    float hi = row2.r;
-    // Crisp jet-black technical drafting pen outline (shifts to vivid teal/ink when selected)
-    vec3 inkRgb = hi > 0.7 ? vec3(0.06, 0.45, 0.42) : vec3(0.09, 0.088, 0.085);
-    vColor = vec4(inkRgb, max(row1.a, 0.94));
-  }
-  vWorldPos = aPos;
-  gl_Position = uMVP * vec4(aPos, 1.0);
-}
-`;
-
-const LINE_FS = `#version 300 es
-precision highp float;
-in vec3 vWorldPos;
-in vec4 vColor;
-uniform vec3 uViewDir;
-uniform vec3 uTarget;
-uniform float uDepthSpan;
-out vec4 outColor;
-void main() {
-  vec3 viewDir = normalize(uViewDir);
-  float depthBehind = max(0.0, dot(uTarget - vWorldPos, viewDir));
-  float cue = smoothstep(uDepthSpan * 0.35, uDepthSpan * 1.9, depthBehind) * 0.22;
-  vec3 col = mix(vColor.rgb, vec3(0.945, 0.916, 0.844), cue);
-  outColor = vec4(col, vColor.a * (1.0 - cue * 0.25));
-}
-`;
-
-const GRID_VS = `#version 300 es
-precision highp float;
-layout(location = 0) in vec2 aQuad;
-uniform mat4 uMVP;
-uniform vec3 uOrigin;
-uniform float uExtent;
-out vec3 vWorldPos;
-out vec2 vNdc;
-void main() {
-  vec3 p = vec3(uOrigin.x + aQuad.x * uExtent, uOrigin.y, uOrigin.z + aQuad.y * uExtent);
-  vWorldPos = p;
-  vec4 clip = uMVP * vec4(p, 1.0);
-  vNdc = clip.xy;
-  gl_Position = clip;
-}
-`;
-
-const GRID_FS = `#version 300 es
-precision highp float;
-in vec3 vWorldPos;
-in vec2 vNdc;
-uniform vec3 uOrigin;
-uniform vec4 uGridLod;    // x: s0 (fine), y: s1 (mid = 4*s0), z: s2 (coarse = 16*s0), w: frac [0..1]
-uniform float uFadeRadius;
-uniform float uAlphaScale;
-out vec4 outColor;
-
-// Pristine anti-aliased grid line with grazing-angle Moire attenuation
-float gridLine(vec2 coord, float stepSize, float linePx) {
-  vec2 p = coord / stepSize;
-  vec2 fw = max(fwidth(p), vec2(1e-5));
-  vec2 d = abs(fract(p - 0.5) - 0.5);
-  vec2 px = d / fw;
-  float halfW = linePx * 0.5;
-  vec2 line = 1.0 - smoothstep(halfW - 0.45, halfW + 0.55, px);
-  // Attenuate smoothly as cells compress below ~4px (eliminates orbit shimmer & grazing mush)
-  vec2 atten = 1.0 - smoothstep(0.20, 0.50, fw);
-  line *= atten;
-  return max(line.x, line.y);
-}
-
-// Constant-pixel-size architectural '+' registration ticks at major intersections
-float crossTick(vec2 coord, float stepSize) {
-  vec2 p = coord / stepSize;
-  vec2 fw = max(fwidth(p), vec2(1e-5));
-  vec2 d = abs(fract(p + 0.5) - 0.5);
-  vec2 px = d / fw;
-  vec2 atten = 1.0 - smoothstep(0.10, 0.26, fw);
-  float armLen = 4.8;
-  float armX = (1.0 - smoothstep(0.15, 1.15, px.y)) * (1.0 - smoothstep(armLen - 0.7, armLen + 0.7, px.x));
-  float armY = (1.0 - smoothstep(0.15, 1.15, px.x)) * (1.0 - smoothstep(armLen - 0.7, armLen + 0.7, px.y));
-  return max(armX, armY) * atten.x * atten.y;
-}
-
-void main() {
-  float s0 = uGridLod.x;
-  float s1 = uGridLod.y;
-  float s2 = uGridLod.z;
-  float frac = uGridLod.w;
-  float t = smoothstep(0.0, 1.0, frac);
-
-  // Continuous C0-matched 4x LOD weights (lines stay 100% locked in world space, zero pop on zoom)
-  const float W_MINOR = 0.095;
-  const float W_MAJOR = 0.185;
-  const float W_CROSS = 0.36;
-
-  float g0 = gridLine(vWorldPos.xz, s0, 0.95) * mix(W_MINOR, 0.0, t);
-  float g1 = gridLine(vWorldPos.xz, s1, mix(1.22, 0.95, t)) * mix(W_MAJOR, W_MINOR, t);
-  float g2 = gridLine(vWorldPos.xz, s2, 1.22) * mix(0.0, W_MAJOR, t);
-
-  float c1 = crossTick(vWorldPos.xz, s1) * mix(W_CROSS, 0.0, smoothstep(0.0, 0.85, frac));
-  float c2 = crossTick(vWorldPos.xz, s2) * mix(0.0, W_CROSS, smoothstep(0.15, 1.0, frac));
-
-  float lineAlpha = max(max(g0, g1), g2);
-  float alpha = max(lineAlpha, max(c1, c2));
-
-  // Smooth world-extent boundary fade (prevents any hard quad edge at shallow orbit angles)
-  float dist = length(vWorldPos.xz - uOrigin.xz);
-  float worldFade = 1.0 - smoothstep(uFadeRadius * 0.55, uFadeRadius, dist);
-  // Subtle drafting-sheet outer margin softening
-  float edgeFade = 1.0 - smoothstep(0.92, 1.28, length(vNdc * vec2(0.86, 0.94))) * 0.28;
-
-  alpha *= worldFade * edgeFade * uAlphaScale;
-  if (alpha < 0.002) discard;
-  outColor = vec4(vec3(0.32, 0.29, 0.25), alpha);
-}
-`;
-
-function compileShader(gl, type, src) {
-  const sh = gl.createShader(type);
-  gl.shaderSource(sh, src);
-  gl.compileShader(sh);
-  if (!gl.getShaderParameter(sh, gl.COMPILE_STATUS)) {
-    const info = gl.getShaderInfoLog(sh);
-    gl.deleteShader(sh);
-    throw new Error(`Shader compile failed: ${info}`);
-  }
-  return sh;
-}
-
-function createProgram(gl, vsSrc, fsSrc) {
-  const vs = compileShader(gl, gl.VERTEX_SHADER, vsSrc);
-  const fs = compileShader(gl, gl.FRAGMENT_SHADER, fsSrc);
-  const prog = gl.createProgram();
-  gl.attachShader(prog, vs);
-  gl.attachShader(prog, fs);
-  gl.linkProgram(prog);
-  gl.deleteShader(vs);
-  gl.deleteShader(fs);
-  if (!gl.getProgramParameter(prog, gl.LINK_STATUS)) {
-    const info = gl.getProgramInfoLog(prog);
-    gl.deleteProgram(prog);
-    throw new Error(`Program link failed: ${info}`);
-  }
-  return prog;
-}
 
 export class MapCanvasRenderer {
   /**
@@ -1555,7 +119,9 @@ export class MapCanvasRenderer {
     if (canvas.parentElement) {
       canvas.parentElement.insertBefore(this.overlay, canvas.nextSibling);
     }
-    this.octx = this.overlay.getContext("2d");
+    this._overlayRenderer = new MapOverlayRenderer(this.overlay);
+    this.octx = this._overlayRenderer.ctx;
+    this._labelSpriteCache = this._overlayRenderer._labelSpriteCache;
 
     // Camera & objective 3D clarity settings
     this.camSettings = { ...DEFAULT_CAMERA_SETTINGS };
@@ -1564,18 +130,17 @@ export class MapCanvasRenderer {
     // Baked overhead GPU shadow map state (re-rendered only when geometry changes; 0ms while idle/moving)
     this._shadowDirty = true;
     this._lightMVP = new Float32Array(16);
-    this._shadowBias = 0.004;
+    this._shadowBias = 0.015;
     this._shadowSpanM = 40;
     this._shadowReady = false;
 
-    // Single-batch static GPU scene buffers (entire map draws in 4–5 draw calls!)
+    // Single-batch static GPU scene buffers (entire map draws in ~6 draw calls)
     this.batches = { clean: null, raw: null };
-    this.sceneItems = []; // ordered list of { key, kind, idx, roomIdx, capIdx, isCap, isFallback, itemId, _rawSrc }
+    this.sceneItems = [];
     this.itemTexData = new Uint8Array(MAX_BATCH_ITEMS * 3 * 4);
 
     // Hardware-accelerated 3D Orthographic camera:
     // target (tx, ty, tz) is dead-center; zoom is CSS pixels per world meter.
-    // Ground-locked XZ pan + zero-jump center-ray auto-pivot on orbit!
     this.cam = { tx: 0, ty: 0, tz: 0, yaw: 35, pitch: 44, zoom: 2.2 };
     this.goal = { ...this.cam };
     this.target = [0, 0, 0];
@@ -1601,7 +166,7 @@ export class MapCanvasRenderer {
     this.spatial = null;
     this.summary = null;
     this.navMap = new Map();
-    this.gpuMeshes = new Map(); // key -> { triBuf, triVertCount, cleanLineBuf, cleanLineCount, rawLineBuf, rawLineCount, pickTris, triCount, bounds3d, meanCenter, meanY, isFallback }
+    this.gpuMeshes = new Map();
     this.worldExoSpawns = [];
 
     // Interactive state
@@ -1630,10 +195,6 @@ export class MapCanvasRenderer {
     this.rafId = 0;
     this.lastFrameMs = 0;
 
-    // HiDPI cached room-label sprites for jitter-free sub-pixel orbit rendering
-    this._labelSpriteCache = new Map();
-    this._labelSpriteScale = 0;
-
     this._initGL();
     this._bindEvents();
     this.resize();
@@ -1649,12 +210,14 @@ export class MapCanvasRenderer {
       uItemTex: gl.getUniformLocation(this.shadowProg, "uItemTex"),
     };
 
-    // 1024x1024 raw depth texture FBO (~3MB VRAM, baked once per layout in 1 draw call!)
+    // 2048x2048 hardware-bilinear depth comparison texture FBO (baked once per layout in 1 draw call)
     this.shadowTex = gl.createTexture();
     gl.bindTexture(gl.TEXTURE_2D, this.shadowTex);
     gl.texImage2D(gl.TEXTURE_2D, 0, gl.DEPTH_COMPONENT24, SHADOW_SIZE, SHADOW_SIZE, 0, gl.DEPTH_COMPONENT, gl.UNSIGNED_INT, null);
-    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.NEAREST);
-    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.NEAREST);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_COMPARE_MODE, gl.COMPARE_REF_TO_TEXTURE);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_COMPARE_FUNC, gl.LEQUAL);
     gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
     gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
     gl.bindTexture(gl.TEXTURE_2D, null);
@@ -1667,7 +230,7 @@ export class MapCanvasRenderer {
     this._shadowReady = gl.checkFramebufferStatus(gl.FRAMEBUFFER) === gl.FRAMEBUFFER_COMPLETE;
     gl.bindFramebuffer(gl.FRAMEBUFFER, null);
 
-    // 512x3 RGBA8 per-room visual lookup texture (6 KB; updated in ~0.005ms on hover/select/color change)
+    // 1024x3 RGBA8 per-room visual lookup texture (12 KB; updated in ~0.005ms on hover/select/color change)
     this.itemTex = gl.createTexture();
     gl.bindTexture(gl.TEXTURE_2D, this.itemTex);
     gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA8, MAX_BATCH_ITEMS, 3, 0, gl.RGBA, gl.UNSIGNED_BYTE, this.itemTexData);
@@ -1677,44 +240,25 @@ export class MapCanvasRenderer {
     gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
     gl.bindTexture(gl.TEXTURE_2D, null);
 
-    // Procedural 256x256 tileable Washi Paper + Sumi-e Brush + Kintsugi Gold texture (TEXTURE2)
-    this.paperTex = gl.createTexture();
-    gl.bindTexture(gl.TEXTURE_2D, this.paperTex);
-    gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA8, 256, 256, 0, gl.RGBA, gl.UNSIGNED_BYTE, buildProceduralPaperInkData(256));
-    gl.generateMipmap(gl.TEXTURE_2D);
-    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR_MIPMAP_LINEAR);
-    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
-    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.REPEAT);
-    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.REPEAT);
-    gl.bindTexture(gl.TEXTURE_2D, null);
-
     this.backdropProg = createProgram(gl, BACKDROP_VS, BACKDROP_FS);
-    this.backdropLoc = {
-      uPanOffset: gl.getUniformLocation(this.backdropProg, "uPanOffset"),
-      uPaperTex: gl.getUniformLocation(this.backdropProg, "uPaperTex"),
-    };
 
     this.floorProg = createProgram(gl, FLOOR_VS, FLOOR_FS);
     this.floorLoc = {
       uMVP: gl.getUniformLocation(this.floorProg, "uMVP"),
       uViewDir: gl.getUniformLocation(this.floorProg, "uViewDir"),
-      uTarget: gl.getUniformLocation(this.floorProg, "uTarget"),
-      uDepthSpan: gl.getUniformLocation(this.floorProg, "uDepthSpan"),
       uIsSlab: gl.getUniformLocation(this.floorProg, "uIsSlab"),
+      uLayoutY: gl.getUniformLocation(this.floorProg, "uLayoutY"),
       uLightMVP: gl.getUniformLocation(this.floorProg, "uLightMVP"),
       uShadowParams: gl.getUniformLocation(this.floorProg, "uShadowParams"),
       uShadowMap: gl.getUniformLocation(this.floorProg, "uShadowMap"),
       uItemTex: gl.getUniformLocation(this.floorProg, "uItemTex"),
-      uPaperTex: gl.getUniformLocation(this.floorProg, "uPaperTex"),
     };
 
     this.lineProg = createProgram(gl, LINE_VS, LINE_FS);
     this.lineLoc = {
       uMVP: gl.getUniformLocation(this.lineProg, "uMVP"),
       uLineMode: gl.getUniformLocation(this.lineProg, "uLineMode"),
-      uViewDir: gl.getUniformLocation(this.lineProg, "uViewDir"),
-      uTarget: gl.getUniformLocation(this.lineProg, "uTarget"),
-      uDepthSpan: gl.getUniformLocation(this.lineProg, "uDepthSpan"),
+      uCreaseFade: gl.getUniformLocation(this.lineProg, "uCreaseFade"),
       uItemTex: gl.getUniformLocation(this.lineProg, "uItemTex"),
     };
 
@@ -1728,7 +272,7 @@ export class MapCanvasRenderer {
       uAlphaScale: gl.getUniformLocation(this.gridProg, "uAlphaScale"),
     };
 
-    // Static unit quad for procedural GPU floor grid
+    // Static unit quad for backdrop & procedural GPU floor grid
     this.gridVao = gl.createVertexArray();
     gl.bindVertexArray(this.gridVao);
     this.gridBuf = gl.createBuffer();
@@ -1740,6 +284,9 @@ export class MapCanvasRenderer {
     gl.enableVertexAttribArray(0);
     gl.vertexAttribPointer(0, 2, gl.FLOAT, false, 0, 0);
     gl.bindVertexArray(null);
+
+    // Default generic value for location 3 (aEdgeDist) when slab VAO does not bind an edge-dist buffer
+    gl.vertexAttrib3f(3, 99.0, 99.0, 99.0);
 
     gl.enable(gl.DEPTH_TEST);
     gl.enable(gl.BLEND);
@@ -1757,6 +304,8 @@ export class MapCanvasRenderer {
     if (b.slabBuf) gl.deleteBuffer(b.slabBuf);
     if (b.lineVao) gl.deleteVertexArray(b.lineVao);
     if (b.lineBuf) gl.deleteBuffer(b.lineBuf);
+    if (b.creaseVao) gl.deleteVertexArray(b.creaseVao);
+    if (b.creaseBuf) gl.deleteBuffer(b.creaseBuf);
     if (b.rimVao) gl.deleteVertexArray(b.rimVao);
     if (b.rimBuf) gl.deleteBuffer(b.rimBuf);
   }
@@ -1782,6 +331,7 @@ export class MapCanvasRenderer {
     let fbTriVertTotal = 0;
     let slabVertTotal = 0;
     let lineVertTotal = 0;
+    let creaseVertTotal = 0;
     let rimVertTotal = 0;
 
     for (let i = 0; i < items.length; i++) {
@@ -1792,16 +342,20 @@ export class MapCanvasRenderer {
       else triVertTotal += src.triVertCount;
       slabVertTotal += src.slabVertCount;
       lineVertTotal += (src.lines?.length || 0) / 3;
+      creaseVertTotal += (src.creaseLines?.length || 0) / 3;
       rimVertTotal += (src.rimLines?.length || 0) / 3;
     }
 
-    const triData = new Float32Array(triVertTotal * 7);
-    const fbTriData = new Float32Array(fbTriVertTotal * 7);
+    // Floor & fallback vertices: pos(3) + norm(3) + itemId(1) + edgeDist(3) = 10 floats (40 bytes)
+    const triData = new Float32Array(triVertTotal * 10);
+    const fbTriData = new Float32Array(fbTriVertTotal * 10);
+    // Slab vertices: pos(3) + norm(3) + itemId(1) = 7 floats (28 bytes)
     const slabData = new Float32Array(slabVertTotal * 7);
     const lineData = new Float32Array(lineVertTotal * 4);
+    const creaseData = new Float32Array(creaseVertTotal * 4);
     const rimData = new Float32Array(rimVertTotal * 4);
 
-    let tp = 0, ftp = 0, sp = 0, lp = 0, rp = 0;
+    let tp = 0, ftp = 0, sp = 0, lp = 0, cp = 0, rp = 0;
     for (let i = 0; i < items.length; i++) {
       const it = items[i];
       const src = useClean ? it._cleanSrc : it._rawSrc;
@@ -1809,17 +363,24 @@ export class MapCanvasRenderer {
       const id = it.itemId;
 
       const tv = src.triVerts;
+      const ed = src.triEdgeDist;
       if (it.isFallback) {
-        for (let k = 0; k < tv.length; k += 6) {
+        for (let k = 0, dk = 0; k < tv.length; k += 6, dk += 3) {
           fbTriData[ftp++] = tv[k];     fbTriData[ftp++] = tv[k + 1]; fbTriData[ftp++] = tv[k + 2];
           fbTriData[ftp++] = tv[k + 3]; fbTriData[ftp++] = tv[k + 4]; fbTriData[ftp++] = tv[k + 5];
           fbTriData[ftp++] = id;
+          fbTriData[ftp++] = ed ? ed[dk] : 99;
+          fbTriData[ftp++] = ed ? ed[dk + 1] : 99;
+          fbTriData[ftp++] = ed ? ed[dk + 2] : 99;
         }
       } else {
-        for (let k = 0; k < tv.length; k += 6) {
+        for (let k = 0, dk = 0; k < tv.length; k += 6, dk += 3) {
           triData[tp++] = tv[k];     triData[tp++] = tv[k + 1]; triData[tp++] = tv[k + 2];
           triData[tp++] = tv[k + 3]; triData[tp++] = tv[k + 4]; triData[tp++] = tv[k + 5];
           triData[tp++] = id;
+          triData[tp++] = ed ? ed[dk] : 99;
+          triData[tp++] = ed ? ed[dk + 1] : 99;
+          triData[tp++] = ed ? ed[dk + 2] : 99;
         }
       }
 
@@ -1836,6 +397,14 @@ export class MapCanvasRenderer {
         lineData[lp++] = id;
       }
 
+      const cv = src.creaseLines;
+      if (cv) {
+        for (let k = 0; k < cv.length; k += 3) {
+          creaseData[cp++] = cv[k]; creaseData[cp++] = cv[k + 1]; creaseData[cp++] = cv[k + 2];
+          creaseData[cp++] = id;
+        }
+      }
+
       const rv = src.rimLines;
       for (let k = 0; k < rv.length; k += 3) {
         rimData[rp++] = rv[k]; rimData[rp++] = rv[k + 1]; rimData[rp++] = rv[k + 2];
@@ -1843,7 +412,26 @@ export class MapCanvasRenderer {
       }
     }
 
-    const makePosNormIdVao = (arr) => {
+    const makeFloorVao = (arr) => {
+      if (arr.length === 0) return { vao: null, buf: null };
+      const vao = gl.createVertexArray();
+      gl.bindVertexArray(vao);
+      const buf = gl.createBuffer();
+      gl.bindBuffer(gl.ARRAY_BUFFER, buf);
+      gl.bufferData(gl.ARRAY_BUFFER, arr, gl.STATIC_DRAW);
+      gl.enableVertexAttribArray(0);
+      gl.vertexAttribPointer(0, 3, gl.FLOAT, false, 40, 0);
+      gl.enableVertexAttribArray(1);
+      gl.vertexAttribPointer(1, 3, gl.FLOAT, false, 40, 12);
+      gl.enableVertexAttribArray(2);
+      gl.vertexAttribPointer(2, 1, gl.FLOAT, false, 40, 24);
+      gl.enableVertexAttribArray(3);
+      gl.vertexAttribPointer(3, 3, gl.FLOAT, false, 40, 28);
+      gl.bindVertexArray(null);
+      return { vao, buf };
+    };
+
+    const makeSlabVao = (arr) => {
       if (arr.length === 0) return { vao: null, buf: null };
       const vao = gl.createVertexArray();
       gl.bindVertexArray(vao);
@@ -1875,10 +463,11 @@ export class MapCanvasRenderer {
       return { vao, buf };
     };
 
-    const triG = makePosNormIdVao(triData);
-    const fbTriG = makePosNormIdVao(fbTriData);
-    const slabG = makePosNormIdVao(slabData);
+    const triG = makeFloorVao(triData);
+    const fbTriG = makeFloorVao(fbTriData);
+    const slabG = makeSlabVao(slabData);
     const lineG = makePosIdVao(lineData);
+    const creaseG = makePosIdVao(creaseData);
     const rimG = makePosIdVao(rimData);
 
     return {
@@ -1894,6 +483,9 @@ export class MapCanvasRenderer {
       lineVao: lineG.vao,
       lineBuf: lineG.buf,
       lineCount: lineVertTotal,
+      creaseVao: creaseG.vao,
+      creaseBuf: creaseG.buf,
+      creaseCount: creaseVertTotal,
       rimVao: rimG.vao,
       rimBuf: rimG.buf,
       rimCount: rimVertTotal,
@@ -2026,7 +618,6 @@ export class MapCanvasRenderer {
 
     this.sceneItems = items;
     if (this.gl && items.length > 0) {
-      // Upload only the active Clean/Raw batch and immediately free CPU vertex arrays
       this.batches[modeKey] = this._buildStaticBatch(items, useClean);
     }
     for (const it of items) {
@@ -2124,8 +715,6 @@ export class MapCanvasRenderer {
 
   /**
    * Silently snaps target along the center view ray onto the exact room/floor centered on screen.
-   * Because orthographic projection is invariant to shifts along `fwd`, literally 0.000px move on
-   * screen (zero jump), yet subsequent orbiting rotates cleanly right around the centered room!
    */
   _recenterTargetAlongViewRay() {
     if (!this.spatial) return;
@@ -2138,7 +727,6 @@ export class MapCanvasRenderer {
         + (hit.point[1] - this.cam.ty) * b.fy
         + (hit.point[2] - this.cam.tz) * b.fz;
     } else {
-      // Screen center is in an empty gap — project nearest room center onto the view ray
       const maxPerp = Math.max(60, 120 / Math.max(0.2, this.cam.zoom));
       let bestPerpSq = maxPerp * maxPerp;
       let bestAlong = null;
@@ -2269,7 +857,6 @@ export class MapCanvasRenderer {
       this.canvas.setPointerCapture(e.pointerId);
       this.activePointers.set(e.pointerId, { x: e.clientX, y: e.clientY });
 
-      // Two-finger touch pinch / pan
       if (this.activePointers.size === 2) {
         const pts = Array.from(this.activePointers.values());
         this.drag = null;
@@ -2281,15 +868,11 @@ export class MapCanvasRenderer {
         return;
       }
 
-      // Orthographic CAD Controls:
-      // - Left Drag / Middle Drag: Ground-locked XZ pan (free 3D screen-plane pan when side-on)
-      // - Right Drag (or Shift+Drag): Zero-jump center-ray turntable orbit (-90°..+90° pitch)
       let mode = "pan";
       if (e.button === 2 || (e.shiftKey && (e.button === 0 || e.button === 1))) {
         mode = "orbit";
       }
 
-      // Stop any lingering preset/zoom ease right where the viewport is (zero jump on grab)
       this._autoTransition = false;
       this.goal = { ...this.cam };
       this._clearZoomGesture(true);
@@ -2316,7 +899,6 @@ export class MapCanvasRenderer {
         this.activePointers.set(e.pointerId, { x: e.clientX, y: e.clientY });
       }
 
-      // Two-finger pinch zoom + pan
       if (this.activePointers.size === 2 && this.pinchState) {
         this._userMovedSinceLayout = true;
         this._clearZoomGesture(true);
@@ -2345,7 +927,6 @@ export class MapCanvasRenderer {
         }
 
         if (this.drag.mode === "orbit") {
-          // 1:1 turntable orbit around the viewport floor pivot
           const sens = this.camSettings.orbitSensitivity;
           const ySign = this.camSettings.invertOrbitY ? -1 : 1;
           this.cam.yaw -= dx * 0.098 * sens;
@@ -2367,7 +948,6 @@ export class MapCanvasRenderer {
       const sx = e.clientX - rect.left;
       const sy = e.clientY - rect.top;
 
-      // Suppress hover raycasts & tooltip DOM reflows during active scroll-wheel micro-shakes
       const wheelAnchor = this._lastWheelAnchor;
       if (wheelAnchor && (performance.now() - this._lastWheelMs) < ZOOM_HOVER_SUPPRESS_MS &&
           Math.hypot(wheelAnchor.sx - sx, wheelAnchor.sy - sy) < ZOOM_ANCHOR_DEADZONE_PX) {
@@ -2397,7 +977,6 @@ export class MapCanvasRenderer {
       if (e.type === "pointercancel") return;
 
       const wasClick = !dragInfo.moved && dragInfo.button === 0;
-
       if (wasClick) {
         const rect = this.canvas.getBoundingClientRect();
         const hit = this._pick3D(e.clientX - rect.left, e.clientY - rect.top);
@@ -2450,7 +1029,6 @@ export class MapCanvasRenderer {
       }
     });
 
-    // Double-click room or cap to smoothly center & frame it
     this.canvas.addEventListener("dblclick", (e) => {
       const rect = this.canvas.getBoundingClientRect();
       const hit = this._pick3D(e.clientX - rect.left, e.clientY - rect.top);
@@ -2467,7 +1045,6 @@ export class MapCanvasRenderer {
       }
     });
 
-    // Smooth pixel-locked cursor zoom
     this.canvas.addEventListener("wheel", (e) => {
       e.preventDefault();
       this._userMovedSinceLayout = true;
@@ -2504,10 +1081,6 @@ export class MapCanvasRenderer {
     this.goal.tz = clamp(this.goal.tz, b[2] - padXZ, b[5] + padXZ);
   }
 
-  /**
-   * Captures a hand-shake-stabilized world anchor under (mx, my) on the floor plane
-   * (or screen plane when side-on) and smoothly springs `zoom` with 0.0px lateral wobble.
-   */
   _zoomAtScreen(mx, my, zoomFactor, direct = false) {
     if (!Number.isFinite(zoomFactor) || zoomFactor <= 0) return;
     if (this._autoTransition) {
@@ -2531,8 +1104,6 @@ export class MapCanvasRenderer {
     this._lastWheelMs = now;
     const groundLocked = Math.abs(this.cam.pitch) >= GROUND_PAN_MIN_PITCH;
 
-    // Reuse the active/recent scroll anchor within a 32px hand-shake deadzone so rolling
-    // the wheel in & out with micro-shakes never shifts or jerks the zoom pivot sideways
     let anchor = null;
     const prev = !direct ? (this.zoomAnchor || this._lastWheelAnchor) : null;
     if (prev &&
@@ -2602,10 +1173,6 @@ export class MapCanvasRenderer {
     this._syncTargetArray();
   }
 
-  /**
-   * Ground-locked 1:1 horizontal XZ pan when tilted/top-down (never drifts into empty sky!),
-   * seamlessly switching to 1:1 screen-plane pan (including vertical Y) when viewing side-on.
-   */
   _panTargetByScreenDelta(dx, dy, direct = false) {
     this._clearZoomGesture(direct);
     if (Math.abs(this.cam.pitch) >= GROUND_PAN_MIN_PITCH) {
@@ -2645,7 +1212,6 @@ export class MapCanvasRenderer {
     const w = parent ? parent.clientWidth : window.innerWidth;
     const h = parent ? parent.clientHeight : window.innerHeight;
     const nextDpr = Math.min(window.devicePixelRatio || 1, 2);
-    // Conservative 1.5x WebGL backing store cap cuts HiDPI fillrate by ~44% while keeping overlay text razor-sharp
     const nextGlDpr = Math.min(window.devicePixelRatio || 1, 1.5);
     const nextW = Math.max(1, w);
     const nextH = Math.max(1, h);
@@ -2738,7 +1304,7 @@ export class MapCanvasRenderer {
     this._shadowDirty = true;
     this.gpuMeshes?.clear();
     this.sceneItems = [];
-    this._labelSpriteCache?.clear();
+    this._overlayRenderer?.clearCache();
   }
 
   updateSummary(summary) {
@@ -3124,7 +1690,6 @@ export class MapCanvasRenderer {
     if (this.lastFrameMs > 0) {
       const rawDt = (nowMs - this.lastFrameMs) / 1000;
       dt = clamp(rawDt, 0.001, 0.05);
-      // Track real monitor refresh interval (60Hz/144Hz/240Hz) so waking from idle never lurches on frame 1
       if (rawDt >= 1 / 360 && rawDt <= 1 / 25) {
         this._estFrameDt = lerp(this._estFrameDt, rawDt, 0.2);
       }
@@ -3141,8 +1706,7 @@ export class MapCanvasRenderer {
     c.yaw = lerp(c.yaw, g.yaw, alpha);
     c.pitch = lerp(c.pitch, g.pitch, alpha);
 
-    // Exact analytical critically-damped spring (zeta=1) on log(zoom):
-    // C1 continuous velocity eliminates discrete scroll-wheel jerk & sawtooth pumping with zero overshoot
+    // Exact analytical critically-damped spring (zeta=1) on log(zoom)
     const logCur = Math.log(Math.max(0.05, c.zoom));
     const logGoal = Math.log(Math.max(0.05, g.zoom));
     const x0 = logCur - logGoal;
@@ -3206,32 +1770,26 @@ export class MapCanvasRenderer {
     });
   }
 
-  _roomColorHex(room, info) {
-    if (info?.color) return info.color;
-    // Give named/Exo landmark rooms distinct architectural gouache washes unless user customized DEFAULT
-    if (
-      (!room.cat || room.cat === "DEFAULT") &&
-      CATEGORY_COLORS.DEFAULT.stroke === DEFAULT_CATEGORY_COLORS.DEFAULT &&
-      (info?.callout || (info?.exos !== null && info?.exos !== undefined))
-    ) {
-      if (ARCH_ROOM_PRESETS[room.name]) return ARCH_ROOM_PRESETS[room.name];
-      let h = 0;
-      const s = String(room.name || "");
-      for (let i = 0; i < s.length; i++) h = (h * 31 + s.charCodeAt(i)) | 0;
-      return ARCH_ROOM_WASHES[Math.abs(h) % ARCH_ROOM_WASHES.length];
-    }
-    return (CATEGORY_COLORS[room.cat] || CATEGORY_COLORS.DEFAULT).stroke;
+  get _labelSpriteScale() {
+    return this._overlayRenderer ? this._overlayRenderer._labelSpriteScale : 0;
   }
 
-  // Idle floor tint strength by importance: Spawn/Extraction & named landmarks show crisp gouache washes;
-  // ordinary connectors recede into warm architectural drafting stone.
-  _roomIdleTint(room, info) {
-    const catTint = CATEGORY_TINT[room?.cat] ?? CATEGORY_TINT.DEFAULT;
-    if (info?.color) return Math.max(0.76, catTint);
-    if ((!room?.cat || room.cat === "DEFAULT") && !info?.callout && (info?.exos === null || info?.exos === undefined)) {
-      return 0.22;
-    }
-    return catTint;
+  _drawLabels(ctx, mvp, w, h, zoom) {
+    if (!this._overlayRenderer || !this.spatial) return;
+    this._overlayRenderer._drawLabels(
+      ctx,
+      this.spatial.rooms,
+      this.summary,
+      this.gpuMeshes,
+      this.options.labelMode,
+      this.selectedRoomIdx,
+      this.hoveredHit,
+      mvp,
+      w,
+      h,
+      zoom,
+      this.dpr
+    );
   }
 
   render() {
@@ -3250,7 +1808,7 @@ export class MapCanvasRenderer {
     if (gl) {
       this._renderWebGL(gl, vp);
     }
-    this._renderOverlay(vp);
+    this._overlayRenderer.render(this, vp);
   }
 
   _updateItemTexture(gl) {
@@ -3279,9 +1837,9 @@ export class MapCanvasRenderer {
         const info = roomInfos[it.roomPos] || null;
         const isSelected = this.selectedRoomIdx === it.idx;
         const isHovered = this.hoveredHit?.kind === "room" && this.hoveredHit?.idx === it.idx;
-        rgb = hexToRgb01(this._roomColorHex(it.room, info));
+        rgb = hexToRgb01(getRoomColorHex(it.room, info));
         edgeRgb = isSelected ? [0.404, 0.910, 0.875] : (isHovered ? [0.97, 0.98, 0.99] : rgb);
-        const idleTint = this._roomIdleTint(it.room, info);
+        const idleTint = getRoomIdleTint(it.room, info);
         tint = isSelected ? Math.max(0.34, idleTint) : (isHovered ? Math.max(0.28, idleTint) : idleTint);
         hi = isSelected ? 0.9 : (isHovered ? 0.5 : 0.0);
         edgeAlpha = isSelected || isHovered ? 1.0 : roomIdleEdgeAlpha;
@@ -3299,19 +1857,16 @@ export class MapCanvasRenderer {
       }
       const floorAlpha = it.isFallback ? 0.45 : 1.0;
 
-      // Row 0: floor RGB + tint
       data[off0]     = toByte(rgb[0]);
       data[off0 + 1] = toByte(rgb[1]);
       data[off0 + 2] = toByte(rgb[2]);
       data[off0 + 3] = toByte(tint);
 
-      // Row 1: edge RGB + edgeAlpha
       data[off1]     = toByte(edgeRgb[0]);
       data[off1 + 1] = toByte(edgeRgb[1]);
       data[off1 + 2] = toByte(edgeRgb[2]);
       data[off1 + 3] = toByte(edgeAlpha);
 
-      // Row 2: highlight, floorAlpha, unused, visible
       data[off2]     = toByte(hi);
       data[off2 + 1] = toByte(floorAlpha);
       data[off2 + 2] = 0;
@@ -3327,7 +1882,6 @@ export class MapCanvasRenderer {
     if (!this._shadowReady || !this.layoutBounds || !batch || !batch.triVao || batch.triVertCount === 0) return;
     const b = this.layoutBounds;
 
-    // Build orthonormal basis aligned with angled overhead SUN_DIR
     const lx = SUN_DIR[0], ly = SUN_DIR[1], lz = SUN_DIR[2];
     const rLen = Math.hypot(ly, lx);
     const rx = ly / rLen, ry = -lx / rLen, rz = 0;
@@ -3361,7 +1915,7 @@ export class MapCanvasRenderer {
     const invR = 2 / Math.max(1, maxR - minR);
     const invU = 2 / Math.max(1, maxU - minU);
     const spanF = Math.max(8, maxF - minF);
-    const invF = -2 / spanF; // larger dot(p, L) -> closer to sun -> ndcZ = -1
+    const invF = -2 / spanF;
     const midR = (minR + maxR) * 0.5;
     const midU = (minU + maxU) * 0.5;
     const midF = (minF + maxF) * 0.5;
@@ -3376,7 +1930,8 @@ export class MapCanvasRenderer {
     m[15] = 1;
 
     this._shadowSpanM = spanF;
-    this._shadowBias = clamp(0.65 / spanF, 0.0014, 0.028);
+    // 1.45m vertical overhang threshold prevents all slope/navmesh self-shadowing while keeping upper-deck shadows sharp
+    this._shadowBias = clamp(1.45 / spanF, 0.004, 0.055);
 
     gl.bindFramebuffer(gl.FRAMEBUFFER, this.shadowFbo);
     gl.viewport(0, 0, SHADOW_SIZE, SHADOW_SIZE);
@@ -3385,13 +1940,12 @@ export class MapCanvasRenderer {
     gl.depthFunc(gl.LEQUAL);
     gl.clear(gl.DEPTH_BUFFER_BIT);
     gl.enable(gl.POLYGON_OFFSET_FILL);
-    gl.polygonOffset(1.8, 2.5);
+    gl.polygonOffset(1.4, 2.0);
 
     gl.useProgram(this.shadowProg);
     gl.uniformMatrix4fv(this.shadowLoc.uLightMVP, false, this._lightMVP);
     gl.uniform1i(this.shadowLoc.uItemTex, 1);
 
-    // Entire layout shadow map rendered in ONE single draw call!
     gl.bindVertexArray(batch.triVao);
     gl.drawArrays(gl.TRIANGLES, 0, batch.triVertCount);
 
@@ -3405,7 +1959,7 @@ export class MapCanvasRenderer {
 
   _renderWebGL(gl, vp) {
     if (this._contextLost || gl.isContextLost()) return;
-    const { mvp, viewDir, target, zoom } = vp;
+    const { mvp, viewDir, zoom } = vp;
 
     if (!this.spatial) {
       gl.clearColor(0.945, 0.916, 0.844, 1.0);
@@ -3416,12 +1970,9 @@ export class MapCanvasRenderer {
     const vis = this.visualSettings;
     const useClean = this.options.clean;
     const batch = this._getActiveBatch(useClean);
-    const depthSpan = Math.max(160, this.layoutRadius * 1.35);
 
-    // Update tiny 6 KB per-room visual lookup texture (bound to TEXTURE1)
     this._updateItemTexture(gl);
 
-    // 0. Bake overhead GPU shadow map ONLY when geometry/clean/caps changed (1 draw call; 0ms while moving!)
     const shadowsEnabled = Boolean(vis.shadows && this._shadowReady && batch && batch.triVertCount > 0);
     if (shadowsEnabled && this._shadowDirty) {
       this._bakeShadowMap(gl, batch);
@@ -3430,18 +1981,12 @@ export class MapCanvasRenderer {
     gl.clearColor(0.945, 0.916, 0.844, 1.0);
     gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT);
 
-    // Bind procedural washi + sumi-e + kintsugi gold texture on TEXTURE2
-    gl.activeTexture(gl.TEXTURE2);
-    gl.bindTexture(gl.TEXTURE_2D, this.paperTex);
-
-    // 0b. Fullscreen Aged Washi Scroll & Sumi-Mist Backdrop (1 quad, 0.08ms, no depth write, opaque)
+    // 0. Crisp Warm Architectural Drafting Paper Backdrop (opaque, 1 quad)
     gl.disable(gl.BLEND);
     if (this.backdropProg && this.gridVao) {
       gl.useProgram(this.backdropProg);
       gl.depthMask(false);
       gl.disable(gl.DEPTH_TEST);
-      gl.uniform2f(this.backdropLoc.uPanOffset, this.cam.tx * 0.04, this.cam.tz * 0.04);
-      gl.uniform1i(this.backdropLoc.uPaperTex, 2);
       gl.bindVertexArray(this.gridVao);
       gl.drawArrays(gl.TRIANGLES, 0, 6);
       gl.enable(gl.DEPTH_TEST);
@@ -3449,13 +1994,16 @@ export class MapCanvasRenderer {
     }
 
     if (batch) {
-      // 1. Batched Shaded 3D Floors & Extruded Floor Slabs (opaque navmesh geometry, writes depth)
+      // 1. Batched Shaded 3D Cutaway Slabs & Walkable Floors (opaque, writes depth)
       if ((batch.slabVao && batch.slabVertCount > 0) || (batch.triVao && batch.triVertCount > 0)) {
         gl.useProgram(this.floorProg);
         gl.uniformMatrix4fv(this.floorLoc.uMVP, false, mvp);
         gl.uniform3f(this.floorLoc.uViewDir, viewDir[0], viewDir[1], viewDir[2]);
-        gl.uniform3f(this.floorLoc.uTarget, target[0], target[1], target[2]);
-        gl.uniform1f(this.floorLoc.uDepthSpan, depthSpan);
+        gl.uniform2f(
+          this.floorLoc.uLayoutY,
+          this.layoutBounds ? this.layoutBounds[1] : this.layoutMeanY - 10,
+          this.layoutBounds ? this.layoutBounds[4] : this.layoutMeanY + 10
+        );
         gl.uniformMatrix4fv(this.floorLoc.uLightMVP, false, this._lightMVP);
         gl.uniform4f(
           this.floorLoc.uShadowParams,
@@ -3469,21 +2017,20 @@ export class MapCanvasRenderer {
         gl.bindTexture(gl.TEXTURE_2D, this.shadowTex);
         gl.uniform1i(this.floorLoc.uShadowMap, 0);
         gl.uniform1i(this.floorLoc.uItemTex, 1);
-        gl.uniform1i(this.floorLoc.uPaperTex, 2);
 
         gl.enable(gl.POLYGON_OFFSET_FILL);
         gl.depthFunc(gl.LEQUAL);
         gl.depthMask(true);
 
-        // 1a. ALL architectural floor slabs (1 draw call)
+        // 1a. Extruded cutaway slabs (clean 2-band shading, zero fake halo)
         if (batch.slabVao && batch.slabVertCount > 0) {
-          gl.polygonOffset(1.4, 1.4);
+          gl.polygonOffset(1.5, 1.5);
           gl.uniform1f(this.floorLoc.uIsSlab, 1.0);
           gl.bindVertexArray(batch.slabVao);
           gl.drawArrays(gl.TRIANGLES, 0, batch.slabVertCount);
         }
 
-        // 1b. ALL walkable 3D floors with height-aware drop shadows (1 draw call)
+        // 1b. Walkable 3D floors (pure gouache + exact edge pooling + crisp cel cast shadows)
         if (batch.triVao && batch.triVertCount > 0) {
           gl.polygonOffset(1.1, 1.1);
           gl.uniform1f(this.floorLoc.uIsSlab, 0.0);
@@ -3493,27 +2040,35 @@ export class MapCanvasRenderer {
         gl.disable(gl.POLYGON_OFFSET_FILL);
       }
 
-      // 2. Batched Lines: Slab Dark Underside Rims + Visible 1px Borders (2 draw calls!)
+      // 2. 3-Tier Architectural Ink Linework: Slab Underside Rims + Interior Creases + Primary Outlines/Corners
       gl.enable(gl.BLEND);
-      if ((batch.rimVao && batch.rimCount > 0) || (batch.lineVao && batch.lineCount > 0)) {
+      if ((batch.rimVao && batch.rimCount > 0) ||
+          (batch.creaseVao && batch.creaseCount > 0) ||
+          (batch.lineVao && batch.lineCount > 0)) {
         gl.useProgram(this.lineProg);
         gl.uniformMatrix4fv(this.lineLoc.uMVP, false, mvp);
-        gl.uniform3f(this.lineLoc.uViewDir, viewDir[0], viewDir[1], viewDir[2]);
-        gl.uniform3f(this.lineLoc.uTarget, target[0], target[1], target[2]);
-        gl.uniform1f(this.lineLoc.uDepthSpan, depthSpan);
+        // Smoothly taper interior ramp creases when zoomed far out so tiny rooms stay crisp & uncluttered
+        const creaseFade = clamp((zoom - 1.1) / 2.2, 0.25, 1.0);
+        gl.uniform1f(this.lineLoc.uCreaseFade, creaseFade);
         gl.uniform1i(this.lineLoc.uItemTex, 1);
+        gl.depthFunc(gl.LEQUAL);
 
-        // 2a. Crisp dark underside rim lines along slab bottoms (1 draw call)
+        // 2a. Slab underside rim lines
         if (batch.rimVao && batch.rimCount > 0) {
-          gl.depthFunc(gl.LEQUAL);
           gl.uniform1f(this.lineLoc.uLineMode, 2.0);
           gl.bindVertexArray(batch.rimVao);
           gl.drawArrays(gl.LINES, 0, batch.rimCount);
         }
 
-        // 2b. ALL visible 1px architectural borders (1 draw call)
+        // 2b. Subtle interior dihedral ramp/step crease lines
+        if (batch.creaseVao && batch.creaseCount > 0) {
+          gl.uniform1f(this.lineLoc.uLineMode, 1.0);
+          gl.bindVertexArray(batch.creaseVao);
+          gl.drawArrays(gl.LINES, 0, batch.creaseCount);
+        }
+
+        // 2c. Primary outer contours + sharp vertical slab corner ink lines
         if (batch.lineVao && batch.lineCount > 0) {
-          gl.depthFunc(gl.LEQUAL);
           gl.uniform1f(this.lineLoc.uLineMode, 0.0);
           gl.bindVertexArray(batch.lineVao);
           gl.drawArrays(gl.LINES, 0, batch.lineCount);
@@ -3521,8 +2076,7 @@ export class MapCanvasRenderer {
       }
     }
 
-    // 3. Procedural architectural drafting grid — sits strictly beneath the lowest floor,
-    // continuous 4x log-LOD (zero-pop zoom) & smooth pitch/horizon fade while orbiting
+    // 3. Continuous 4x geometric log-LOD drafting grid (sits strictly beneath the lowest floor)
     gl.enable(gl.BLEND);
     const pitchDeg = this.cam.pitch;
     const pitchT = clamp((pitchDeg - 4) / 14, 0, 1);
@@ -3536,7 +2090,6 @@ export class MapCanvasRenderer {
       const fadeRadius = extent * 0.94;
       const gridY = this.layoutBounds ? (this.layoutBounds[1] - 2.0) : (this.layoutMeanY - 2.0);
 
-      // Anchor quad center where the center camera ray hits gridY so orbiting high floors stays centered
       let gx = this.cam.tx;
       let gz = this.cam.tz;
       if (vp.basis && vp.basis.fy > 0.12) {
@@ -3545,7 +2098,6 @@ export class MapCanvasRenderer {
         gz += rayT * vp.basis.fz;
       }
 
-      // Continuous 4x geometric LOD: 5m -> 20m -> 80m -> 320m -> 1280m (spacious architectural drafting scale)
       const baseStep = 5.0;
       const targetWorldStep = 60.0 / Math.max(0.15, zoom);
       const rawLod = Math.log(Math.max(baseStep, targetWorldStep) / baseStep) / Math.LN2 * 0.5;
@@ -3569,20 +2121,22 @@ export class MapCanvasRenderer {
       gl.depthMask(true);
     }
 
-    // 4. Translucent fallback room quads (no depth writes, no shadows — never occlude real rooms)
+    // 4. Translucent fallback room quads (no depth writes, no shadows)
     if (batch && batch.fbTriVao && batch.fbTriVertCount > 0) {
       gl.useProgram(this.floorProg);
       gl.uniformMatrix4fv(this.floorLoc.uMVP, false, mvp);
       gl.uniform3f(this.floorLoc.uViewDir, viewDir[0], viewDir[1], viewDir[2]);
-      gl.uniform3f(this.floorLoc.uTarget, target[0], target[1], target[2]);
-      gl.uniform1f(this.floorLoc.uDepthSpan, depthSpan);
+      gl.uniform2f(
+        this.floorLoc.uLayoutY,
+        this.layoutBounds ? this.layoutBounds[1] : this.layoutMeanY - 10,
+        this.layoutBounds ? this.layoutBounds[4] : this.layoutMeanY + 10
+      );
       gl.uniformMatrix4fv(this.floorLoc.uLightMVP, false, this._lightMVP);
       gl.uniform4f(this.floorLoc.uShadowParams, 0.0, this._shadowBias, 1.0 / SHADOW_SIZE, this._shadowSpanM);
       gl.activeTexture(gl.TEXTURE0);
       gl.bindTexture(gl.TEXTURE_2D, this.shadowTex);
       gl.uniform1i(this.floorLoc.uShadowMap, 0);
       gl.uniform1i(this.floorLoc.uItemTex, 1);
-      gl.uniform1i(this.floorLoc.uPaperTex, 2);
 
       gl.enable(gl.POLYGON_OFFSET_FILL);
       gl.polygonOffset(1.1, 1.1);
@@ -3596,275 +2150,5 @@ export class MapCanvasRenderer {
     }
 
     gl.bindVertexArray(null);
-  }
-
-  _renderOverlay(vp) {
-    const ctx = this.octx;
-    if (!ctx) return;
-
-    ctx.setTransform(this.dpr, 0, 0, this.dpr, 0, 0);
-    ctx.clearRect(0, 0, this.width, this.height);
-
-    if (!this.spatial) return;
-    const { mvp, zoom } = vp;
-    const w = this.width, h = this.height;
-    const doorScale = clamp(zoom / 3.2, 0.7, 1.45);
-
-    // 1. Crisp architectural doorway connectors (non-clickable, toggleable, custom color & shape)
-    if (this.options.doors) {
-      this._drawDoors(ctx, mvp, w, h, doorScale);
-    }
-
-    // 2. Void Cascade Exolizer Spawn Beacons (depth-sorted back-to-front by ndcZ)
-    if (this.options.exos && this.worldExoSpawns.length > 0) {
-      const exoStyle = CATEGORY_COLORS.EXO || { stroke: "#26d4c8", fill: "rgba(38, 212, 200, 0.34)" };
-      const markers = [];
-      for (let i = 0; i < this.worldExoSpawns.length; i++) {
-        const entry = this.worldExoSpawns[i];
-        const isSelected = this.selectedRoomIdx === entry.roomIdx;
-        const isHovered = this.hoveredHit?.kind === "room" && this.hoveredHit?.idx === entry.roomIdx;
-        for (let k = 0; k < entry.points.length; k++) {
-          const pt = entry.points[k];
-          const p = projectPoint3D(pt[0], pt[1], pt[2], mvp, w, h);
-          if (p[0] < -24 || p[0] > w + 24 || p[1] < -24 || p[1] > h + 24) continue;
-          markers.push({ sx: p[0], sy: p[1], ndcZ: p[3], isSelected, isHovered });
-        }
-      }
-      markers.sort((a, b) => b.ndcZ - a.ndcZ);
-
-      const baseR = clamp(2.5 + zoom * 0.34, 2.8, 5.0);
-      ctx.save();
-      for (const m of markers) {
-        const r = m.isSelected || m.isHovered ? baseR + 0.85 : baseR;
-
-        if (m.isSelected || m.isHovered) {
-          ctx.beginPath();
-          ctx.arc(m.sx, m.sy, r + 2.8, 0, Math.PI * 2);
-          ctx.strokeStyle = "#181818";
-          ctx.lineWidth = 1.4;
-          ctx.stroke();
-        }
-
-        ctx.beginPath();
-        ctx.arc(m.sx, m.sy, r + 1.35, 0, Math.PI * 2);
-        ctx.fillStyle = "#181818";
-        ctx.fill();
-
-        ctx.beginPath();
-        ctx.arc(m.sx, m.sy, r, 0, Math.PI * 2);
-        ctx.fillStyle = m.isSelected ? "#c83b32" : exoStyle.stroke;
-        ctx.fill();
-
-        ctx.beginPath();
-        ctx.arc(m.sx - r * 0.24, m.sy - r * 0.24, Math.max(0.95, r * 0.30), 0, Math.PI * 2);
-        ctx.fillStyle = "#ffffff";
-        ctx.fill();
-      }
-      ctx.restore();
-    }
-
-    // 3. Crisp Room Labels (depth-sorted so foreground labels cleanly win)
-    if (this.options.labelMode !== "off") {
-      this._drawLabels(ctx, mvp, w, h, zoom);
-    }
-  }
-
-  _drawDoors(ctx, mvp, w, h, doorScale) {
-    const baseHex = (CATEGORY_COLORS.DOOR && CATEGORY_COLORS.DOOR.stroke) || DEFAULT_CATEGORY_COLORS.DOOR;
-    const baseFill = hexToRgba(baseHex, 0.92);
-
-    ctx.save();
-    for (const d of this.spatial.doors) {
-      const p = projectPoint3D(d.pos[0], d.pos[1], d.pos[2], mvp, w, h);
-      if (p[0] < -20 || p[0] > w + 20 || p[1] < -20 || p[1] > h + 20) continue;
-      const isFocus = this.selectedRoomIdx === d.from || this.selectedRoomIdx === d.to;
-      const r = (isFocus ? 4.2 : 2.9) * doorScale;
-      ctx.beginPath();
-      ctx.moveTo(p[0], p[1] - r);
-      ctx.lineTo(p[0] + r, p[1]);
-      ctx.lineTo(p[0], p[1] + r);
-      ctx.lineTo(p[0] - r, p[1]);
-      ctx.closePath();
-      ctx.lineWidth = isFocus ? 2.3 : 1.8;
-      ctx.strokeStyle = "#181310";
-      ctx.stroke();
-      ctx.fillStyle = isFocus ? "#e5b84b" : baseFill;
-      ctx.fill();
-    }
-    ctx.restore();
-  }
-
-  _getLabelSprite(title, customColor, catTag, catColor, isSelected, isHovered, hasCallout) {
-    const scale = Math.max(2, Math.min(3, this.dpr || 1));
-    if (this._labelSpriteScale !== scale) {
-      this._labelSpriteCache.clear();
-      this._labelSpriteScale = scale;
-    }
-    const key = `${title}\0${customColor || ""}\0${catTag || ""}\0${catColor || ""}\0${isSelected ? 1 : 0}\0${isHovered ? 1 : 0}\0${hasCallout ? 1 : 0}`;
-    const cached = this._labelSpriteCache.get(key);
-    if (cached) return cached;
-
-    if (typeof document === "undefined") return null;
-
-    const titleFont = isSelected || isHovered
-      ? "600 11.5px system-ui, -apple-system, Segoe UI, sans-serif"
-      : "600 11px system-ui, -apple-system, Segoe UI, sans-serif";
-
-    const mctx = this.octx;
-    mctx.font = titleFont;
-    const titleW = mctx.measureText(title).width;
-    const accentW = customColor ? 3 : 0;
-    const padL = 8;
-    const padR = 8;
-    const catW = catTag ? 12 : 0;
-    const totalW = Math.ceil(accentW + padL + catW + titleW + padR);
-    const pillH = 20;
-    const radius = 4;
-    const pad = 2;
-    const w = totalW + pad * 2;
-    const h = pillH + pad * 2;
-
-    const sc = document.createElement("canvas");
-    sc.width = Math.ceil(w * scale);
-    sc.height = Math.ceil(h * scale);
-    const sctx = sc.getContext("2d");
-    if (!sctx) return null;
-
-    sctx.setTransform(scale, 0, 0, scale, 0, 0);
-    sctx.textBaseline = "middle";
-
-    const x0 = pad;
-    const y0 = pad;
-    const textY = y0 + pillH * 0.5 + 0.5;
-
-    // Crisp Architectural Technical Callout Tag with sharp ink border & hard offset shadow
-    this._roundRect(sctx, x0 + 2, y0 + 2, totalW, pillH, 2.5);
-    sctx.fillStyle = "rgba(24, 24, 24, 0.16)";
-    sctx.fill();
-
-    this._roundRect(sctx, x0, y0, totalW, pillH, 2.5);
-    sctx.fillStyle = isSelected ? "#ffffff" : "rgba(250, 247, 240, 0.96)";
-    sctx.fill();
-
-    if (customColor) {
-      sctx.save();
-      this._roundRect(sctx, x0, y0, totalW, pillH, 2.5);
-      sctx.clip();
-      const wash = sctx.createLinearGradient(x0, 0, x0 + Math.min(totalW, 84), 0);
-      wash.addColorStop(0, hexToRgba(customColor, 0.18));
-      wash.addColorStop(1, hexToRgba(customColor, 0));
-      sctx.fillStyle = wash;
-      sctx.fillRect(x0, y0, totalW, pillH);
-      sctx.fillStyle = customColor;
-      sctx.fillRect(x0, y0, accentW, pillH);
-      sctx.restore();
-    }
-
-    this._roundRect(sctx, x0 + 0.5, y0 + 0.5, totalW - 1, pillH - 1, 2.5);
-    sctx.strokeStyle = isSelected ? "#c83b32" : "#1a1a1a";
-    sctx.lineWidth = isSelected ? 1.6 : 1.15;
-    sctx.stroke();
-
-    let curX = x0 + accentW + padL;
-    sctx.textAlign = "left";
-
-    if (catTag) {
-      sctx.fillStyle = catColor || "#55504a";
-      sctx.font = "700 10px ui-monospace, SFMono-Regular, Consolas, monospace";
-      sctx.fillText(catTag, curX, textY);
-      curX += catW;
-    }
-
-    sctx.fillStyle = isSelected ? "#c83b32" : (hasCallout ? "#181818" : "#3a3733");
-    sctx.font = titleFont;
-    sctx.fillText(title, curX, textY);
-
-    if (this._labelSpriteCache.size >= 256) {
-      this._labelSpriteCache.clear();
-    }
-    const entry = { canvas: sc, w, h };
-    this._labelSpriteCache.set(key, entry);
-    return entry;
-  }
-
-  _drawLabels(ctx, mvp, w, h, zoom) {
-    const rooms = this.spatial.rooms;
-    const roomInfos = this.summary?.roomInfos || [];
-    const namedOnly = this.options.labelMode === "named";
-
-    const labels = [];
-    for (let i = 0; i < rooms.length; i++) {
-      const rm = rooms[i];
-      const info = roomInfos[i] || null;
-      const isSelected = this.selectedRoomIdx === rm.idx;
-      const isHovered = this.hoveredHit?.kind === "room" && this.hoveredHit?.idx === rm.idx;
-      const hasExoCount = info?.exos !== null && info?.exos !== undefined;
-      const hasCustomOrExo = Boolean(info?.callout || info?.color || hasExoCount);
-
-      if (namedOnly) {
-        if (!info?.callout && !isSelected) continue;
-      } else {
-        const isConn = rm.cat === "C" || rm.cat === "L" || rm.cat === "Lg";
-        if (isConn && !hasCustomOrExo && !isSelected && !isHovered && zoom < 1.8) {
-          continue;
-        }
-      }
-
-      const mesh = this.gpuMeshes.get(`r:${rm.idx}`);
-      const cx3 = mesh ? mesh.meanCenter[0] : rm.portalCenter[0];
-      const cy3 = mesh ? mesh.meanY + 1.5 : rm.portalCenter[1];
-      const cz3 = mesh ? mesh.meanCenter[2] : rm.portalCenter[2];
-      const p = projectPoint3D(cx3, cy3, cz3, mvp, w, h);
-      if (p[0] < -120 || p[0] > w + 120 || p[1] < -40 || p[1] > h + 40) continue;
-
-      labels.push({
-        rm,
-        info,
-        isSelected,
-        isHovered,
-        sx: p[0],
-        sy: p[1],
-        ndcZ: p[3],
-      });
-    }
-
-    // Furthest first (larger ndcZ = farther), selected/hovered on top
-    labels.sort((a, b) => {
-      const pa = a.isSelected ? 2 : (a.isHovered ? 1 : 0);
-      const pb = b.isSelected ? 2 : (b.isHovered ? 1 : 0);
-      if (pa !== pb) return pa - pb;
-      return b.ndcZ - a.ndcZ;
-    });
-
-    ctx.save();
-    ctx.imageSmoothingEnabled = true;
-    ctx.imageSmoothingQuality = "high";
-    for (const lb of labels) {
-      const { rm, info, isSelected, isHovered, sx, sy } = lb;
-      const title = info?.callout || rm.name;
-      const customColor = info?.color || null;
-      const catTag = (rm.cat === "S" || rm.cat === "E" || rm.cat === "O") ? rm.cat : null;
-      const catColor = catTag ? (CATEGORY_COLORS[catTag]?.badge || "#cbd5e1") : "";
-
-      const sprite = this._getLabelSprite(title, customColor, catTag, catColor, isSelected, isHovered, Boolean(info?.callout));
-      if (sprite) {
-        ctx.drawImage(sprite.canvas, sx - sprite.w * 0.5, sy - sprite.h * 0.5, sprite.w, sprite.h);
-      }
-    }
-    ctx.restore();
-  }
-
-  _roundRect(ctx, x, y, w, h, r) {
-    ctx.beginPath();
-    ctx.moveTo(x + r, y);
-    ctx.lineTo(x + w - r, y);
-    ctx.quadraticCurveTo(x + w, y, x + w, y + r);
-    ctx.lineTo(x + w, y + h - r);
-    ctx.quadraticCurveTo(x + w, y + h, x + w - r, y + h);
-    ctx.lineTo(x + r, y + h);
-    ctx.quadraticCurveTo(x, y + h, x, y + h - r);
-    ctx.lineTo(x, y + r);
-    ctx.quadraticCurveTo(x, y, x + r, y);
-    ctx.closePath();
   }
 }

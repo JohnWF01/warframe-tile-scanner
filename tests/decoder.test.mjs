@@ -1465,3 +1465,88 @@ test("encodeShareHash, parseShareHash, and parseDirectLpInput round-trip compact
   assert.equal(parseDirectLpInput("https://example.com/#foo=bar"), null);
   assert.equal(parseDirectLpInput(""), null);
 });
+
+test("buildWorldMesh locks outlines to slabs, protects flat floor normals, and emits corners, creases & edge distances", () => {
+  const idMat = [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1];
+  // 10m x 4m flat deck (y=0) joined seamlessly to a ~26.6 deg sloped ramp rising to y=2m
+  // Includes a close vertex notch (0.3m apart) that previously triggered simplifyLoop corner shortcuts.
+  const nav = {
+    v: [
+      0, 0,   // 0: flat SW
+      10, 0,  // 1: flat SE
+      10, 4,  // 2: flat/ramp hinge E
+      0, 4,   // 3: flat/ramp hinge W
+      0, 8,   // 4: ramp NW (y=2)
+      10, 8,  // 5: ramp NE (y=2)
+      0.2, 0, // 6: tight 0.2m notch vertex along SW edge
+    ],
+    vy: [0, 0, 0, 0, 2, 2, 0],
+    t: [
+      0, 6, 3,   // flat left sliver
+      6, 1, 2,   // flat main tri A
+      6, 2, 3,   // flat main tri B
+      3, 2, 5,   // sloped ramp tri A
+      3, 5, 4,   // sloped ramp tri B
+    ],
+    b: [[0, 1, 2, 5, 4, 3, 0]], // Intentionally coarser than mesh to confirm topology wins
+  };
+
+  const mesh = buildWorldMesh(nav, idMat, "clean");
+  const c = mesh.clean;
+  assert.ok(c.triVertCount === 15);
+  assert.equal(c.triEdgeDist.length, c.triVertCount * 3);
+
+  // 1. Flat deck triangles (first 3 triangles = 9 verts) must keep strictly upright [0, 1, 0] normals
+  //    despite sharing the hinge vertices (2, 3) with the 26.6 deg sloped ramp
+  for (let i = 0; i < 9; i++) {
+    const off = i * 6 + 3;
+    assert.equal(c.triVerts[off], 0, `Flat floor vertex ${i} nx should be 0`);
+    assert.equal(c.triVerts[off + 1], 1, `Flat floor vertex ${i} ny should be 1`);
+    assert.equal(c.triVerts[off + 2], 0, `Flat floor vertex ${i} nz should be 0`);
+  }
+
+  // 2. Ramp-to-floor hinge (edge 3-2) must emit an interior dihedral crease line
+  assert.ok(c.creaseLines.length >= 6, "Expected ramp-to-floor dihedral crease line");
+
+  // 3. Top borders in c.lines must match slab top edges 1:1 (including the 0.2m notch) + emit vertical slab corners
+  const quant = (x, y, z) => `${Math.round(x * 100)},${Math.round(y * 100)},${Math.round(z * 100)}`;
+  const segKey = (x0, y0, z0, x1, y1, z1) => {
+    const a = quant(x0, y0, z0);
+    const b = quant(x1, y1, z1);
+    return a < b ? `${a}|${b}` : `${b}|${a}`;
+  };
+  const slabTopEdges = new Set();
+  for (let i = 0; i < c.slabVerts.length; i += 36) {
+    // Each slab quad starts with Tri 1: top0 (0..2), top1 (6..8)
+    slabTopEdges.add(segKey(
+      c.slabVerts[i], c.slabVerts[i + 1], c.slabVerts[i + 2],
+      c.slabVerts[i + 6], c.slabVerts[i + 7], c.slabVerts[i + 8]
+    ));
+  }
+  let topLineMatches = 0;
+  let verticalCorners = 0;
+  for (let i = 0; i < c.lines.length; i += 6) {
+    const x0 = c.lines[i], y0 = c.lines[i + 1], z0 = c.lines[i + 2];
+    const x1 = c.lines[i + 3], y1 = c.lines[i + 4], z1 = c.lines[i + 5];
+    const isVert = Math.hypot(x1 - x0, z1 - z0) < 1e-4 && Math.abs(y1 - y0) > 1.0;
+    if (isVert) {
+      verticalCorners++;
+    } else {
+      assert.ok(slabTopEdges.has(segKey(x0, y0, z0, x1, y1, z1)), "Top outline segment must match an exact slab top edge");
+      topLineMatches++;
+    }
+  }
+  assert.equal(topLineMatches, slabTopEdges.size, "Every slab top edge must have a matching top ink outline");
+  assert.ok(verticalCorners >= 4, `Expected >= 4 vertical slab corner ink lines on rectangular perimeter, got ${verticalCorners}`);
+
+  // 4. Exact per-triangle boundary distances must be finite, non-negative, and never all-zero on opposite vertices
+  for (let i = 0; i < c.triEdgeDist.length; i++) {
+    assert.ok(Number.isFinite(c.triEdgeDist[i]) && c.triEdgeDist[i] >= 0);
+  }
+  // Check that at least one opposite vertex has altitude ~4m (deck width) rather than 0
+  let maxFiniteAlt = 0;
+  for (let i = 0; i < c.triEdgeDist.length; i++) {
+    if (c.triEdgeDist[i] < 50 && c.triEdgeDist[i] > maxFiniteAlt) maxFiniteAlt = c.triEdgeDist[i];
+  }
+  assert.ok(maxFiniteAlt >= 3.5, `Expected exact perpendicular deck altitude >= 3.5m, got ${maxFiniteAlt}`);
+});
