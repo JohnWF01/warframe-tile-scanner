@@ -441,6 +441,19 @@ button.active {
   border-color: var(--gold);
   color: #0b0c0e;
 }
+.landing-live-bar[data-live-update="true"] {
+  border-color: rgba(245, 158, 11, 0.5);
+}
+.landing-live-bar[data-live-update="true"] .btn-landing-live {
+  background: rgba(245, 158, 11, 0.16);
+  border-color: rgba(245, 158, 11, 0.55);
+  color: #fde68a;
+}
+.landing-live-bar[data-live-update="true"] .btn-landing-live:hover {
+  background: #f59e0b;
+  border-color: #f59e0b;
+  color: #0b0c0e;
+}
 .btn-landing-live-retry {
   background: var(--gold);
   border-color: var(--gold);
@@ -843,6 +856,7 @@ button.active {
 }
 
 .app-shell .btn-live {
+  position: relative;
   padding: 0 9px;
   gap: 6px;
 }
@@ -850,6 +864,20 @@ button.active {
 .app-shell .btn-live[data-live-status="connected"] {
   border-color: rgba(34, 197, 94, 0.45);
   color: #ffffff;
+}
+
+.app-shell .btn-live[data-live-update="true"]::after {
+  content: "";
+  position: absolute;
+  top: -2px;
+  right: -2px;
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: #f59e0b;
+  border: 1.5px solid #111316;
+  box-shadow: 0 0 6px rgba(245, 158, 11, 0.75);
+  pointer-events: none;
 }
 
 .app-shell .btn-live[data-live-status="error"] {

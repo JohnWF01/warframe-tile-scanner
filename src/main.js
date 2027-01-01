@@ -887,19 +887,38 @@ async function bootstrap() {
   function renderLiveUi(state) {
     const status = state.status;
     const isPaused = status === "idle" && Boolean(state.canReconnect);
+    const hasUpdate = status === "connected" && Boolean(state.updateAvailable);
     if (topbarLiveDot) topbarLiveDot.dataset.status = status;
     if (landingLiveDot) landingLiveDot.dataset.status = status;
     if (liveCardDot) liveCardDot.dataset.status = status;
-    if (btnLive) btnLive.dataset.liveStatus = status;
-    if (landingLiveBar) landingLiveBar.dataset.liveStatus = isPaused ? "paused" : status;
+    if (btnLive) {
+      btnLive.dataset.liveStatus = status;
+      if (hasUpdate) {
+        btnLive.dataset.liveUpdate = "true";
+        btnLive.title = `Live EE.log mode · Update available (watcher v${state.latestVersion})`;
+      } else {
+        delete btnLive.dataset.liveUpdate;
+        btnLive.title = "Live EE.log auto-update mode";
+      }
+    }
+    if (landingLiveBar) {
+      landingLiveBar.dataset.liveStatus = isPaused ? "paused" : status;
+      if (hasUpdate) {
+        landingLiveBar.dataset.liveUpdate = "true";
+      } else {
+        delete landingLiveBar.dataset.liveUpdate;
+      }
+    }
 
     if (landingLiveText && btnLandingLive) {
       const canLandingRetry = status === "error" && Boolean(state.port);
       btnLandingLiveRetry?.classList.toggle("hidden", !canLandingRetry);
       btnLandingLiveReconnect?.classList.toggle("hidden", !isPaused);
       if (status === "connected") {
-        landingLiveText.textContent = `Live · ${state.detail || "Watching EE.log"}`;
-        btnLandingLive.textContent = "Manage";
+        landingLiveText.textContent = hasUpdate
+          ? `Live · Update available (watcher v${state.latestVersion})`
+          : `Live · ${state.detail || "Watching EE.log"}`;
+        btnLandingLive.textContent = hasUpdate ? "Update" : "Manage";
       } else if (status === "connecting" || status === "reconnecting") {
         landingLiveText.textContent = `Live · ${state.detail || "Connecting…"}`;
         btnLandingLive.textContent = "Status";

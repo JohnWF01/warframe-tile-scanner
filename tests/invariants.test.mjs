@@ -6,6 +6,7 @@ import zlib from "node:zlib";
 import { fileURLToPath } from "node:url";
 
 import { normalizeHexColor } from "../src/room-labels.js";
+import { LATEST_WATCHER_VERSION, MIN_WATCHER_VERSION } from "../src/live-bridge.js";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const ROOT = path.resolve(__dirname, "..");
@@ -225,4 +226,17 @@ test("Static data/ packs are internally consistent (manifest, levels, navPacks, 
       }
     }
   }
+});
+
+test("Watcher version parity: watcher.pyw WATCHER_VERSION matches src/live-bridge.js LATEST_WATCHER_VERSION", () => {
+  const watcherSrc = fs.readFileSync(path.join(ROOT, "watcher.pyw"), "utf8");
+  const m = watcherSrc.match(/^WATCHER_VERSION\s*=\s*(\d+)\b/m);
+  assert.ok(m, "Could not find WATCHER_VERSION = <int> in watcher.pyw");
+  const pyVersion = Number(m[1]);
+  assert.ok(Number.isInteger(pyVersion) && pyVersion >= MIN_WATCHER_VERSION, `Invalid watcher.pyw version: ${pyVersion}`);
+  assert.equal(
+    pyVersion,
+    LATEST_WATCHER_VERSION,
+    `watcher.pyw WATCHER_VERSION (${pyVersion}) != src/live-bridge.js LATEST_WATCHER_VERSION (${LATEST_WATCHER_VERSION})`
+  );
 });

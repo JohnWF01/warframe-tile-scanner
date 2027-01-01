@@ -746,6 +746,102 @@ class TestWatcherTrayAndHeadless(unittest.TestCase):
             self.assertEqual(st2.lp, "/Lotus/Levels/Proc/TauFornax/JunkyardToCasinoSpy/DFCEINOwdEIQqcEi.lp")
             self.assertEqual(st2.node, "TauNode123_Hard")
 
+    def test_parse_tray_window_version(self):
+        self.assertEqual(watcher._parse_tray_window_version("Warframe Tile Scanner Live"), 2)
+        self.assertEqual(watcher._parse_tray_window_version("Warframe Tile Scanner Live v3"), 3)
+        self.assertEqual(watcher._parse_tray_window_version("Warframe Tile Scanner Live v12"), 12)
+        self.assertEqual(watcher._parse_tray_window_version(""), 0)
+        self.assertEqual(watcher._parse_tray_window_version("Unrelated Window"), 0)
+        self.assertEqual(watcher._parse_tray_window_version(None), 0)
+
+    @unittest.skipUnless(os.name == "nt", "Windows-only tray upgrade handoff test")
+    def test_newer_watcher_replaces_older_tray_and_same_version_reopens(self):
+        mutex_name = f"Local\\WarframeTileScannerUpgradeTest_{os.getpid()}"
+        cls_name = f"WarframeTileScannerUpgradeTray_{os.getpid()}"
+
+        # 1. Start a simulated legacy v2 tray holding the singleton mutex
+        h_old, exists_old = watcher._acquire_single_instance_mutex(mutex_name)
+        self.assertIsNotNone(h_old)
+        self.assertFalse(exists_old)
+        old_shutdown = threading.Event()
+        old_ready = threading.Event()
+        old_tray = watcher.WindowsTray(
+            cls_name,
+            "http://127.0.0.1:8080/#live=55557.OldToken12345678",
+            old_shutdown,
+            lambda: None,
+            on_ready=old_ready.set,
+            version=2,
+        )
+
+        def run_old():
+            try:
+                old_tray.run()
+            finally:
+                watcher._release_single_instance_mutex(h_old)
+
+        t_old = threading.Thread(target=run_old)
+        t_old.start()
+        self.assertTrue(old_ready.wait(timeout=3.0), "Legacy v2 tray did not start")
+
+        # Newer v3 sees the running v2 tray, sends WM_CLOSE, and acquires the mutex
+        h_new, replaced = watcher._replace_or_reopen_windows_instance(
+            cls_name,
+            mutex_name=mutex_name,
+            my_version=3,
+            reopen=True,
+            wait_timeout=2.0,
+            take_over_timeout=3.0,
+        )
+        t_old.join(timeout=2.0)
+        self.assertTrue(replaced, "Newer v3 watcher failed to replace older v2 tray")
+        self.assertIsNotNone(h_new)
+        self.assertTrue(old_shutdown.is_set())
+        self.assertFalse(t_old.is_alive())
+
+        # 2. Now run a v3 tray holding the new mutex; another v3 launch should reopen, NOT replace
+        new_shutdown = threading.Event()
+        new_ready = threading.Event()
+        reopened = []
+        new_tray = watcher.WindowsTray(
+            cls_name,
+            "http://127.0.0.1:8080/#live=55558.NewToken12345678",
+            new_shutdown,
+            lambda: None,
+            on_ready=new_ready.set,
+            version=3,
+        )
+        new_tray._open_browser = lambda: reopened.append(True)
+
+        def run_new():
+            try:
+                new_tray.run()
+            finally:
+                watcher._release_single_instance_mutex(h_new)
+
+        t_new = threading.Thread(target=run_new)
+        t_new.start()
+        self.assertTrue(new_ready.wait(timeout=3.0), "v3 tray did not start")
+        try:
+            h_dup, replaced_dup = watcher._replace_or_reopen_windows_instance(
+                cls_name,
+                mutex_name=mutex_name,
+                my_version=3,
+                reopen=True,
+                wait_timeout=2.0,
+                take_over_timeout=1.0,
+            )
+            self.assertFalse(replaced_dup, "Same-version v3 launch should not replace v3 tray")
+            self.assertIsNone(h_dup)
+            self.assertFalse(new_shutdown.is_set())
+            deadline = time.monotonic() + 2.0
+            while not reopened and time.monotonic() < deadline:
+                time.sleep(0.02)
+            self.assertEqual(len(reopened), 1, "Same-version launch did not trigger reopen")
+        finally:
+            new_shutdown.set()
+            t_new.join(timeout=2.0)
+
 
 if __name__ == "__main__":
     unittest.main()

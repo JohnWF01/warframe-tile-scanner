@@ -5,7 +5,7 @@
  * validates all payloads from 127.0.0.1 as untrusted input, and manages long-polling.
  */
 
-export const LATEST_WATCHER_VERSION = 2;
+export const LATEST_WATCHER_VERSION = 3;
 export const MIN_WATCHER_VERSION = 1;
 
 const CREDS_KEY = "wfts.live.v1";

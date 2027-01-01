@@ -26,7 +26,7 @@ import urllib.parse
 import webbrowser
 import zlib
 
-WATCHER_VERSION = 2
+WATCHER_VERSION = 3  # Monotonic release number — increment whenever watcher.pyw changes
 
 PROD_ORIGIN = "https://johnwf01.github.io"
 PROD_URL = "https://johnwf01.github.io/warframe-tile-scanner/"
@@ -823,6 +823,23 @@ def _release_single_instance_mutex(handle):
         pass
 
 
+def _parse_tray_window_version(title):
+    """Extract the watcher version from a tray window title.
+    Legacy v2 windows used 'Warframe Tile Scanner Live' without a version suffix."""
+    if not isinstance(title, str):
+        return 0
+    s = title.strip()
+    m = re.search(r"\bv(\d+)\s*$", s)
+    if m:
+        try:
+            return int(m.group(1))
+        except ValueError:
+            return 0
+    if s == "Warframe Tile Scanner Live":
+        return 2
+    return 0
+
+
 def _reopen_existing_windows_instance(class_name, wait_timeout=0.0):
     """Ask an already-running tray instance to open the browser; optionally wait briefly for its HWND."""
     if os.name != "nt":
@@ -852,6 +869,64 @@ def _reopen_existing_windows_instance(class_name, wait_timeout=0.0):
         return True
     except Exception:
         return False
+
+
+def _replace_or_reopen_windows_instance(
+    class_name,
+    mutex_name=SINGLE_INSTANCE_MUTEX,
+    my_version=WATCHER_VERSION,
+    reopen=True,
+    wait_timeout=2.0,
+    take_over_timeout=3.0,
+):
+    """Handle an existing tray instance when SINGLE_INSTANCE_MUTEX is already held.
+    If the running tray is an older version, ask it to close cleanly and acquire the mutex.
+    Otherwise, ask it to reopen the browser (when reopen=True) and return (None, False)."""
+    if os.name != "nt":
+        return None, False
+    try:
+        import ctypes
+        from ctypes import wintypes
+
+        user32 = ctypes.windll.user32
+        user32.FindWindowW.argtypes = [wintypes.LPCWSTR, wintypes.LPCWSTR]
+        user32.FindWindowW.restype = wintypes.HWND
+        user32.GetWindowTextW.argtypes = [wintypes.HWND, wintypes.LPWSTR, ctypes.c_int]
+        user32.GetWindowTextW.restype = ctypes.c_int
+        user32.RegisterWindowMessageW.argtypes = [wintypes.LPCWSTR]
+        user32.RegisterWindowMessageW.restype = wintypes.UINT
+        user32.PostMessageW.argtypes = [wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM]
+        user32.PostMessageW.restype = wintypes.BOOL
+
+        deadline = time.monotonic() + max(0.0, wait_timeout)
+        hwnd = user32.FindWindowW(class_name, None)
+        while not hwnd and time.monotonic() < deadline:
+            time.sleep(0.05)
+            hwnd = user32.FindWindowW(class_name, None)
+        if not hwnd:
+            return None, False
+
+        buf = ctypes.create_unicode_buffer(128)
+        user32.GetWindowTextW(hwnd, buf, 128)
+        running_ver = _parse_tray_window_version(buf.value)
+
+        if running_ver > 0 and my_version > running_ver:
+            user32.PostMessageW(hwnd, WindowsTray.WM_CLOSE, 0, 0)
+            take_deadline = time.monotonic() + max(0.2, take_over_timeout)
+            while time.monotonic() < take_deadline:
+                handle, already_exists = _acquire_single_instance_mutex(mutex_name)
+                if not already_exists:
+                    return handle, True
+                time.sleep(0.05)
+            return None, False
+
+        if reopen:
+            reopen_msg = user32.RegisterWindowMessageW(TRAY_REOPEN_MSG_NAME)
+            if reopen_msg:
+                user32.PostMessageW(hwnd, reopen_msg, 0, 0)
+        return None, False
+    except Exception:
+        return None, False
 
 
 class WindowsTray:
@@ -888,12 +963,13 @@ class WindowsTray:
     ID_QUIT = 1002
     TIMER_POLL_SHUTDOWN = 1
 
-    def __init__(self, class_name, live_url, shutdown_event, wake_cb, on_ready=None):
+    def __init__(self, class_name, live_url, shutdown_event, wake_cb, on_ready=None, version=WATCHER_VERSION):
         self.class_name = class_name
         self.live_url = live_url
         self.shutdown_event = shutdown_event
         self.wake_cb = wake_cb
         self.on_ready = on_ready
+        self.version = version
         self.hwnd = None
         self.hicon = None
         self.custom_icon = False
@@ -1070,7 +1146,7 @@ class WindowsTray:
                     st = self.status_text
                 user32.AppendMenuW(
                     hmenu, self.MF_STRING | self.MF_DISABLED | self.MF_GRAYED, 0,
-                    f"Warframe Tile Scanner (v{WATCHER_VERSION})",
+                    f"Warframe Tile Scanner (v{self.version})",
                 )
                 user32.AppendMenuW(
                     hmenu, self.MF_STRING | self.MF_DISABLED | self.MF_GRAYED, 0,
@@ -1170,8 +1246,13 @@ class WindowsTray:
                 self.hicon = None
             return False
 
+        win_title = (
+            f"Warframe Tile Scanner Live v{self.version}"
+            if self.version >= 3
+            else "Warframe Tile Scanner Live"
+        )
         hwnd = user32.CreateWindowExW(
-            0, self.class_name, "Warframe Tile Scanner Live", 0,
+            0, self.class_name, win_title, 0,
             0, 0, 0, 0, None, None, hinst, None,
         )
         if not hwnd:
@@ -1243,9 +1324,15 @@ def main(argv=None):
     if is_default_singleton:
         mutex_handle, already_exists = _acquire_single_instance_mutex(SINGLE_INSTANCE_MUTEX)
         if already_exists:
-            if not args.no_open:
-                _reopen_existing_windows_instance(tray_class, wait_timeout=2.0)
-            return 0
+            mutex_handle, replaced = _replace_or_reopen_windows_instance(
+                tray_class,
+                mutex_name=SINGLE_INSTANCE_MUTEX,
+                my_version=WATCHER_VERSION,
+                reopen=not args.no_open,
+                wait_timeout=2.0,
+            )
+            if not replaced:
+                return 0
 
     log_path = os.path.abspath(os.path.expanduser(args.log_path)) if args.log_path else detect_ee_log()
     token = secrets.token_urlsafe(16)
