@@ -347,6 +347,18 @@ async function bootstrap() {
   let tooltipH = 0;
 
   const renderer = new MapCanvasRenderer(canvas, {
+    getHudObstacleRect() {
+      if (!hudEl || hudEl.classList.contains("hidden")) return null;
+      const cRect = canvas.getBoundingClientRect();
+      const hRect = hudEl.getBoundingClientRect();
+      if (hRect.width <= 0 || hRect.height <= 0 || cRect.width <= 0 || cRect.height <= 0) return null;
+      return {
+        left: Math.max(0, hRect.left - cRect.left),
+        top: Math.max(0, hRect.top - cRect.top),
+        right: Math.max(0, hRect.right - cRect.left),
+        bottom: Math.max(0, hRect.bottom - cRect.top),
+      };
+    },
     onViewChange({ isTopView }) {
       btnTopView.classList.toggle("active", isTopView);
     },
@@ -626,8 +638,8 @@ async function bootstrap() {
       }
       lastTooltipKey = null;
       tooltipEl.classList.add("hidden");
-      renderer.setLayout(activeSpatial, activeSummary, navToApply);
       refreshPanels(false, true);
+      renderer.setLayout(activeSpatial, activeSummary, navToApply);
       const toastMsg = commitEffect.livePaused
         ? (successToast ? `${successToast} · Live paused` : "Live paused")
         : successToast;

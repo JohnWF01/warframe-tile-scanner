@@ -6,7 +6,7 @@ import zlib from "node:zlib";
 import { fileURLToPath } from "node:url";
 
 import { decodeCustomBase64, decodeLpCode, solveSpatialLayout } from "../src/lp-decoder.js";
-import { buildOrthoViewProjectionMatrix, MapCanvasRenderer } from "../src/renderer.js";
+import { buildOrthoViewProjectionMatrix, computeCameraBasis, computeTightCameraFit, MapCanvasRenderer, projectPoint3D } from "../src/renderer.js";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const ROOT = path.resolve(__dirname, "..");
@@ -299,4 +299,63 @@ test("MapCanvasRenderer labelMode restricts Named to callouts/selection, caches 
     assert.equal(renderer.gpuMeshes.get("r:1")?.meanY, -8.25);
     assert.equal(renderer.gpuMeshes.get("r:0")?.isFallback, true);
   });
+});
+
+test("computeTightCameraFit tightens diagonal framing and avoids top-left HUD obstacle on wide & narrow viewports", () => {
+  const b = computeCameraBasis(35, 44);
+
+  // Diagonal 3-room layout: global AABB is 200x200, but actual rooms form a slim diagonal strip
+  const diagRooms = [
+    [-100, -2, -100, -60, 4, -60],
+    [-20, -2, -20, 20, 4, 20],
+    [60, -2, 60, 100, 4, 100],
+  ];
+  const fitNoHud = computeTightCameraFit(diagRooms, b, 1440, 900, null);
+  assert.ok(fitNoHud && Number.isFinite(fitNoHud.zoom));
+
+  // Verify every room corner projects cleanly inside the viewport
+  const vpNoHud = buildOrthoViewProjectionMatrix([fitNoHud.tx, fitNoHud.ty, fitNoHud.tz], 35, 44, fitNoHud.zoom, 1440, 900);
+  for (const box of diagRooms) {
+    for (const x of [box[0], box[3]]) {
+      for (const y of [box[1], box[4]]) {
+        for (const z of [box[2], box[5]]) {
+          const p = projectPoint3D(x, y, z, vpNoHud.mvp, 1440, 900);
+          assert.ok(p[0] >= 20 && p[0] <= 1420, `Projected X out of bounds: ${p[0]}`);
+          assert.ok(p[1] >= 20 && p[1] <= 880, `Projected Y out of bounds: ${p[1]}`);
+        }
+      }
+    }
+  }
+
+  // Dense square layout that would overlap a top-left HUD card when centered
+  const denseRooms = [
+    [-100, 0, -100, -20, 4, -20],
+    [20, 0, -100, 100, 4, -20],
+    [-100, 0, 20, -20, 4, 100],
+    [20, 0, 20, 100, 4, 100],
+  ];
+  const hudWide = { left: 16, top: 16, right: 320, bottom: 260 };
+  const fitWide = computeTightCameraFit(denseRooms, computeCameraBasis(0, 90), 1440, 900, hudWide);
+  const vpWide = buildOrthoViewProjectionMatrix([fitWide.tx, fitWide.ty, fitWide.tz], 0, 90, fitWide.zoom, 1440, 900);
+  for (const box of denseRooms) {
+    const pMin = projectPoint3D(box[0], box[1], box[5], vpWide.mvp, 1440, 900);
+    const pMax = projectPoint3D(box[3], box[4], box[2], vpWide.mvp, 1440, 900);
+    const sx0 = Math.min(pMin[0], pMax[0]), sx1 = Math.max(pMin[0], pMax[0]);
+    const sy0 = Math.min(pMin[1], pMax[1]), sy1 = Math.max(pMin[1], pMax[1]);
+    const overlaps = sx1 > hudWide.left && sx0 < hudWide.right && sy1 > hudWide.top && sy0 < hudWide.bottom;
+    assert.equal(overlaps, false, `Room should not overlap top-left HUD on wide viewport`);
+  }
+
+  // Narrow portrait viewport (768x900) shifts below the HUD cleanly
+  const hudNarrow = { left: 12, top: 12, right: 340, bottom: 260 };
+  const fitNarrow = computeTightCameraFit(denseRooms, computeCameraBasis(0, 90), 768, 900, hudNarrow);
+  const vpNarrow = buildOrthoViewProjectionMatrix([fitNarrow.tx, fitNarrow.ty, fitNarrow.tz], 0, 90, fitNarrow.zoom, 768, 900);
+  for (const box of denseRooms) {
+    const pMin = projectPoint3D(box[0], box[1], box[5], vpNarrow.mvp, 768, 900);
+    const pMax = projectPoint3D(box[3], box[4], box[2], vpNarrow.mvp, 768, 900);
+    const sx0 = Math.min(pMin[0], pMax[0]), sx1 = Math.max(pMin[0], pMax[0]);
+    const sy0 = Math.min(pMin[1], pMax[1]), sy1 = Math.max(pMin[1], pMax[1]);
+    const overlaps = sx1 > hudNarrow.left && sx0 < hudNarrow.right && sy1 > hudNarrow.top && sy0 < hudNarrow.bottom;
+    assert.equal(overlaps, false, `Room should not overlap top-left HUD on narrow viewport`);
+  }
 });

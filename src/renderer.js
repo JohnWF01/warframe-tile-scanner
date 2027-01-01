@@ -200,6 +200,156 @@ export function buildOrthoViewProjectionMatrix(target, yawDeg, pitchDeg, zoom, w
 }
 
 /**
+ * Computes tight camera-space orthographic framing for a set of per-room 3D bounding boxes
+ * while avoiding overlap with an optional top-left HUD obstacle rect (e.g. #breakdownHud).
+ * Pure function exported for direct unit testing.
+ */
+export function computeTightCameraFit(roomBoxes3D, basis, width, height, hudRect = null) {
+  if (!roomBoxes3D || roomBoxes3D.length === 0 || width <= 0 || height <= 0) return null;
+
+  const b = basis;
+  let minR = Infinity, maxR = -Infinity;
+  let minU = Infinity, maxU = -Infinity;
+  let minF = Infinity, maxF = -Infinity;
+  const projRooms = [];
+
+  for (let i = 0; i < roomBoxes3D.length; i++) {
+    const box = roomBoxes3D[i];
+    let rMin = Infinity, rMax = -Infinity;
+    let uMin = Infinity, uMax = -Infinity;
+    const xs = [box[0], box[3]];
+    const ys = [box[1], box[4]];
+    const zs = [box[2], box[5]];
+    for (let xi = 0; xi < 2; xi++) {
+      const x = xs[xi];
+      for (let yi = 0; yi < 2; yi++) {
+        const y = ys[yi];
+        for (let zi = 0; zi < 2; zi++) {
+          const z = zs[zi];
+          const r = x * b.rx + y * b.ry + z * b.rz;
+          const u = x * b.ux + y * b.uy + z * b.uz;
+          const f = x * b.fx + y * b.fy + z * b.fz;
+          if (r < rMin) rMin = r;
+          if (r > rMax) rMax = r;
+          if (u < uMin) uMin = u;
+          if (u > uMax) uMax = u;
+          if (f < minF) minF = f;
+          if (f > maxF) maxF = f;
+        }
+      }
+    }
+    if (rMin < minR) minR = rMin;
+    if (rMax > maxR) maxR = rMax;
+    if (uMin < minU) minU = uMin;
+    if (uMax > maxU) maxU = uMax;
+    projRooms.push({ rMin, rMax, uMin, uMax });
+  }
+
+  if (!Number.isFinite(minR)) return null;
+
+  const spanR = Math.max(20, maxR - minR);
+  const spanU = Math.max(20, maxU - minU);
+  const midR = (minR + maxR) * 0.5;
+  const midU = (minU + maxU) * 0.5;
+  const midF = (minF + maxF) * 0.5;
+
+  const padX = Math.min(52, Math.max(28, width * 0.04));
+  const padTop = Math.min(52, Math.max(28, height * 0.05));
+  const padBottom = Math.min(64, Math.max(36, height * 0.07));
+  const fullLeft = padX;
+  const fullRight = Math.max(fullLeft + 120, width - padX);
+  const fullTop = padTop;
+  const fullBottom = Math.max(fullTop + 120, height - padBottom);
+
+  const fitBox = (left, top, right, bottom) => {
+    const bw = Math.max(120, right - left);
+    const bh = Math.max(120, bottom - top);
+    const zoom = clamp(Math.min(bw / spanR, bh / spanU), MIN_ZOOM, 12);
+    return { zoom, cx: (left + right) * 0.5, cy: (top + bottom) * 0.5 };
+  };
+
+  const centered = fitBox(fullLeft, fullTop, fullRight, fullBottom);
+
+  let best = centered;
+  if (hudRect && hudRect.right > hudRect.left && hudRect.bottom > hudRect.top) {
+    const hLeft = Math.max(0, hudRect.left - 12);
+    const hTop = Math.max(0, hudRect.top - 12);
+    const hRight = hudRect.right + 18;
+    const hBottom = hudRect.bottom + 18;
+
+    const overlapsHud = (cand) => {
+      for (let i = 0; i < projRooms.length; i++) {
+        const rm = projRooms[i];
+        const sx0 = cand.cx + (rm.rMin - midR) * cand.zoom;
+        const sx1 = cand.cx + (rm.rMax - midR) * cand.zoom;
+        const sy0 = cand.cy - (rm.uMax - midU) * cand.zoom;
+        const sy1 = cand.cy - (rm.uMin - midU) * cand.zoom;
+        if (sx1 > hLeft && sx0 < hRight && sy1 > hTop && sy0 < hBottom) return true;
+      }
+      return false;
+    };
+
+    if (overlapsHud(centered)) {
+      const candidates = [];
+
+      // 1. Minimal horizontal nudge right at full centered zoom (if right-side slack exists)
+      let reqShiftX = 0;
+      let reqShiftY = 0;
+      for (let i = 0; i < projRooms.length; i++) {
+        const rm = projRooms[i];
+        const sx0 = centered.cx + (rm.rMin - midR) * centered.zoom;
+        const sx1 = centered.cx + (rm.rMax - midR) * centered.zoom;
+        const sy0 = centered.cy - (rm.uMax - midU) * centered.zoom;
+        const sy1 = centered.cy - (rm.uMin - midU) * centered.zoom;
+        if (sx1 > hLeft && sx0 < hRight && sy1 > hTop && sy0 < hBottom) {
+          reqShiftX = Math.max(reqShiftX, hRight - sx0);
+          reqShiftY = Math.max(reqShiftY, hBottom - sy0);
+        }
+      }
+      const slackRight = fullRight - (centered.cx + (maxR - midR) * centered.zoom);
+      if (reqShiftX > 0 && reqShiftX <= slackRight) {
+        const nudgedR = { zoom: centered.zoom, cx: centered.cx + reqShiftX, cy: centered.cy };
+        if (!overlapsHud(nudgedR)) candidates.push(nudgedR);
+      }
+      const slackBottom = fullBottom - (centered.cy - (minU - midU) * centered.zoom);
+      if (reqShiftY > 0 && reqShiftY <= slackBottom) {
+        const nudgedD = { zoom: centered.zoom, cx: centered.cx, cy: centered.cy + reqShiftY };
+        if (!overlapsHud(nudgedD)) candidates.push(nudgedD);
+      }
+
+      // 2. Fit cleanly in safe box to the right of HUD (wide screens)
+      if (fullRight - hRight >= 180) {
+        candidates.push(fitBox(hRight, fullTop, fullRight, fullBottom));
+      }
+      // 3. Fit cleanly in safe box below HUD (narrow / portrait screens)
+      if (fullBottom - hBottom >= 180) {
+        candidates.push(fitBox(fullLeft, hBottom, fullRight, fullBottom));
+      }
+
+      if (candidates.length > 0) {
+        // Prefer largest zoom; break ties by smallest displacement from screen center
+        const scx = width * 0.5;
+        const scy = height * 0.5;
+        candidates.sort((a, c) => {
+          if (Math.abs(c.zoom - a.zoom) > 1e-4) return c.zoom - a.zoom;
+          return Math.hypot(a.cx - scx, a.cy - scy) - Math.hypot(c.cx - scx, c.cy - scy);
+        });
+        best = candidates[0];
+      }
+    }
+  }
+
+  const desiredR = midR - (best.cx - width * 0.5) / best.zoom;
+  const desiredU = midU + (best.cy - height * 0.5) / best.zoom;
+  return {
+    tx: desiredR * b.rx + desiredU * b.ux + midF * b.fx,
+    ty: desiredR * b.ry + desiredU * b.uy + midF * b.fy,
+    tz: desiredR * b.rz + desiredU * b.uz + midF * b.fz,
+    zoom: best.zoom,
+  };
+}
+
+/**
  * Projects a 3D world point through a column-major WebGL MVP matrix into CSS screen pixels.
  * Returns [sx, sy, clipW, ndcZ]. `clipW <= 0` means behind camera.
  */
@@ -2590,6 +2740,7 @@ export class MapCanvasRenderer {
     let minX = Infinity, minY = Infinity, minZ = Infinity;
     let maxX = -Infinity, maxY = -Infinity, maxZ = -Infinity;
     let sumY = 0;
+    const roomBoxes = [];
 
     const expand = (x, y, z) => {
       if (x < minX) minX = x;
@@ -2607,9 +2758,18 @@ export class MapCanvasRenderer {
         const b = m.bounds3d;
         expand(b[0], b[1], b[2]);
         expand(b[3], b[4], b[5]);
+        roomBoxes.push(b);
       } else {
         const ry = r.portalCenter[1];
-        for (const pt of r.rectXZ) expand(pt[0], ry, pt[1]);
+        let rx0 = Infinity, rx1 = -Infinity, rz0 = Infinity, rz1 = -Infinity;
+        for (const pt of r.rectXZ) {
+          expand(pt[0], ry, pt[1]);
+          if (pt[0] < rx0) rx0 = pt[0];
+          if (pt[0] > rx1) rx1 = pt[0];
+          if (pt[1] < rz0) rz0 = pt[1];
+          if (pt[1] > rz1) rz1 = pt[1];
+        }
+        if (Number.isFinite(rx0)) roomBoxes.push([rx0, ry - 0.5, rz0, rx1, ry + 0.5, rz1]);
       }
     }
     if (this.options.caps) {
@@ -2621,42 +2781,27 @@ export class MapCanvasRenderer {
           const b = m.bounds3d;
           expand(b[0], b[1], b[2]);
           expand(b[3], b[4], b[5]);
+          roomBoxes.push(b);
         }
       }
     }
 
-    if (!Number.isFinite(minX)) return;
+    if (!Number.isFinite(minX) || roomBoxes.length === 0) return;
     this.layoutMeanY = sumY / this.spatial.rooms.length;
     this.layoutBounds = [minX, minY, minZ, maxX, maxY, maxZ];
     this.layoutRadius = Math.max(40, Math.hypot(maxX - minX, maxY - minY, maxZ - minZ) * 0.5);
 
-    const cx = (minX + maxX) * 0.5;
-    const cy = (minY + maxY) * 0.5;
-    const cz = (minZ + maxZ) * 0.5;
-
     const b = computeCameraBasis(this.goal.yaw, this.goal.pitch);
-    const xs = [minX, maxX], ys = [minY, maxY], zs = [minZ, maxZ];
-    let extR = 0, extU = 0;
-    for (const x of xs) {
-      for (const y of ys) {
-        for (const z of zs) {
-          const dx = x - cx, dy = y - cy, dz = z - cz;
-          extR = Math.max(extR, Math.abs(dx * b.rx + dz * b.rz));
-          extU = Math.max(extU, Math.abs(dx * b.ux + dy * b.uy + dz * b.uz));
-        }
-      }
-    }
+    const hudRect = typeof this.callbacks.getHudObstacleRect === "function"
+      ? this.callbacks.getHudObstacleRect()
+      : null;
+    const fit = computeTightCameraFit(roomBoxes, b, this.width, this.height, hudRect);
+    if (!fit) return;
 
-    const availW = Math.max(180, this.width - 110);
-    const availH = Math.max(180, this.height - 110);
-    const spanR = Math.max(20, extR * 2);
-    const spanU = Math.max(20, extU * 2);
-    const nextZoom = clamp(Math.min(availW / spanR, availH / spanU), MIN_ZOOM, 12);
-
-    this.goal.tx = cx;
-    this.goal.ty = cy;
-    this.goal.tz = cz;
-    this.goal.zoom = nextZoom;
+    this.goal.tx = fit.tx;
+    this.goal.ty = fit.ty;
+    this.goal.tz = fit.tz;
+    this.goal.zoom = fit.zoom;
 
     if (instant) {
       this._autoTransition = false;
