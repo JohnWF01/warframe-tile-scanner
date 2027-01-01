@@ -1192,7 +1192,7 @@ void main() {
   vWorldPos = aPos;
   vNormal = aNormal;
   vColor = row0.rgb;
-  vStyle = vec3(row0.a, row2.r, uIsSlab > 0.5 ? 0.98 : row2.g);
+  vStyle = vec3(row0.a, row2.r, uIsSlab > 0.5 ? 1.0 : row2.g);
   gl_Position = uMVP * vec4(aPos, 1.0);
 }
 `;
@@ -3264,7 +3264,7 @@ export class MapCanvasRenderer {
         edgeAlpha = isSelected || isHovered ? 1.0 : capIdleEdgeAlpha;
         visible = showCaps ? 1.0 : 0.0;
       }
-      const floorAlpha = it.isFallback ? 0.45 : 0.97;
+      const floorAlpha = it.isFallback ? 0.45 : 1.0;
 
       // Row 0: floor RGB + tint
       data[off0]     = toByte(rgb[0]);
@@ -3401,7 +3401,8 @@ export class MapCanvasRenderer {
     gl.activeTexture(gl.TEXTURE2);
     gl.bindTexture(gl.TEXTURE_2D, this.paperTex);
 
-    // 0b. Fullscreen Aged Washi Scroll & Sumi-Mist Backdrop (1 quad, 0.08ms, no depth write)
+    // 0b. Fullscreen Aged Washi Scroll & Sumi-Mist Backdrop (1 quad, 0.08ms, no depth write, opaque)
+    gl.disable(gl.BLEND);
     if (this.backdropProg && this.gridVao) {
       gl.useProgram(this.backdropProg);
       gl.depthMask(false);
@@ -3460,6 +3461,7 @@ export class MapCanvasRenderer {
       }
 
       // 2. Batched Lines: Slab Dark Underside Rims + Visible 1px Borders (2 draw calls!)
+      gl.enable(gl.BLEND);
       if ((batch.rimVao && batch.rimCount > 0) || (batch.lineVao && batch.lineCount > 0)) {
         gl.useProgram(this.lineProg);
         gl.uniformMatrix4fv(this.lineLoc.uMVP, false, mvp);
@@ -3488,6 +3490,7 @@ export class MapCanvasRenderer {
 
     // 3. Procedural CAD reference floor grid — sits strictly beneath the lowest floor,
     // depth-tested against opaque rooms and faded smoothly when looking from underneath
+    gl.enable(gl.BLEND);
     const gridAlphaScale = clamp((this.cam.pitch + 10) / 12, 0, 1);
     if (gridAlphaScale > 0.005) {
       const visibleSpanM = Math.max(this.width, this.height) / Math.max(0.15, zoom);
