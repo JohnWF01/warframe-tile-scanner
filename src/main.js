@@ -1528,7 +1528,7 @@ async function bootstrap() {
   const CONTINUOUS_KEYS = new Set([
     "w", "a", "s", "d",
     "arrowup", "arrowdown", "arrowleft", "arrowright",
-    "pageup", "pagedown", "+", "=", "-", "_",
+    "+", "=", "-", "_",
   ]);
 
   const isTypingTarget = (el) => {
@@ -1559,12 +1559,6 @@ async function bootstrap() {
       successToast: wasInWorkspace ? "Loaded .lp from clipboard" : "",
     });
   });
-
-  const isFormControl = (el) => {
-    if (!el) return false;
-    const tag = el.tagName;
-    return tag === "INPUT" || tag === "BUTTON" || tag === "SELECT" || tag === "TEXTAREA";
-  };
 
   window.addEventListener("keydown", (e) => {
     if (e.ctrlKey || e.metaKey) return;
@@ -1602,16 +1596,9 @@ async function bootstrap() {
 
     renderer.setModifiers(e.shiftKey, e.altKey);
 
-    // Let range sliders, checkboxes, and buttons keep native Space/Arrow/Home/PageUp/PageDown behavior
-    if (k === " " && !isFormControl(e.target)) {
-      e.preventDefault();
-      renderer.setHeldKey(" ", true, e);
-      return;
-    }
-
+    // Let range sliders keep native Arrow/Home behavior
     if (CONTINUOUS_KEYS.has(k)) {
-      if (e.target?.tagName === "INPUT" && e.target.type === "range"
-          && (k.startsWith("arrow") || k === "pageup" || k === "pagedown")) {
+      if (e.target?.tagName === "INPUT" && e.target.type === "range" && k.startsWith("arrow")) {
         return;
       }
       e.preventDefault();
@@ -1625,10 +1612,6 @@ async function bootstrap() {
       const isTop = renderer.toggleTopView();
       btnTopView.classList.toggle("active", isTop);
     } else if (k === "1" || e.code === "Digit1" || e.code === "Numpad1") {
-      renderer.setViewPreset(e.shiftKey ? "back" : "front");
-    } else if (k === "3" || e.code === "Digit3" || e.code === "Numpad3") {
-      renderer.setViewPreset(e.shiftKey ? "left" : "right");
-    } else if (k === "0" || e.code === "Digit0" || e.code === "Numpad0") {
       renderer.setViewPreset("iso");
     } else if (k === "f") {
       if (e.shiftKey && selection) {
@@ -1670,7 +1653,7 @@ async function bootstrap() {
       if (k !== "-" && k !== "_") renderer.setHeldKey(k, false, e);
       return;
     }
-    if (k === " " || CONTINUOUS_KEYS.has(k)) {
+    if (CONTINUOUS_KEYS.has(k)) {
       renderer.setHeldKey(k, false, e);
     }
   });

@@ -1241,7 +1241,6 @@ export class MapCanvasRenderer {
     this.heldKeys = new Set();
     this.shiftHeld = false;
     this.altHeld = false;
-    this._lastMiddleClickMs = 0;
 
     // Animation loop state
     this.rafId = 0;
@@ -1884,11 +1883,8 @@ export class MapCanvasRenderer {
       // Orthographic CAD Controls:
       // - Left Drag / Middle Drag: Ground-locked XZ pan (free 3D screen-plane pan when side-on)
       // - Right Drag (or Shift+Drag): Zero-jump center-ray turntable orbit (-90°..+90° pitch)
-      // - Alt+Drag: Pure vertical elevation (Y)
       let mode = "pan";
-      if (e.altKey) {
-        mode = "elevate";
-      } else if (e.button === 2 || (e.shiftKey && (e.button === 0 || e.button === 1))) {
+      if (e.button === 2 || (e.shiftKey && (e.button === 0 || e.button === 1))) {
         mode = "orbit";
       }
 
@@ -1911,7 +1907,7 @@ export class MapCanvasRenderer {
         moved: false,
         button: e.button,
       };
-      this.canvas.style.cursor = mode === "elevate" ? "ns-resize" : (mode === "orbit" ? "grabbing" : "move");
+      this.canvas.style.cursor = mode === "orbit" ? "grabbing" : "move";
     });
 
     this.canvas.addEventListener("pointermove", (e) => {
@@ -1959,12 +1955,6 @@ export class MapCanvasRenderer {
             this.savedIsoPitch = this.cam.pitch;
           }
           this._notifyViewChange();
-        } else if (this.drag.mode === "elevate") {
-          const invZ = 1 / Math.max(0.05, this.cam.zoom);
-          this.goal.ty = this.cam.ty + (-dy * invZ);
-          this._clampTargetToBounds();
-          this.cam.ty = this.goal.ty;
-          this._syncTargetArray();
         } else {
           this._panTargetByScreenDelta(dx, dy, true);
         }
@@ -2006,18 +1996,6 @@ export class MapCanvasRenderer {
       if (e.type === "pointercancel") return;
 
       const wasClick = !dragInfo.moved && dragInfo.button === 0;
-      const wasMiddleClick = !dragInfo.moved && dragInfo.button === 1;
-
-      if (wasMiddleClick) {
-        const now = performance.now();
-        if (now - this._lastMiddleClickMs < 360) {
-          this.fitView();
-          this._lastMiddleClickMs = 0;
-        } else {
-          this._lastMiddleClickMs = now;
-        }
-        return;
-      }
 
       if (wasClick) {
         const rect = this.canvas.getBoundingClientRect();
@@ -2088,7 +2066,7 @@ export class MapCanvasRenderer {
       }
     });
 
-    // Smooth pixel-locked cursor zoom + Shift/Alt+Scroll vertical Y
+    // Smooth pixel-locked cursor zoom
     this.canvas.addEventListener("wheel", (e) => {
       e.preventDefault();
       this._userMovedSinceLayout = true;
@@ -2098,15 +2076,6 @@ export class MapCanvasRenderer {
       else if (e.deltaMode === 2) rawDelta *= 320;
       const delta = clamp(rawDelta, -180, 180);
       if (!delta) return;
-
-      if ((e.shiftKey || e.altKey) && !e.ctrlKey) {
-        this._clearZoomGesture(false);
-        const invZ = 1 / Math.max(0.05, this.goal.zoom);
-        this.goal.ty += -delta * 0.1575 * this.camSettings.zoomSensitivity * invZ;
-        this._clampTargetToBounds();
-        this.scheduleRender();
-        return;
-      }
 
       const rect = this.canvas.getBoundingClientRect();
       const mx = e.clientX - rect.left;
@@ -2718,8 +2687,6 @@ export class MapCanvasRenderer {
       - (this.heldKeys.has("s") || this.heldKeys.has("arrowdown") ? 1 : 0);
     const strafe = (this.heldKeys.has("d") || this.heldKeys.has("arrowright") ? 1 : 0)
       - (this.heldKeys.has("a") || this.heldKeys.has("arrowleft") ? 1 : 0);
-    const vertical = (this.heldKeys.has(" ") || this.heldKeys.has("pageup") ? 1 : 0)
-      - (this.heldKeys.has("pagedown") ? 1 : 0);
     const zoomDir = (this.heldKeys.has("=") || this.heldKeys.has("+") ? 1 : 0)
       - (this.heldKeys.has("-") || this.heldKeys.has("_") ? 1 : 0);
 
@@ -2740,11 +2707,6 @@ export class MapCanvasRenderer {
         this.goal.tx += forward * dirSign * moveM * gFwdX;
         this.goal.tz += forward * dirSign * moveM * gFwdZ;
       }
-      moved = true;
-    }
-
-    if (vertical !== 0) {
-      this.goal.ty += vertical * moveM * 0.85;
       moved = true;
     }
 
