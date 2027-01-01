@@ -31,7 +31,7 @@
   <link rel="preconnect" href="https://fonts.googleapis.com" />
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
   <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Anton&family=IBM+Plex+Mono:wght@400;500;600;700&family=Inter:wght@400;500;600;700&display=swap" />
-  <link rel="stylesheet" href="./styles/app.css?v=4" />
+  <link rel="stylesheet" href="./styles/app.css?v=5" />
   <link rel="modulepreload" href="./src/main.js" />
   <link rel="modulepreload" href="./src/data-store.js" />
   <link rel="modulepreload" href="./src/lp-decoder.js" />
@@ -112,12 +112,17 @@
           <span class="brand-title">TILE <span class="brand-accent">SCANNER</span></span>
         </div>
         <span class="toolbar-sep" aria-hidden="true"></span>
-        <button type="button" id="btnOpenLog" class="tb-btn" title="Open EE.log (or drop file anywhere)">
-          <svg class="ui-icon" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-            <path d="M2.2 4.8A1.3 1.3 0 0 1 3.5 3.5h2.6l1.3 1.3h5.1A1.3 1.3 0 0 1 13.8 6.1v5.6A1.3 1.3 0 0 1 12.5 13h-9a1.3 1.3 0 0 1-1.3-1.3V4.8z" />
-          </svg>
-          <span class="btn-text">Open Log</span>
-        </button>
+        <div class="tb-split" role="group" aria-label="Open layout">
+          <button type="button" id="btnOpenLog" class="tb-btn tb-split-main" title="Open EE.log (or drop file anywhere)">
+            <svg class="ui-icon" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <path d="M2.2 4.8A1.3 1.3 0 0 1 3.5 3.5h2.6l1.3 1.3h5.1A1.3 1.3 0 0 1 13.8 6.1v5.6A1.3 1.3 0 0 1 12.5 13h-9a1.3 1.3 0 0 1-1.3-1.3V4.8z" />
+            </svg>
+            <span class="btn-text">Open Log</span>
+          </button>
+          <button type="button" id="btnOpenLp" class="tb-btn tb-split-sub" title="Load a .lp string (or press Ctrl+V anywhere)" aria-haspopup="dialog" aria-expanded="false" aria-controls="lpPop">
+            <span class="btn-text">.lp</span>
+          </button>
+        </div>
         <button type="button" id="btnLive" class="tb-btn btn-live" title="Live EE.log auto-update mode">
           <span class="live-dot" id="topbarLiveDot" aria-hidden="true"></span>
           <span class="btn-text">Live</span>
@@ -235,6 +240,26 @@
           </button>
         </div>
       </main>
+    </div>
+  </div>
+
+  <!-- Floating Load .lp Popover -->
+  <div id="lpPop" class="lp-pop ds-popover hidden" role="dialog" aria-label="Load .lp Layout">
+    <div class="popover-head">
+      <span class="popover-title">Load .lp</span>
+      <button type="button" id="btnCloseLpPop" class="close-icon-btn" title="Close (Esc)" aria-label="Close Load .lp">
+        <svg viewBox="0 0 14 14" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" aria-hidden="true">
+          <line x1="3.5" y1="3.5" x2="10.5" y2="10.5" />
+          <line x1="10.5" y1="3.5" x2="3.5" y2="10.5" />
+        </svg>
+      </button>
+    </div>
+    <div class="lp-pop-body">
+      <div class="lp-pop-row">
+        <input type="text" id="workspaceLpInput" class="lp-pop-input mono" placeholder="/Lotus/Levels/Proc/.../*.lp" spellcheck="false" autocomplete="off" />
+        <button type="button" id="btnWorkspaceLoadLp" class="ds-btn ds-btn-primary lp-pop-btn">Load</button>
+      </div>
+      <div id="lpPopHint" class="lp-pop-hint">Tip: press <kbd class="kbd">Ctrl+V</kbd> anywhere to load a .lp string</div>
     </div>
   </div>
 
@@ -357,6 +382,7 @@
           <div class="help-row"><span>Clean / Exos / Labels</span><span class="kbd">C / E / L</span></div>
           <div class="help-row"><span>Deselect / Close</span><span class="kbd">Esc</span></div>
           <div class="help-row"><span>Reload EE.log</span><span class="kbd">Drop anywhere</span></div>
+          <div class="help-row"><span>Paste .lp string</span><span class="kbd">Ctrl+V</span></div>
         </div>
       </div>
       <div class="help-footer">

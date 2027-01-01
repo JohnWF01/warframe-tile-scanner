@@ -893,3 +893,75 @@ export async function parseLogFile(file, onProgress, options = {}) {
   const lineCount = newlineCount + (lastByte === 10 ? 0 : 1);
   return { runs, lineCount };
 }
+
+/**
+ * Parses direct user-pasted layout input:
+ * - bare `/Lotus/Levels/Proc/<Region>/<Mission>/<code>.lp` paths (with optional quotes/backticks)
+ * - EE.log lines or short multi-line EE.log snippets (picking the latest layout & optional node)
+ * - share URLs or `#lp=...&node=...` fragments
+ * @param {string} rawText
+ * @returns {{ entry: { fullPath: string, levelPath: string, region: string, mission: string, code: string }, nodeId: string } | null}
+ */
+export function parseDirectLpInput(rawText) {
+  if (typeof rawText !== "string") return null;
+  const trimmed = rawText.trim();
+  if (!trimmed || trimmed.length > MAX_LINE_CHARS) return null;
+
+  const unwrapped = trimmed.replace(/^["'`]+|["'`]+$/g, "").trim();
+  const direct = extractLayoutEntry(unwrapped);
+  if (direct) {
+    return { entry: direct, nodeId: "" };
+  }
+
+  const hashIdx = unwrapped.indexOf("#");
+  const fragBody = hashIdx !== -1
+    ? unwrapped.slice(hashIdx + 1)
+    : (unwrapped.startsWith("lp=") ? unwrapped : "");
+  if (fragBody && fragBody.includes("lp=")) {
+    let lpVal = "";
+    let nodeVal = "";
+    for (const part of fragBody.split("&")) {
+      if (!part) continue;
+      const eq = part.indexOf("=");
+      if (eq === -1) continue;
+      try {
+        const key = decodeURIComponent(part.slice(0, eq));
+        if (key === "lp") lpVal = decodeURIComponent(part.slice(eq + 1));
+        else if (key === "node") nodeVal = decodeURIComponent(part.slice(eq + 1));
+      } catch {
+        // ignore malformed percent sequences
+      }
+    }
+    const fromHash = lpVal ? extractLayoutEntry(lpVal) : null;
+    if (fromHash) {
+      const parsedNode = nodeVal ? parsePrefixedNodeAt(nodeVal, 0) : null;
+      const cleanNode = parsedNode && parsedNode.cur === nodeVal.length ? parsedNode.nodeId : "";
+      return { entry: fromHash, nodeId: cleanNode };
+    }
+  }
+
+  if (trimmed.includes("\n") || trimmed.includes("\r")) {
+    const lines = trimmed.split(/\r?\n/);
+    let lastEntry = null;
+    let lastNode = "";
+    let activeNode = "";
+    for (let i = 0; i < lines.length && i < 200; i++) {
+      const line = lines[i];
+      const launch = extractNodeLaunch(line);
+      if (launch) {
+        activeNode = launch.nodeId;
+        continue;
+      }
+      const entry = extractLayoutEntry(line.replace(/^["'`]+|["'`]+$/g, ""));
+      if (entry) {
+        lastEntry = entry;
+        lastNode = activeNode;
+      }
+    }
+    if (lastEntry) {
+      return { entry: lastEntry, nodeId: lastNode };
+    }
+  }
+
+  return null;
+}

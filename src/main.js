@@ -5,7 +5,7 @@
 
 import { StaticMapStore } from "./data-store.js";
 import { RoomLabelStore, normalizeHexColor } from "./room-labels.js";
-import { extractLayoutEntry, parseLogFile } from "./log-parser.js";
+import { extractLayoutEntry, parseDirectLpInput, parseLogFile } from "./log-parser.js";
 import {
   LiveBridge,
   getLiveTabMode,
@@ -118,6 +118,12 @@ async function bootstrap() {
   const roomEditorPopEl = document.getElementById("roomEditorPop");
 
   const btnOpenLog = document.getElementById("btnOpenLog");
+  const btnOpenLp = document.getElementById("btnOpenLp");
+  const lpPop = document.getElementById("lpPop");
+  const btnCloseLpPop = document.getElementById("btnCloseLpPop");
+  const workspaceLpInput = document.getElementById("workspaceLpInput");
+  const btnWorkspaceLoadLp = document.getElementById("btnWorkspaceLoadLp");
+  const lpPopHint = document.getElementById("lpPopHint");
   const btnLive = document.getElementById("btnLive");
   const topbarLiveDot = document.getElementById("topbarLiveDot");
   const livePop = document.getElementById("livePop");
@@ -750,9 +756,9 @@ async function bootstrap() {
     }
   }
 
-  async function loadDirectLp(rawInput, nodeId = "", updateHash = true) {
-    const parsed = extractLayoutEntry(rawInput);
-    if (!parsed) {
+  async function loadDirectLp(rawInput, nodeId = "", updateHash = true, { successToast = "" } = {}) {
+    const parsedInput = parseDirectLpInput(rawInput);
+    if (!parsedInput) {
       const onLanding = !landingView.classList.contains("hidden");
       if (onLanding) {
         cancelActiveScan();
@@ -764,15 +770,15 @@ async function bootstrap() {
       } else {
         showToast("Invalid .lp path");
       }
-      return;
+      return false;
     }
     const nextRun = {
       id: 1,
-      nodeId: nodeId || "",
-      ...parsed,
+      nodeId: nodeId || parsedInput.nodeId || "",
+      ...parsedInput.entry,
       logTimeSec: null,
     };
-    await loadRun(nextRun, { updateHash });
+    return loadRun(nextRun, { updateHash, successToast });
   }
 
   // Use native <input type="file"> directly so Chromium browsers don't block %LOCALAPPDATA%\Warframe
@@ -895,7 +901,7 @@ async function bootstrap() {
 
   const loadManualDirectLp = () => {
     const raw = pasteLpInput.value;
-    if (extractLayoutEntry(raw)) {
+    if (parseDirectLpInput(raw)) {
       manualLoadInitiated = true;
       if (liveBridge.status !== "idle" || liveBridge.isProbing) {
         liveBridge.disconnect({ forget: liveBridge.status === "error" });
@@ -1040,7 +1046,83 @@ async function bootstrap() {
   });
   bindToggle(chkExos, "exos");
 
-  // Floating Settings, Help & Live popovers
+  // Floating Load .lp, Settings, Help & Live popovers
+  const DEFAULT_LP_HINT_HTML = 'Tip: press <kbd class="kbd">Ctrl+V</kbd> anywhere to load a .lp string';
+
+  const resetLpPopError = () => {
+    workspaceLpInput?.classList.remove("invalid");
+    if (lpPopHint) {
+      lpPopHint.classList.remove("error");
+      lpPopHint.innerHTML = DEFAULT_LP_HINT_HTML;
+    }
+  };
+
+  const closeLpPop = ({ restoreFocus = false } = {}) => {
+    if (lpPop && !lpPop.classList.contains("hidden")) {
+      lpPop.classList.add("hidden");
+      btnOpenLp?.classList.remove("active");
+      btnOpenLp?.setAttribute("aria-expanded", "false");
+      resetLpPopError();
+      if (restoreFocus) btnOpenLp?.focus({ preventScroll: true });
+    }
+  };
+
+  const openLpPop = () => {
+    closeLivePop();
+    closeSettingsPop();
+    closeHelpPop();
+    if (!lpPop) return;
+    resetLpPopError();
+    lpPop.classList.remove("hidden");
+    btnOpenLp?.classList.add("active");
+    btnOpenLp?.setAttribute("aria-expanded", "true");
+    if (workspaceLpInput) {
+      workspaceLpInput.focus({ preventScroll: true });
+      workspaceLpInput.select();
+    }
+  };
+
+  const submitWorkspaceLp = () => {
+    const raw = workspaceLpInput?.value || "";
+    const parsedInput = parseDirectLpInput(raw);
+    if (!parsedInput) {
+      workspaceLpInput?.classList.add("invalid");
+      if (lpPopHint) {
+        lpPopHint.textContent = "Paste a valid /Lotus/Levels/Proc/.../*.lp path or share link.";
+        lpPopHint.classList.add("error");
+      }
+      workspaceLpInput?.focus({ preventScroll: true });
+      return;
+    }
+    manualLoadInitiated = true;
+    if (liveBridge.status !== "idle" || liveBridge.isProbing) {
+      liveBridge.disconnect({ forget: liveBridge.status === "error" });
+    }
+    if (workspaceLpInput) workspaceLpInput.value = "";
+    closeLpPop();
+    loadDirectLp(parsedInput.entry.fullPath, parsedInput.nodeId, true, {
+      successToast: "Loaded .lp layout",
+    });
+  };
+
+  btnOpenLp?.addEventListener("click", (e) => {
+    e.stopPropagation();
+    if (lpPop?.classList.contains("hidden")) {
+      openLpPop();
+    } else {
+      closeLpPop();
+    }
+  });
+  btnCloseLpPop?.addEventListener("click", () => closeLpPop({ restoreFocus: true }));
+  btnWorkspaceLoadLp?.addEventListener("click", submitWorkspaceLp);
+  workspaceLpInput?.addEventListener("input", resetLpPopError);
+  workspaceLpInput?.addEventListener("keydown", (e) => {
+    if (e.key === "Enter") {
+      e.preventDefault();
+      submitWorkspaceLp();
+    }
+  });
+
   const closeLivePop = () => {
     if (livePop && !livePop.classList.contains("hidden")) {
       livePop.classList.add("hidden");
@@ -1050,6 +1132,7 @@ async function bootstrap() {
   };
 
   const openLivePop = (centered = false) => {
+    closeLpPop();
     closeSettingsPop();
     closeHelpPop();
     if (!livePop) return;
@@ -1103,6 +1186,7 @@ async function bootstrap() {
   btnSettings.addEventListener("click", (e) => {
     e.stopPropagation();
     const willOpen = settingsPop.classList.contains("hidden");
+    closeLpPop();
     closeHelpPop();
     closeLivePop();
     if (willOpen) {
@@ -1117,6 +1201,7 @@ async function bootstrap() {
   btnHelp.addEventListener("click", (e) => {
     e.stopPropagation();
     const willOpen = helpPop.classList.contains("hidden");
+    closeLpPop();
     closeSettingsPop();
     closeLivePop();
     if (willOpen) {
@@ -1130,6 +1215,12 @@ async function bootstrap() {
 
   document.addEventListener("click", (e) => {
     const path = typeof e.composedPath === "function" ? e.composedPath() : [];
+    if (lpPop && !lpPop.classList.contains("hidden")
+        && !lpPop.contains(e.target)
+        && !path.includes(lpPop)
+        && !btnOpenLp?.contains(e.target)) {
+      closeLpPop();
+    }
     if (livePop && !livePop.classList.contains("hidden")
         && !livePop.contains(e.target)
         && !path.includes(livePop)
@@ -1158,6 +1249,7 @@ async function bootstrap() {
     roomNamesSummaryEl.textContent = String(cnt);
   }
   function openRoomNamesModal() {
+    closeLpPop();
     closeSettingsPop();
     closeHelpPop();
     closeLivePop();
@@ -1219,11 +1311,35 @@ async function bootstrap() {
 
   const isTypingTarget = (el) => {
     if (!el) return false;
+    if (el.isContentEditable) return true;
     const tag = el.tagName;
     if (tag === "TEXTAREA" || tag === "SELECT") return true;
     if (tag === "INPUT" && el.type !== "checkbox" && el.type !== "range") return true;
     return false;
   };
+
+  // Global Ctrl+V paste to load a .lp string or share URL directly from clipboard
+  window.addEventListener("paste", (e) => {
+    if (!roomNamesModal.classList.contains("hidden")) return;
+    if (isTypingTarget(e.target) || isTypingTarget(document.activeElement)) return;
+    const text = e.clipboardData?.getData("text/plain") || "";
+    const parsedInput = parseDirectLpInput(text);
+    if (!parsedInput) return;
+    e.preventDefault();
+    closeColorPicker();
+    closeLpPop();
+    closeLivePop();
+    closeSettingsPop();
+    closeHelpPop();
+    manualLoadInitiated = true;
+    if (liveBridge.status !== "idle" || liveBridge.isProbing) {
+      liveBridge.disconnect({ forget: liveBridge.status === "error" });
+    }
+    const wasInWorkspace = landingView.classList.contains("hidden");
+    loadDirectLp(parsedInput.entry.fullPath, parsedInput.nodeId, true, {
+      successToast: wasInWorkspace ? "Loaded .lp from clipboard" : "",
+    });
+  });
 
   const isFormControl = (el) => {
     if (!el) return false;
@@ -1245,6 +1361,10 @@ async function bootstrap() {
     if (k === "escape") {
       if (!roomNamesModal.classList.contains("hidden")) {
         closeRoomNamesModal();
+        return;
+      }
+      if (lpPop && !lpPop.classList.contains("hidden")) {
+        closeLpPop({ restoreFocus: true });
         return;
       }
       closeColorPicker();

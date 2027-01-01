@@ -500,6 +500,7 @@ button.active {
    ========================================================================= */
 
 .app-shell,
+.lp-pop,
 .live-pop,
 .settings-pop,
 .help-pop,
@@ -514,6 +515,7 @@ button.active {
 }
 
 .app-shell .mono,
+.lp-pop .mono,
 .live-pop .mono,
 .settings-pop .mono,
 .help-pop .mono,
@@ -697,6 +699,33 @@ button.active {
   background: #171614;
   border-color: #46433e;
   color: #ffffff;
+}
+
+/* Split Toolbar Button (Open Log | .lp) */
+.tb-split {
+  display: inline-flex;
+  align-items: center;
+}
+
+.app-shell .tb-split-main {
+  border-top-right-radius: 0;
+  border-bottom-right-radius: 0;
+}
+
+.app-shell .tb-split-sub {
+  border-top-left-radius: 0;
+  border-bottom-left-radius: 0;
+  margin-left: -1px;
+  padding: 0 7px;
+  color: var(--ds-text-subtle);
+}
+
+.app-shell .tb-split-main:hover,
+.app-shell .tb-split-main:focus-visible,
+.app-shell .tb-split-sub:hover,
+.app-shell .tb-split-sub:focus-visible,
+.app-shell .tb-split-sub.active {
+  z-index: 1;
 }
 
 .app-shell .tb-btn.active::after,
@@ -1414,6 +1443,76 @@ button.active {
   background: var(--ds-danger);
   border-color: var(--ds-danger);
   color: #ffffff;
+}
+
+/* =========================================================================
+   Load .lp Popover
+   ========================================================================= */
+.lp-pop {
+  position: fixed;
+  top: calc(var(--topbar-h) + 8px);
+  left: 14px;
+  z-index: 72;
+  width: 380px;
+  max-width: calc(100vw - 24px);
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+  animation: dsPopIn 100ms var(--ds-ease);
+}
+
+.lp-pop-body {
+  padding: 12px 14px 13px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.lp-pop-row {
+  display: flex;
+  align-items: stretch;
+  gap: 6px;
+}
+
+.lp-pop-input {
+  flex: 1;
+  min-width: 0;
+  height: 30px;
+  padding: 0 9px;
+  background: var(--ds-surface-sunken);
+  border: 1px solid var(--ds-border-control);
+  border-radius: var(--ds-radius-sm);
+  color: var(--ds-text);
+  font-size: 11.5px;
+  transition: border-color 90ms ease;
+}
+
+.lp-pop-input::placeholder {
+  color: var(--ds-text-muted);
+}
+
+.lp-pop-input:focus {
+  outline: none;
+  border-color: var(--ds-accent);
+}
+
+.lp-pop-input.invalid {
+  border-color: var(--ds-danger);
+}
+
+.lp-pop-btn {
+  flex-shrink: 0;
+  padding: 0 13px;
+}
+
+.lp-pop-hint {
+  font-size: 11px;
+  line-height: 1.4;
+  color: var(--ds-text-muted);
+}
+
+.lp-pop-hint.error {
+  color: var(--ds-danger-text);
 }
 
 /* =========================================================================

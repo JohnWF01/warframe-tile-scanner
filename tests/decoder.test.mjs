@@ -5,7 +5,7 @@ import path from "node:path";
 import zlib from "node:zlib";
 import { fileURLToPath } from "node:url";
 
-import { extractLayoutEntry, extractNodeId, parseLogFile, parseLogText } from "../src/log-parser.js";
+import { extractLayoutEntry, extractNodeId, parseDirectLpInput, parseLogFile, parseLogText } from "../src/log-parser.js";
 import { decodeCustomBase64, decodeLpCode, solveSpatialLayout, computeMainPath } from "../src/lp-decoder.js";
 import { predictGuaranteedNavPack, StaticMapStore } from "../src/data-store.js";
 import { hexToRgba, RoomLabelStore } from "../src/room-labels.js";
@@ -1367,4 +1367,34 @@ test("renderer resizes on devicePixelRatio matchMedia change", async () => {
     globalThis.requestAnimationFrame = prevRAF;
     globalThis.cancelAnimationFrame = prevCAF;
   }
+});
+
+test("parseDirectLpInput accepts bare .lp paths, EE.log lines, share URLs, and multi-line snippets", () => {
+  const lpPath = "/Lotus/Levels/Proc/Zariman/ZarimanDirectionalSurvival/LHARJtAFkiAEToSBONtPQXYHZjMCcRACEAAhAEA.lp";
+
+  // Bare path (and wrapped in backticks/quotes)
+  const bare = parseDirectLpInput(`  \`${lpPath}\`  `);
+  assert.equal(bare?.entry.fullPath, lpPath);
+  assert.equal(bare?.nodeId, "");
+
+  // Share URL with percent-encoded slashes and '+' preserved
+  const lpWithPlus = "/Lotus/Levels/Proc/Zariman/ZarimanDirectionalSurvival/LHJoo4AVlCEhZCTmQ6L+pAJgKCbEyiAAIAgCEAA.lp";
+  const shareUrl = `https://johnwf01.github.io/warframe-tile-scanner/#lp=${encodeURIComponent(lpWithPlus)}&node=SolNode232`;
+  const fromUrl = parseDirectLpInput(shareUrl);
+  assert.equal(fromUrl?.entry.fullPath, lpWithPlus);
+  assert.equal(fromUrl?.nodeId, "SolNode232");
+
+  // Multi-line EE.log snippet preserves launch nodeId and picks latest .lp
+  const snippet = [
+    "142.100 Sys [Info]: launching level for SolNode232 (/Lotus/Levels/Proc/Zariman/ZarimanDirectionalSurvival)",
+    `143.250 Sys [Info]: ${lpPath}`,
+  ].join("\n");
+  const fromSnippet = parseDirectLpInput(snippet);
+  assert.equal(fromSnippet?.entry.fullPath, lpPath);
+  assert.equal(fromSnippet?.nodeId, "SolNode232");
+
+  // Unrelated clipboard text returns null cleanly
+  assert.equal(parseDirectLpInput("hello world"), null);
+  assert.equal(parseDirectLpInput("https://example.com/#foo=bar"), null);
+  assert.equal(parseDirectLpInput(""), null);
 });
