@@ -43,13 +43,16 @@ const SUN_LEN = Math.hypot(0.28, 0.91, 0.31);
 const SUN_DIR = [0.28 / SUN_LEN, 0.91 / SUN_LEN, 0.31 / SUN_LEN];
 
 export const DEFAULT_CATEGORY_COLORS = {
+  // Core (always present): vivid, high-contrast hues
   S: "#4ade80",
   E: "#fb923c",
-  O: "#2dd4bf",
-  B: "#e879f9",
-  C: "#64748b",
-  D: "#818cf8",
-  DEFAULT: "#6ba6d8",
+  DEFAULT: "#60a5fa",
+  // Connectors: neutral grey (less blue/brighter than the dim slate caps)
+  C: "#8e96a3",
+  // Rare/unique rooms: distinct accent hues that stand out when present
+  O: "#facc15",
+  B: "#f43f5e",
+  D: "#a78bfa",
   EXO: "#26d4c8",
   DOOR: "#e2e8f0",
 };
@@ -57,15 +60,27 @@ export const DEFAULT_CATEGORY_COLORS = {
 const CATEGORY_COLORS = {
   S: { stroke: "#4ade80", fill: "rgba(74, 222, 128, 0.14)", badge: "#4ade80" },
   E: { stroke: "#fb923c", fill: "rgba(251, 146, 60, 0.14)", badge: "#fb923c" },
-  O: { stroke: "#2dd4bf", fill: "rgba(45, 212, 191, 0.13)", badge: "#2dd4bf" },
-  B: { stroke: "#e879f9", fill: "rgba(232, 121, 249, 0.13)", badge: "#e879f9" },
-  C: { stroke: "#64748b", fill: "rgba(100, 116, 139, 0.08)", badge: "#94a3b8" },
-  L: { stroke: "#64748b", fill: "rgba(100, 116, 139, 0.08)", badge: "#94a3b8" },
-  Lg: { stroke: "#64748b", fill: "rgba(100, 116, 139, 0.08)", badge: "#94a3b8" },
-  D: { stroke: "#818cf8", fill: "rgba(129, 140, 248, 0.12)", badge: "#818cf8" },
-  DEFAULT: { stroke: "#6ba6d8", fill: "rgba(107, 166, 216, 0.10)", badge: "#93c5ee" },
+  O: { stroke: "#facc15", fill: "rgba(250, 204, 21, 0.14)", badge: "#facc15" },
+  B: { stroke: "#f43f5e", fill: "rgba(244, 63, 94, 0.14)", badge: "#f43f5e" },
+  C: { stroke: "#8e96a3", fill: "rgba(142, 150, 163, 0.08)", badge: "#8e96a3" },
+  L: { stroke: "#8e96a3", fill: "rgba(142, 150, 163, 0.08)", badge: "#8e96a3" },
+  Lg: { stroke: "#8e96a3", fill: "rgba(142, 150, 163, 0.08)", badge: "#8e96a3" },
+  D: { stroke: "#a78bfa", fill: "rgba(167, 139, 250, 0.12)", badge: "#a78bfa" },
+  DEFAULT: { stroke: "#60a5fa", fill: "rgba(96, 165, 250, 0.10)", badge: "#60a5fa" },
   EXO: { stroke: "#26d4c8", fill: "rgba(38, 212, 200, 0.34)", badge: "#26d4c8" },
   DOOR: { stroke: "#e2e8f0", fill: "rgba(226, 232, 240, 0.85)", badge: "#e2e8f0" },
+};
+
+const CATEGORY_TINT = {
+  S: 0.46,
+  E: 0.46,
+  O: 0.38,
+  B: 0.38,
+  D: 0.32,
+  DEFAULT: 0.24,
+  C: 0.13,
+  L: 0.13,
+  Lg: 0.13,
 };
 
 export function getCategoryColor(cat) {
@@ -2960,6 +2975,13 @@ export class MapCanvasRenderer {
     return (CATEGORY_COLORS[room.cat] || CATEGORY_COLORS.DEFAULT).stroke;
   }
 
+  // Idle floor tint strength by importance: Spawn/Extraction pop hardest, rare rooms
+  // stand out when present, ordinary rooms read clearly, connectors recede toward slate.
+  _roomIdleTint(room, info) {
+    const catTint = CATEGORY_TINT[room?.cat] ?? CATEGORY_TINT.DEFAULT;
+    return info?.color ? Math.max(0.26, catTint) : catTint;
+  }
+
   render() {
     const gl = this.gl;
     const vp = buildOrthoViewProjectionMatrix(
@@ -3007,7 +3029,8 @@ export class MapCanvasRenderer {
         const isHovered = this.hoveredHit?.kind === "room" && this.hoveredHit?.idx === it.idx;
         rgb = hexToRgb01(this._roomColorHex(it.room, info));
         edgeRgb = isSelected ? [0.404, 0.910, 0.875] : (isHovered ? [0.97, 0.98, 0.99] : rgb);
-        tint = isSelected ? 0.34 : (isHovered ? 0.28 : (info?.color ? 0.26 : 0.21));
+        const idleTint = this._roomIdleTint(it.room, info);
+        tint = isSelected ? Math.max(0.34, idleTint) : (isHovered ? Math.max(0.28, idleTint) : idleTint);
         hi = isSelected ? 0.9 : (isHovered ? 0.5 : 0.0);
         edgeAlpha = isSelected || isHovered ? 1.0 : roomIdleEdgeAlpha;
         visible = 1.0;
