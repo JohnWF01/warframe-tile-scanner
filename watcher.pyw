@@ -26,7 +26,7 @@ import urllib.parse
 import webbrowser
 import zlib
 
-WATCHER_VERSION = 3  # Monotonic release number — increment whenever watcher.pyw changes
+WATCHER_VERSION = 4  # Monotonic release number — increment whenever watcher.pyw changes
 
 PROD_ORIGIN = "https://johnwf01.github.io"
 PROD_URL = "https://johnwf01.github.io/warframe-tile-scanner/"
@@ -991,17 +991,12 @@ class WindowsTray:
         except Exception:
             pass
 
+    TOOLTIP_TEXT = "Tile Scanner Live"
+
     def set_mission(self, mission):
         label = str(mission).strip() if mission else "Watching EE.log"
         with self._lock:
             self.status_text = label
-            hwnd = self.hwnd
-            user32 = self._user32
-        if hwnd and user32:
-            try:
-                user32.PostMessageW(hwnd, self.WM_UPDATE_TIP, 0, 0)
-            except Exception:
-                pass
 
     def run(self):
         import ctypes
@@ -1133,9 +1128,7 @@ class WindowsTray:
             return nid
 
         def current_tip():
-            with self._lock:
-                st = self.status_text
-            return f"Tile Scanner Live — {st}"[:127]
+            return self.TOOLTIP_TEXT[:127]
 
         def show_menu(hwnd):
             hmenu = user32.CreatePopupMenu()

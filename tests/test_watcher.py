@@ -648,9 +648,13 @@ class TestWatcherTrayAndHeadless(unittest.TestCase):
         )
 
         calls = []
+        tips = []
 
-        def fake_notify(dw_message, _lpdata):
+        def fake_notify(dw_message, lpdata):
             calls.append(dw_message)
+            if dw_message in (watcher.WindowsTray.NIM_ADD, watcher.WindowsTray.NIM_MODIFY):
+                # NOTIFYICONDATAW.szTip is a wchar_t[128] field in the pointed struct
+                tips.append(lpdata._obj.szTip)
             # First NIM_ADD fails (explorer not ready); subsequent calls succeed
             return 0 if len(calls) == 1 else 1
 
@@ -661,6 +665,7 @@ class TestWatcherTrayAndHeadless(unittest.TestCase):
             self.assertTrue(ready.wait(timeout=3.0))
             self.assertFalse(tray.icon_added)
 
+            tray.set_mission("ZarimanDirectionalSurvival")
             wm_taskbar = ctypes.windll.user32.RegisterWindowMessageW("TaskbarCreated")
             ctypes.windll.user32.SendMessageW(tray.hwnd, wm_taskbar, 0, 0)
             self.assertTrue(tray.icon_added)
@@ -670,6 +675,8 @@ class TestWatcherTrayAndHeadless(unittest.TestCase):
             self.assertFalse(t.is_alive())
             self.assertFalse(tray.icon_added)
             self.assertEqual(calls, [watcher.WindowsTray.NIM_ADD, watcher.WindowsTray.NIM_ADD, watcher.WindowsTray.NIM_DELETE])
+            self.assertEqual(tips, ["Tile Scanner Live", "Tile Scanner Live"])
+            self.assertEqual(tray.status_text, "ZarimanDirectionalSurvival")
         self.assertIsNotNone(orig_notify)
 
     @unittest.skipUnless(os.name == "nt", "Windows-only single-instance behavior test")
