@@ -35,7 +35,7 @@ export const DEFAULT_VISUAL_SETTINGS = {
   shadows: true, // Baked overhead GPU drop shadows from upper decks onto lower floors
 };
 
-const SLAB_DEPTH = 0.9;
+const SLAB_DEPTH = 1.45;
 const SHADOW_SIZE = 1024;
 const MAX_BATCH_ITEMS = 1024;
 // Slightly angled overhead sun (~24° off vertical) so overhanging decks cast unmistakable height-offset shadows
@@ -43,44 +43,70 @@ const SUN_LEN = Math.hypot(0.28, 0.91, 0.31);
 const SUN_DIR = [0.28 / SUN_LEN, 0.91 / SUN_LEN, 0.31 / SUN_LEN];
 
 export const DEFAULT_CATEGORY_COLORS = {
-  // Core (always present): vivid, high-contrast hues
-  S: "#4ade80",
-  E: "#fb923c",
-  DEFAULT: "#60a5fa",
-  // Connectors: neutral grey (less blue/brighter than the dim slate caps)
-  C: "#8e96a3",
-  // Rare/unique rooms: distinct accent hues that stand out when present
-  O: "#facc15",
-  B: "#f43f5e",
-  D: "#a78bfa",
-  EXO: "#26d4c8",
-  DOOR: "#e2e8f0",
+  // Architectural gouache / technical drafting palette on warm drafting paper
+  S: "#62a37a",       // Drafting sage-emerald
+  E: "#d89044",       // Drafting warm ochre
+  DEFAULT: "#7ea3b8", // Drafting steel-cerulean
+  // Connectors: neutral architectural drafting stone (pops cleanly off cream paper)
+  C: "#c0b9a9",
+  // Rare/unique rooms
+  O: "#c29364",       // Drafting terracotta-tan
+  B: "#c8463a",       // Technical crimson
+  D: "#998eb5",       // Muted drafting lavender
+  EXO: "#17a598",     // Crisp architectural teal-jade
+  DOOR: "#faf6ec",    // Crisp ivory diamond with technical ink outline
+};
+
+// Curated architectural gouache washes for distinct named landmark rooms
+// (used only when no custom room color or custom DEFAULT category color is set)
+const ARCH_ROOM_WASHES = [
+  "#8fb6ae", // Celadon sage-teal (e.g. Park)
+  "#789eb8", // Drafting steel-blue (e.g. Brig)
+  "#c09366", // Warm terracotta-tan (e.g. Amphi)
+  "#8c99b5", // Muted drafting indigo
+  "#a6ae84", // Dusty sage-ochre
+];
+
+const ARCH_ROOM_PRESETS = {
+  IntPark: "#8fb6ae",
+  IntParkB: "#8fb6ae",
+  IntParkC: "#8fb6ae",
+  IntCellBlockA: "#789eb8",
+  IntAmphitheatre: "#c09366",
+  IntShuttleBay: "#789eb8",
+  IntSchool: "#c09366",
+  IntHydroponics: "#8fb6ae",
+  IntCargoBay: "#a6ae84",
+  IntLivingQuarters: "#8c99b5",
+  IntIndoctrinationHall: "#c09366",
+  IntMelicaLab: "#8c99b5",
+  IntLunaroCourt: "#789eb8",
 };
 
 const CATEGORY_COLORS = {
-  S: { stroke: "#4ade80", fill: "rgba(74, 222, 128, 0.14)", badge: "#4ade80" },
-  E: { stroke: "#fb923c", fill: "rgba(251, 146, 60, 0.14)", badge: "#fb923c" },
-  O: { stroke: "#facc15", fill: "rgba(250, 204, 21, 0.14)", badge: "#facc15" },
-  B: { stroke: "#f43f5e", fill: "rgba(244, 63, 94, 0.14)", badge: "#f43f5e" },
-  C: { stroke: "#8e96a3", fill: "rgba(142, 150, 163, 0.08)", badge: "#8e96a3" },
-  L: { stroke: "#8e96a3", fill: "rgba(142, 150, 163, 0.08)", badge: "#8e96a3" },
-  Lg: { stroke: "#8e96a3", fill: "rgba(142, 150, 163, 0.08)", badge: "#8e96a3" },
-  D: { stroke: "#a78bfa", fill: "rgba(167, 139, 250, 0.12)", badge: "#a78bfa" },
-  DEFAULT: { stroke: "#60a5fa", fill: "rgba(96, 165, 250, 0.10)", badge: "#60a5fa" },
-  EXO: { stroke: "#26d4c8", fill: "rgba(38, 212, 200, 0.34)", badge: "#26d4c8" },
-  DOOR: { stroke: "#e2e8f0", fill: "rgba(226, 232, 240, 0.85)", badge: "#e2e8f0" },
+  S: { stroke: "#62a37a", fill: "rgba(98, 163, 122, 0.28)", badge: "#62a37a" },
+  E: { stroke: "#d89044", fill: "rgba(216, 144, 68, 0.28)", badge: "#d89044" },
+  O: { stroke: "#c29364", fill: "rgba(194, 147, 100, 0.28)", badge: "#c29364" },
+  B: { stroke: "#c8463a", fill: "rgba(200, 70, 58, 0.28)", badge: "#c8463a" },
+  C: { stroke: "#c0b9a9", fill: "rgba(192, 185, 169, 0.24)", badge: "#8c8577" },
+  L: { stroke: "#c0b9a9", fill: "rgba(192, 185, 169, 0.24)", badge: "#8c8577" },
+  Lg: { stroke: "#c0b9a9", fill: "rgba(192, 185, 169, 0.24)", badge: "#8c8577" },
+  D: { stroke: "#998eb5", fill: "rgba(153, 142, 181, 0.26)", badge: "#998eb5" },
+  DEFAULT: { stroke: "#7ea3b8", fill: "rgba(126, 163, 184, 0.24)", badge: "#7ea3b8" },
+  EXO: { stroke: "#17a598", fill: "rgba(23, 165, 152, 0.34)", badge: "#17a598" },
+  DOOR: { stroke: "#faf6ec", fill: "rgba(250, 246, 236, 0.96)", badge: "#faf6ec" },
 };
 
 const CATEGORY_TINT = {
-  S: 0.46,
-  E: 0.46,
-  O: 0.38,
-  B: 0.38,
-  D: 0.32,
-  DEFAULT: 0.24,
-  C: 0.13,
-  L: 0.13,
-  Lg: 0.13,
+  S: 0.86,
+  E: 0.88,
+  O: 0.84,
+  B: 0.84,
+  D: 0.72,
+  DEFAULT: 0.78,
+  C: 0.20,
+  L: 0.20,
+  Lg: 0.20,
 };
 
 export function getCategoryColor(cat) {
@@ -1012,6 +1038,111 @@ function rayIntersectsMesh(ox, oy, oz, dx, dy, dz, pickTris, triCount, maxT) {
 // Shaders (GLSL ES 3.00 for WebGL2 — single-batch static CAD + height-aware shadows)
 // =============================================================================
 
+// =============================================================================
+// Procedural Tileable 256x256 Washi Paper + Sumi-e Brush + Kintsugi Gold Texture
+// Generated once on GPU init (~2ms), sampled in 1 hardware fetch per fragment.
+// R: Mulberry washi fiber & cold-press tooth
+// G: Smooth wet-on-wet sumi-e ink wash clouding
+// B: Vertical dry-brush sumi strokes (cliff crags & shadow hatching)
+// A: Organic kintsugi gold-leaf vein & fleck mask
+// =============================================================================
+function buildProceduralPaperInkData(size = 256) {
+  const data = new Uint8Array(size * size * 4);
+  const hash = (ix, iy, period, seed) => {
+    const x = ((ix % period) + period) % period;
+    const y = ((iy % period) + period) % period;
+    let n = (x * 374761393 + y * 668265263 + seed * 1442695041) | 0;
+    n = (n ^ (n >>> 13)) * 1274126177;
+    return ((n ^ (n >>> 16)) >>> 0) / 4294967295;
+  };
+  const vNoise = (u, v, freq, seed) => {
+    const x = u * freq;
+    const y = v * freq;
+    const ix = Math.floor(x);
+    const iy = Math.floor(y);
+    const fx = x - ix;
+    const fy = y - iy;
+    const sx = fx * fx * (3 - 2 * fx);
+    const sy = fy * fy * (3 - 2 * fy);
+    const a = hash(ix, iy, freq, seed);
+    const b = hash(ix + 1, iy, freq, seed);
+    const c = hash(ix, iy + 1, freq, seed);
+    const d = hash(ix + 1, iy + 1, freq, seed);
+    return (a + (b - a) * sx) + ((c + (d - c) * sx) - (a + (b - a) * sx)) * sy;
+  };
+
+  for (let y = 0; y < size; y++) {
+    const v = y / size;
+    for (let x = 0; x < size; x++) {
+      const u = x / size;
+      // R: Washi paper tooth + delicate organic mulberry fibers
+      const tooth = vNoise(u, v, 32, 1) * 0.55 + vNoise(u, v, 64, 2) * 0.45;
+      const fiberA = vNoise(u * 1.0, v * 0.25, 16, 3);
+      const fiberB = vNoise(u * 0.25, v * 1.0, 16, 4);
+      const washi = clamp(tooth * 0.65 + Math.abs(fiberA - 0.5) * 0.55 + Math.abs(fiberB - 0.5) * 0.45, 0, 1);
+
+      // G: Multi-octave wet-on-wet sumi-e ink wash
+      const w1 = vNoise(u, v, 4, 5);
+      const w2 = vNoise(u + w1 * 0.14, v - w1 * 0.12, 8, 6);
+      const w3 = vNoise(u, v, 16, 7);
+      const wash = clamp(w1 * 0.45 + w2 * 0.37 + w3 * 0.18, 0, 1);
+
+      // B: Vertical dry-brush sumi strokes for rocky cliffs & hatched shadows
+      const strokeBroad = vNoise(u, v, 16, 8);
+      const strokeVert = vNoise(u, v * 0.25, 32, 9);
+      const dryBrush = clamp(strokeBroad * 0.38 + strokeVert * 0.62, 0, 1);
+
+      // A: Ridged kintsugi gold-leaf veins + fine gold dust flecks
+      const ridgeSrc = vNoise(u + w1 * 0.18, v + w2 * 0.18, 6, 10);
+      const ridge = 1.0 - Math.min(1.0, Math.abs(ridgeSrc - 0.5) * 14.0);
+      const fleck = vNoise(u, v, 48, 11) > 0.87 ? 0.85 : 0.0;
+      const gold = clamp(ridge * ridge * 0.95 + fleck * 0.55, 0, 1);
+
+      const idx = (y * size + x) * 4;
+      data[idx] = Math.round(washi * 255);
+      data[idx + 1] = Math.round(wash * 255);
+      data[idx + 2] = Math.round(dryBrush * 255);
+      data[idx + 3] = Math.round(gold * 255);
+    }
+  }
+  return data;
+}
+
+const BACKDROP_VS = `#version 300 es
+precision highp float;
+layout(location = 0) in vec2 aQuad;
+out vec2 vUv;
+void main() {
+  vUv = aQuad * 0.5 + 0.5;
+  gl_Position = vec4(aQuad, 0.9999, 1.0);
+}
+`;
+
+const BACKDROP_FS = `#version 300 es
+precision highp float;
+in vec2 vUv;
+uniform vec2 uPanOffset;
+uniform sampler2D uPaperTex;
+out vec4 outColor;
+void main() {
+  // Clean warm architectural drafting paper (#f3ecda center -> #ebe1c8 soft edge)
+  vec4 pFine = texture(uPaperTex, vUv * vec2(5.2, 3.4));
+  vec4 pBroad = texture(uPaperTex, vUv * vec2(1.5, 1.1) + uPanOffset * 0.006);
+
+  vec3 warmPaper = vec3(0.953, 0.925, 0.855);
+  vec3 edgePaper = vec3(0.916, 0.878, 0.788);
+  vec2 ctr = vUv - 0.5;
+  float vig = smoothstep(0.28, 0.90, length(ctr * vec2(1.0, 1.14)));
+  vec3 col = mix(warmPaper, edgePaper, vig * 0.68);
+
+  // Subtle fine cold-press drafting paper tooth (clean, zero clutter)
+  col *= mix(0.984, 1.012, pFine.r);
+  col *= mix(0.990, 1.008, pBroad.g);
+
+  outColor = vec4(col, 1.0);
+}
+`;
+
 const SHADOW_VS = `#version 300 es
 precision highp float;
 layout(location = 0) in vec3 aPos;
@@ -1079,6 +1210,7 @@ uniform float uIsSlab;      // 0 = floor, 1 = topological extruded floor slab
 uniform mat4 uLightMVP;
 uniform vec4 uShadowParams; // x: enabled (0 or 1), y: depthBias, z: invShadowSize, w: lightSpanMeters
 uniform highp sampler2D uShadowMap;
+uniform sampler2D uPaperTex;
 out vec4 outColor;
 
 // Height-proportional drop shadow (PCSS-lite):
@@ -1130,56 +1262,94 @@ float computeHeightShadow(vec3 worldPos) {
   return mix(minLight, 1.0, lit);
 }
 
+// Single-pass Architectural Technical Illustration + Gouache Wash + Ink Linework
 void main() {
-  vec3 bg = vec3(0.039, 0.043, 0.055);
-  vec3 viewDir = normalize(uViewDir);
+  vec3 bg = vec3(0.945, 0.916, 0.844); // Warm architectural drafting paper
+  vec3 penInk = vec3(0.095, 0.092, 0.088);
+  vec3 tealHi = vec3(0.14, 0.68, 0.63);
+  vec3 V = normalize(uViewDir);
   vec3 keyDir = normalize(vec3(0.28, 0.91, 0.31));
-  vec3 fillDir = normalize(vec3(-0.55, 0.45, -0.70));
-
-  vec3 slate = vec3(0.105, 0.125, 0.155);
-  vec3 albedo = mix(slate, vColor, vStyle.x);
   float shadowMul = computeHeightShadow(vWorldPos);
+
+  vec4 paperS = texture(uPaperTex, vWorldPos.xz * 0.035);
+  vec4 detailS = texture(uPaperTex, vWorldPos.xz * 0.17);
 
   vec3 col;
   if (uIsSlab > 0.5) {
-    // Geometrically-oriented extruded floor slab (vNormal.y encodes 0=top .. 1=bottom AO)
+    // Crisp Architectural Cutaway Side Slab (shaded darker tone of the room's own gouache pigment)
     float bottomFrac = clamp(vNormal.y, 0.0, 1.0);
     vec3 horizN = vec3(vNormal.x, 0.0, vNormal.z);
     float hLen = length(horizN);
-    vec3 n = hLen > 1e-4 ? (horizN / hLen) : vec3(0.0, 0.0, 1.0);
-    // Crisp directional facet contrast between sunlit and shadowed slab walls
-    vec3 sideKey = normalize(vec3(0.64, 0.22, 0.74));
-    vec3 sideFill = normalize(vec3(-0.70, 0.15, -0.69));
-    float sideLit = 0.28 + 0.72 * max(dot(n, sideKey), 0.0) + 0.14 * max(dot(n, sideFill), 0.0);
-    float ao = mix(0.98, 0.34, bottomFrac);
-    col = albedo * 0.68 * sideLit * ao * mix(0.62, 1.0, shadowMul);
-    col += vColor * (vStyle.y * 0.16);
-    // Dark underside separation lip along bottom 16%
-    float bottomRim = smoothstep(0.84, 1.0, bottomFrac);
-    col = mix(col, bg * 0.65, bottomRim * 0.85);
+    vec3 N = hLen > 1e-4 ? (horizN / hLen) : vec3(0.0, 0.0, 1.0);
+
+    vec3 sideKey = normalize(vec3(0.64, 0.28, 0.72));
+    float sideNdl = max(dot(N, sideKey), 0.0);
+    float celBand = smoothstep(0.22, 0.36, sideNdl);
+
+    vec3 baseStone = vec3(0.755, 0.730, 0.678);
+    vec3 roomTint = mix(baseStone, vColor, clamp(vStyle.x, 0.0, 0.88));
+    // Cool-shaded architectural side face (54% shadow side, 74% lit side)
+    vec3 darkSide = roomTint * vec3(0.50, 0.51, 0.54);
+    vec3 litSide  = roomTint * vec3(0.72, 0.71, 0.70);
+    vec3 slabCol  = mix(darkSide, litSide, celBand) * mix(0.78, 1.0, shadowMul);
+    slabCol *= mix(0.95, 1.04, detailS.r);
+
+    // Crisp technical pen top & bottom rim lines
+    float topInk = 1.0 - smoothstep(0.0, 0.11, bottomFrac);
+    float botInk = smoothstep(0.86, 1.0, bottomFrac);
+    col = mix(slabCol, penInk, max(topInk * 0.82, botInk * 0.78));
+    col = mix(col, tealHi, vStyle.y * 0.22);
   } else {
-    vec3 n = normalize(vNormal);
-    if (dot(n, viewDir) < 0.0) n = -n;
-    float ndl = max(dot(n, keyDir), 0.0);
-    float fill = max(dot(n, fillDir), 0.0);
-    float slopeContrast = 1.0 - abs(n.y); // naturally pops stairs & ramps
+    vec3 N = normalize(vNormal);
+    if (dot(N, V) < 0.0) N = -N;
+    float slopeContrast = 1.0 - abs(N.y);
 
-    // Ambient + height-aware shadowed directional sun + crisp ramp contrast
-    float lit = 0.32 + 0.14 * fill + (0.50 * ndl + 0.26 * slopeContrast) * shadowMul;
-    col = albedo * lit;
+    // Clean Architectural Gouache Wash on warm stone base (#c4beb1)
+    vec3 archStone = vec3(0.770, 0.745, 0.692);
+    float washMod = mix(0.95, 1.05, paperS.g);
+    vec3 pigment = mix(archStone, vColor, clamp(vStyle.x * washMod, 0.0, 0.88));
+    // Subtle cold-press watercolor paper tooth
+    pigment *= mix(0.968, 1.026, detailS.r);
 
-    // Subtle Fresnel rim & hover/selection highlight
-    float rim = pow(max(0.0, 1.0 - clamp(dot(n, viewDir), 0.0, 1.0)), 2.3);
-    col += vColor * (rim * 0.12 + vStyle.y * 0.22);
-    col += vec3(0.06, 0.09, 0.10) * vStyle.y;
+    // Clean 3-band technical illustration cel shading
+    float ndl = max(dot(N, keyDir), 0.0);
+    float litVal = ndl * shadowMul;
+    float midBand = smoothstep(0.24, 0.36, litVal);
+    float hiBand  = smoothstep(0.78, 0.88, litVal);
+    vec3 shadowTint = vec3(0.68, 0.69, 0.73);
+    vec3 midTint    = vec3(0.97, 0.965, 0.945);
+    vec3 hiTint     = vec3(1.06, 1.05, 1.01);
+    vec3 celTint    = mix(shadowTint, midTint, midBand);
+    celTint         = mix(celTint, hiTint, hiBand);
+    col = pigment * celTint;
+
+    // 1. Crisp Architectural Staircase Treads on sloped ramps & steps
+    if (slopeContrast > 0.08) {
+      float yCoord = vWorldPos.y * 1.15;
+      float sDist = abs(fract(yCoord) - 0.5) / max(fwidth(yCoord), 1e-4);
+      float stairInk = (1.0 - clamp(sDist * 0.78, 0.0, 1.0)) * smoothstep(0.08, 0.22, slopeContrast);
+      col = mix(col, penInk, stairInk * 0.58);
+    }
+
+    // 2. Subtle fine diagonal technical pen-hatching inside deep overhang cast shadows
+    if (shadowMul < 0.78) {
+      float hCoord = (vWorldPos.x + vWorldPos.z) * 0.62;
+      float hDist = abs(fract(hCoord) - 0.5) / max(fwidth(hCoord), 1e-4);
+      float hatchLine = (1.0 - clamp(hDist * 0.80, 0.0, 1.0));
+      float shadowDepth = smoothstep(0.78, 0.38, shadowMul);
+      col = mix(col, penInk, hatchLine * shadowDepth * 0.28);
+    }
+
+    // 3. Clean highlight on hover/selection
+    col = mix(col, vec3(0.98, 0.99, 0.96), vStyle.y * 0.24);
   }
 
-  // Gentle orthographic depth contrast so foreground layers pop cleanly
-  float depthBehind = max(0.0, dot(uTarget - vWorldPos, viewDir));
-  float cue = smoothstep(uDepthSpan * 0.25, uDepthSpan * 1.65, depthBehind) * 0.20;
+  // Gentle architectural atmospheric fade for distant rooms
+  float depthBehind = max(0.0, dot(uTarget - vWorldPos, V));
+  float cue = smoothstep(uDepthSpan * 0.35, uDepthSpan * 1.95, depthBehind) * 0.16;
   col = mix(col, bg, cue);
 
-  outColor = vec4(col, vStyle.z);
+  outColor = vec4(clamp(col, 0.0, 1.0), vStyle.z);
 }
 `;
 
@@ -1188,7 +1358,7 @@ precision highp float;
 layout(location = 0) in vec3 aPos;
 layout(location = 1) in float aItemId;
 uniform mat4 uMVP;
-uniform float uLineMode; // 0 = visible borders, 2 = dark slab underside rims
+uniform float uLineMode; // 0 = crisp technical black ink borders, 2 = cutaway slab underside rims
 uniform sampler2D uItemTex;
 out vec3 vWorldPos;
 out vec4 vColor;
@@ -1202,10 +1372,13 @@ void main() {
     return;
   }
   if (uLineMode > 1.5) {
-    vColor = vec4(0.025, 0.030, 0.042, 0.92);
+    vColor = vec4(0.11, 0.105, 0.10, 0.82);
   } else {
     vec4 row1 = texelFetch(uItemTex, ivec2(id, 1), 0); // edgeRgb, edgeAlpha
-    vColor = row1;
+    float hi = row2.r;
+    // Crisp jet-black technical drafting pen outline (shifts to vivid teal/ink when selected)
+    vec3 inkRgb = hi > 0.7 ? vec3(0.06, 0.45, 0.42) : vec3(0.09, 0.088, 0.085);
+    vColor = vec4(inkRgb, max(row1.a, 0.94));
   }
   vWorldPos = aPos;
   gl_Position = uMVP * vec4(aPos, 1.0);
@@ -1223,9 +1396,9 @@ out vec4 outColor;
 void main() {
   vec3 viewDir = normalize(uViewDir);
   float depthBehind = max(0.0, dot(uTarget - vWorldPos, viewDir));
-  float cue = smoothstep(uDepthSpan * 0.3, uDepthSpan * 1.8, depthBehind) * 0.24;
-  vec3 col = mix(vColor.rgb, vec3(0.039, 0.043, 0.055), cue);
-  outColor = vec4(col, vColor.a * (1.0 - cue * 0.35));
+  float cue = smoothstep(uDepthSpan * 0.35, uDepthSpan * 1.9, depthBehind) * 0.22;
+  vec3 col = mix(vColor.rgb, vec3(0.945, 0.916, 0.844), cue);
+  outColor = vec4(col, vColor.a * (1.0 - cue * 0.25));
 }
 `;
 
@@ -1260,14 +1433,26 @@ float gridFactor(vec2 coord, float stepSize) {
   return 1.0 - min(line, 1.0);
 }
 
+// Crisp architectural drafting '+' registration ticks at major grid intersections
+float crossFactor(vec2 coord, float stepSize) {
+  vec2 p = coord / stepSize;
+  vec2 d = abs(fract(p + 0.5) - 0.5);
+  vec2 fw = max(fwidth(p), vec2(1e-4));
+  vec2 px = d / fw;
+  float armX = (1.0 - min(px.y, 1.0)) * step(d.x, 0.045);
+  float armY = (1.0 - min(px.x, 1.0)) * step(d.y, 0.045);
+  return max(armX, armY);
+}
+
 void main() {
   float minor = gridFactor(vWorldPos.xz, uStepMinor);
   float major = gridFactor(vWorldPos.xz, uStepMajor);
+  float crossTick = crossFactor(vWorldPos.xz, uStepMajor);
   float dist = length(vWorldPos.xz - uOrigin.xz);
-  float fade = 1.0 - smoothstep(uFadeRadius * 0.25, uFadeRadius, dist);
-  float alpha = max(minor * 0.055, major * 0.125) * fade * uAlphaScale;
+  float fade = 1.0 - smoothstep(uFadeRadius * 0.28, uFadeRadius, dist);
+  float alpha = max(max(minor * 0.11, major * 0.20), crossTick * 0.42) * fade * uAlphaScale;
   if (alpha < 0.002) discard;
-  outColor = vec4(vec3(0.56, 0.65, 0.76), alpha);
+  outColor = vec4(vec3(0.32, 0.29, 0.25), alpha);
 }
 `;
 
@@ -1458,6 +1643,23 @@ export class MapCanvasRenderer {
     gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
     gl.bindTexture(gl.TEXTURE_2D, null);
 
+    // Procedural 256x256 tileable Washi Paper + Sumi-e Brush + Kintsugi Gold texture (TEXTURE2)
+    this.paperTex = gl.createTexture();
+    gl.bindTexture(gl.TEXTURE_2D, this.paperTex);
+    gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA8, 256, 256, 0, gl.RGBA, gl.UNSIGNED_BYTE, buildProceduralPaperInkData(256));
+    gl.generateMipmap(gl.TEXTURE_2D);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR_MIPMAP_LINEAR);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.REPEAT);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.REPEAT);
+    gl.bindTexture(gl.TEXTURE_2D, null);
+
+    this.backdropProg = createProgram(gl, BACKDROP_VS, BACKDROP_FS);
+    this.backdropLoc = {
+      uPanOffset: gl.getUniformLocation(this.backdropProg, "uPanOffset"),
+      uPaperTex: gl.getUniformLocation(this.backdropProg, "uPaperTex"),
+    };
+
     this.floorProg = createProgram(gl, FLOOR_VS, FLOOR_FS);
     this.floorLoc = {
       uMVP: gl.getUniformLocation(this.floorProg, "uMVP"),
@@ -1469,6 +1671,7 @@ export class MapCanvasRenderer {
       uShadowParams: gl.getUniformLocation(this.floorProg, "uShadowParams"),
       uShadowMap: gl.getUniformLocation(this.floorProg, "uShadowMap"),
       uItemTex: gl.getUniformLocation(this.floorProg, "uItemTex"),
+      uPaperTex: gl.getUniformLocation(this.floorProg, "uPaperTex"),
     };
 
     this.lineProg = createProgram(gl, LINE_VS, LINE_FS);
@@ -2972,14 +3175,30 @@ export class MapCanvasRenderer {
 
   _roomColorHex(room, info) {
     if (info?.color) return info.color;
+    // Give named/Exo landmark rooms distinct architectural gouache washes unless user customized DEFAULT
+    if (
+      (!room.cat || room.cat === "DEFAULT") &&
+      CATEGORY_COLORS.DEFAULT.stroke === DEFAULT_CATEGORY_COLORS.DEFAULT &&
+      (info?.callout || (info?.exos !== null && info?.exos !== undefined))
+    ) {
+      if (ARCH_ROOM_PRESETS[room.name]) return ARCH_ROOM_PRESETS[room.name];
+      let h = 0;
+      const s = String(room.name || "");
+      for (let i = 0; i < s.length; i++) h = (h * 31 + s.charCodeAt(i)) | 0;
+      return ARCH_ROOM_WASHES[Math.abs(h) % ARCH_ROOM_WASHES.length];
+    }
     return (CATEGORY_COLORS[room.cat] || CATEGORY_COLORS.DEFAULT).stroke;
   }
 
-  // Idle floor tint strength by importance: Spawn/Extraction pop hardest, rare rooms
-  // stand out when present, ordinary rooms read clearly, connectors recede toward slate.
+  // Idle floor tint strength by importance: Spawn/Extraction & named landmarks show crisp gouache washes;
+  // ordinary connectors recede into warm architectural drafting stone.
   _roomIdleTint(room, info) {
     const catTint = CATEGORY_TINT[room?.cat] ?? CATEGORY_TINT.DEFAULT;
-    return info?.color ? Math.max(0.26, catTint) : catTint;
+    if (info?.color) return Math.max(0.76, catTint);
+    if ((!room?.cat || room.cat === "DEFAULT") && !info?.callout && (info?.exos === null || info?.exos === undefined)) {
+      return 0.22;
+    }
+    return catTint;
   }
 
   render() {
@@ -3156,7 +3375,7 @@ export class MapCanvasRenderer {
     const { mvp, viewDir, target, zoom } = vp;
 
     if (!this.spatial) {
-      gl.clearColor(0.039, 0.043, 0.055, 1.0);
+      gl.clearColor(0.945, 0.916, 0.844, 1.0);
       gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT);
       return;
     }
@@ -3175,8 +3394,25 @@ export class MapCanvasRenderer {
       this._bakeShadowMap(gl, batch);
     }
 
-    gl.clearColor(0.039, 0.043, 0.055, 1.0);
+    gl.clearColor(0.945, 0.916, 0.844, 1.0);
     gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT);
+
+    // Bind procedural washi + sumi-e + kintsugi gold texture on TEXTURE2
+    gl.activeTexture(gl.TEXTURE2);
+    gl.bindTexture(gl.TEXTURE_2D, this.paperTex);
+
+    // 0b. Fullscreen Aged Washi Scroll & Sumi-Mist Backdrop (1 quad, 0.08ms, no depth write)
+    if (this.backdropProg && this.gridVao) {
+      gl.useProgram(this.backdropProg);
+      gl.depthMask(false);
+      gl.disable(gl.DEPTH_TEST);
+      gl.uniform2f(this.backdropLoc.uPanOffset, this.cam.tx * 0.04, this.cam.tz * 0.04);
+      gl.uniform1i(this.backdropLoc.uPaperTex, 2);
+      gl.bindVertexArray(this.gridVao);
+      gl.drawArrays(gl.TRIANGLES, 0, 6);
+      gl.enable(gl.DEPTH_TEST);
+      gl.depthMask(true);
+    }
 
     if (batch) {
       // 1. Batched Shaded 3D Floors & Extruded Floor Slabs (opaque navmesh geometry, writes depth)
@@ -3199,6 +3435,7 @@ export class MapCanvasRenderer {
         gl.bindTexture(gl.TEXTURE_2D, this.shadowTex);
         gl.uniform1i(this.floorLoc.uShadowMap, 0);
         gl.uniform1i(this.floorLoc.uItemTex, 1);
+        gl.uniform1i(this.floorLoc.uPaperTex, 2);
 
         gl.enable(gl.POLYGON_OFFSET_FILL);
         gl.depthFunc(gl.LEQUAL);
@@ -3287,6 +3524,7 @@ export class MapCanvasRenderer {
       gl.bindTexture(gl.TEXTURE_2D, this.shadowTex);
       gl.uniform1i(this.floorLoc.uShadowMap, 0);
       gl.uniform1i(this.floorLoc.uItemTex, 1);
+      gl.uniform1i(this.floorLoc.uPaperTex, 2);
 
       gl.enable(gl.POLYGON_OFFSET_FILL);
       gl.polygonOffset(1.1, 1.1);
@@ -3336,31 +3574,32 @@ export class MapCanvasRenderer {
       }
       markers.sort((a, b) => b.ndcZ - a.ndcZ);
 
-      const baseR = clamp(2.4 + zoom * 0.36, 2.7, 5.2);
+      const baseR = clamp(2.5 + zoom * 0.34, 2.8, 5.0);
       ctx.save();
       for (const m of markers) {
-        const r = m.isSelected || m.isHovered ? baseR + 0.9 : baseR;
-        const ringR = r + 2.6;
+        const r = m.isSelected || m.isHovered ? baseR + 0.85 : baseR;
+
+        if (m.isSelected || m.isHovered) {
+          ctx.beginPath();
+          ctx.arc(m.sx, m.sy, r + 2.8, 0, Math.PI * 2);
+          ctx.strokeStyle = "#181818";
+          ctx.lineWidth = 1.4;
+          ctx.stroke();
+        }
 
         ctx.beginPath();
-        ctx.arc(m.sx, m.sy, ringR, 0, Math.PI * 2);
-        ctx.strokeStyle = m.isSelected ? "#f0fdfa" : exoStyle.fill;
-        ctx.lineWidth = m.isSelected || m.isHovered ? 1.5 : 1.25;
-        ctx.stroke();
-
-        ctx.beginPath();
-        ctx.arc(m.sx, m.sy, r + 1.2, 0, Math.PI * 2);
-        ctx.fillStyle = "#090b0e";
+        ctx.arc(m.sx, m.sy, r + 1.35, 0, Math.PI * 2);
+        ctx.fillStyle = "#181818";
         ctx.fill();
 
         ctx.beginPath();
         ctx.arc(m.sx, m.sy, r, 0, Math.PI * 2);
-        ctx.fillStyle = m.isSelected ? "#ffffff" : exoStyle.stroke;
+        ctx.fillStyle = m.isSelected ? "#c83b32" : exoStyle.stroke;
         ctx.fill();
 
         ctx.beginPath();
-        ctx.arc(m.sx, m.sy, Math.max(1.1, r * 0.38), 0, Math.PI * 2);
-        ctx.fillStyle = "#f0fdfa";
+        ctx.arc(m.sx - r * 0.24, m.sy - r * 0.24, Math.max(0.95, r * 0.30), 0, Math.PI * 2);
+        ctx.fillStyle = "#ffffff";
         ctx.fill();
       }
       ctx.restore();
@@ -3388,10 +3627,10 @@ export class MapCanvasRenderer {
       ctx.lineTo(p[0], p[1] + r);
       ctx.lineTo(p[0] - r, p[1]);
       ctx.closePath();
-      ctx.lineWidth = isFocus ? 2.4 : 1.8;
-      ctx.strokeStyle = "#090b0e";
+      ctx.lineWidth = isFocus ? 2.3 : 1.8;
+      ctx.strokeStyle = "#181310";
       ctx.stroke();
-      ctx.fillStyle = isFocus ? "#67e8df" : baseFill;
+      ctx.fillStyle = isFocus ? "#e5b84b" : baseFill;
       ctx.fill();
     }
     ctx.restore();
@@ -3440,16 +3679,21 @@ export class MapCanvasRenderer {
     const y0 = pad;
     const textY = y0 + pillH * 0.5 + 0.5;
 
-    this._roundRect(sctx, x0, y0, totalW, pillH, radius);
-    sctx.fillStyle = isSelected ? "rgba(18, 26, 30, 0.97)" : "rgba(10, 12, 16, 0.92)";
+    // Crisp Architectural Technical Callout Tag with sharp ink border & hard offset shadow
+    this._roundRect(sctx, x0 + 2, y0 + 2, totalW, pillH, 2.5);
+    sctx.fillStyle = "rgba(24, 24, 24, 0.16)";
+    sctx.fill();
+
+    this._roundRect(sctx, x0, y0, totalW, pillH, 2.5);
+    sctx.fillStyle = isSelected ? "#ffffff" : "rgba(250, 247, 240, 0.96)";
     sctx.fill();
 
     if (customColor) {
       sctx.save();
-      this._roundRect(sctx, x0, y0, totalW, pillH, radius);
+      this._roundRect(sctx, x0, y0, totalW, pillH, 2.5);
       sctx.clip();
       const wash = sctx.createLinearGradient(x0, 0, x0 + Math.min(totalW, 84), 0);
-      wash.addColorStop(0, hexToRgba(customColor, 0.22));
+      wash.addColorStop(0, hexToRgba(customColor, 0.18));
       wash.addColorStop(1, hexToRgba(customColor, 0));
       sctx.fillStyle = wash;
       sctx.fillRect(x0, y0, totalW, pillH);
@@ -3458,24 +3702,22 @@ export class MapCanvasRenderer {
       sctx.restore();
     }
 
-    this._roundRect(sctx, x0 + 0.5, y0 + 0.5, totalW - 1, pillH - 1, radius);
-    sctx.strokeStyle = isSelected
-      ? "#67e8df"
-      : (customColor ? hexToRgba(customColor, 0.42) : "rgba(148, 163, 184, 0.28)");
-    sctx.lineWidth = isSelected ? 1.5 : 1;
+    this._roundRect(sctx, x0 + 0.5, y0 + 0.5, totalW - 1, pillH - 1, 2.5);
+    sctx.strokeStyle = isSelected ? "#c83b32" : "#1a1a1a";
+    sctx.lineWidth = isSelected ? 1.6 : 1.15;
     sctx.stroke();
 
     let curX = x0 + accentW + padL;
     sctx.textAlign = "left";
 
     if (catTag) {
-      sctx.fillStyle = catColor || "#cbd5e1";
+      sctx.fillStyle = catColor || "#55504a";
       sctx.font = "700 10px ui-monospace, SFMono-Regular, Consolas, monospace";
       sctx.fillText(catTag, curX, textY);
       curX += catW;
     }
 
-    sctx.fillStyle = isSelected ? "#ccfbf1" : (hasCallout ? "#f8fafc" : "#cbd5e1");
+    sctx.fillStyle = isSelected ? "#c83b32" : (hasCallout ? "#181818" : "#3a3733");
     sctx.font = titleFont;
     sctx.fillText(title, curX, textY);
 

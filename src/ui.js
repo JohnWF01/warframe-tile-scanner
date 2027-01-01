@@ -140,7 +140,7 @@ export function renderBreakdownHud(hudEl, run, spatial, summary, nodeInfo, callb
   }
   rows.sort((a, b) => a.order - b.order);
 
-  hudEl.style.setProperty("--hud-ambient", "var(--exo-color, #26d4c8)");
+  hudEl.style.setProperty("--hud-ambient", "var(--exo-color, #17a598)");
 
   // Crisp tabular Exo readout on right of header
   const heroMetricHtml = hasExos
@@ -159,8 +159,8 @@ export function renderBreakdownHud(hudEl, run, spatial, summary, nodeInfo, callb
         const accentColor = r.color
           ? r.color
           : (r.isConnector
-              ? "#64748b"
-              : (r.exos !== null ? "var(--exo-color, #26d4c8)" : "#7b8494"));
+              ? "#8c8577"
+              : (r.exos !== null ? "var(--exo-color, #17a598)" : "#789eb8"));
 
         let indexHtml = "";
         if (r.isConnector) {
