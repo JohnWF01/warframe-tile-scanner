@@ -1409,48 +1409,82 @@ uniform mat4 uMVP;
 uniform vec3 uOrigin;
 uniform float uExtent;
 out vec3 vWorldPos;
+out vec2 vNdc;
 void main() {
   vec3 p = vec3(uOrigin.x + aQuad.x * uExtent, uOrigin.y, uOrigin.z + aQuad.y * uExtent);
   vWorldPos = p;
-  gl_Position = uMVP * vec4(p, 1.0);
+  vec4 clip = uMVP * vec4(p, 1.0);
+  vNdc = clip.xy;
+  gl_Position = clip;
 }
 `;
 
 const GRID_FS = `#version 300 es
 precision highp float;
 in vec3 vWorldPos;
+in vec2 vNdc;
 uniform vec3 uOrigin;
-uniform float uStepMinor;
-uniform float uStepMajor;
+uniform vec4 uGridLod;    // x: s0 (fine), y: s1 (mid = 4*s0), z: s2 (coarse = 16*s0), w: frac [0..1]
 uniform float uFadeRadius;
 uniform float uAlphaScale;
 out vec4 outColor;
 
-float gridFactor(vec2 coord, float stepSize) {
+// Pristine anti-aliased grid line with grazing-angle Moire attenuation
+float gridLine(vec2 coord, float stepSize, float linePx) {
   vec2 p = coord / stepSize;
-  vec2 g = abs(fract(p - 0.5) - 0.5) / max(fwidth(p), vec2(1e-4));
-  float line = min(g.x, g.y);
-  return 1.0 - min(line, 1.0);
+  vec2 fw = max(fwidth(p), vec2(1e-5));
+  vec2 d = abs(fract(p - 0.5) - 0.5);
+  vec2 px = d / fw;
+  float halfW = linePx * 0.5;
+  vec2 line = 1.0 - smoothstep(halfW - 0.45, halfW + 0.55, px);
+  // Attenuate smoothly as cells compress below ~4px (eliminates orbit shimmer & grazing mush)
+  vec2 atten = 1.0 - smoothstep(0.20, 0.50, fw);
+  line *= atten;
+  return max(line.x, line.y);
 }
 
-// Crisp architectural drafting '+' registration ticks at major grid intersections
-float crossFactor(vec2 coord, float stepSize) {
+// Constant-pixel-size architectural '+' registration ticks at major intersections
+float crossTick(vec2 coord, float stepSize) {
   vec2 p = coord / stepSize;
+  vec2 fw = max(fwidth(p), vec2(1e-5));
   vec2 d = abs(fract(p + 0.5) - 0.5);
-  vec2 fw = max(fwidth(p), vec2(1e-4));
   vec2 px = d / fw;
-  float armX = (1.0 - min(px.y, 1.0)) * step(d.x, 0.045);
-  float armY = (1.0 - min(px.x, 1.0)) * step(d.y, 0.045);
-  return max(armX, armY);
+  vec2 atten = 1.0 - smoothstep(0.10, 0.26, fw);
+  float armLen = 4.8;
+  float armX = (1.0 - smoothstep(0.15, 1.15, px.y)) * (1.0 - smoothstep(armLen - 0.7, armLen + 0.7, px.x));
+  float armY = (1.0 - smoothstep(0.15, 1.15, px.x)) * (1.0 - smoothstep(armLen - 0.7, armLen + 0.7, px.y));
+  return max(armX, armY) * atten.x * atten.y;
 }
 
 void main() {
-  float minor = gridFactor(vWorldPos.xz, uStepMinor);
-  float major = gridFactor(vWorldPos.xz, uStepMajor);
-  float crossTick = crossFactor(vWorldPos.xz, uStepMajor);
+  float s0 = uGridLod.x;
+  float s1 = uGridLod.y;
+  float s2 = uGridLod.z;
+  float frac = uGridLod.w;
+  float t = smoothstep(0.0, 1.0, frac);
+
+  // Continuous C0-matched 4x LOD weights (lines stay 100% locked in world space, zero pop on zoom)
+  const float W_MINOR = 0.095;
+  const float W_MAJOR = 0.185;
+  const float W_CROSS = 0.36;
+
+  float g0 = gridLine(vWorldPos.xz, s0, 0.95) * mix(W_MINOR, 0.0, t);
+  float g1 = gridLine(vWorldPos.xz, s1, mix(1.22, 0.95, t)) * mix(W_MAJOR, W_MINOR, t);
+  float g2 = gridLine(vWorldPos.xz, s2, 1.22) * mix(0.0, W_MAJOR, t);
+
+  float c1 = crossTick(vWorldPos.xz, s1) * mix(W_CROSS, 0.0, smoothstep(0.0, 0.85, frac));
+  float c2 = crossTick(vWorldPos.xz, s2) * mix(0.0, W_CROSS, smoothstep(0.15, 1.0, frac));
+
+  float lineAlpha = max(max(g0, g1), g2);
+  float alpha = max(lineAlpha, max(c1, c2));
+
+  // Smooth world-extent boundary fade (prevents any hard quad edge at shallow orbit angles)
   float dist = length(vWorldPos.xz - uOrigin.xz);
-  float fade = 1.0 - smoothstep(uFadeRadius * 0.28, uFadeRadius, dist);
-  float alpha = max(max(minor * 0.11, major * 0.20), crossTick * 0.42) * fade * uAlphaScale;
+  float worldFade = 1.0 - smoothstep(uFadeRadius * 0.55, uFadeRadius, dist);
+  // Subtle drafting-sheet outer margin softening
+  float edgeFade = 1.0 - smoothstep(0.92, 1.28, length(vNdc * vec2(0.86, 0.94))) * 0.28;
+
+  alpha *= worldFade * edgeFade * uAlphaScale;
   if (alpha < 0.002) discard;
   outColor = vec4(vec3(0.32, 0.29, 0.25), alpha);
 }
@@ -1689,8 +1723,7 @@ export class MapCanvasRenderer {
       uMVP: gl.getUniformLocation(this.gridProg, "uMVP"),
       uOrigin: gl.getUniformLocation(this.gridProg, "uOrigin"),
       uExtent: gl.getUniformLocation(this.gridProg, "uExtent"),
-      uStepMinor: gl.getUniformLocation(this.gridProg, "uStepMinor"),
-      uStepMajor: gl.getUniformLocation(this.gridProg, "uStepMajor"),
+      uGridLod: gl.getUniformLocation(this.gridProg, "uGridLod"),
       uFadeRadius: gl.getUniformLocation(this.gridProg, "uFadeRadius"),
       uAlphaScale: gl.getUniformLocation(this.gridProg, "uAlphaScale"),
     };
@@ -3488,25 +3521,47 @@ export class MapCanvasRenderer {
       }
     }
 
-    // 3. Procedural CAD reference floor grid — sits strictly beneath the lowest floor,
-    // depth-tested against opaque rooms and faded smoothly when looking from underneath
+    // 3. Procedural architectural drafting grid — sits strictly beneath the lowest floor,
+    // continuous 4x log-LOD (zero-pop zoom) & smooth pitch/horizon fade while orbiting
     gl.enable(gl.BLEND);
-    const gridAlphaScale = clamp((this.cam.pitch + 10) / 12, 0, 1);
+    const pitchDeg = this.cam.pitch;
+    const pitchT = clamp((pitchDeg - 4) / 14, 0, 1);
+    const gridAlphaScale = pitchT * pitchT * (3 - 2 * pitchT);
     if (gridAlphaScale > 0.005) {
-      const visibleSpanM = Math.max(this.width, this.height) / Math.max(0.15, zoom);
-      const stepMinor = zoom > 5.2 ? 10 : (zoom > 1.7 ? 25 : 50);
-      const stepMajor = stepMinor * 4;
-      const fadeRadius = clamp(visibleSpanM * 0.95, 220, 2600);
+      const sinPitch = Math.sin(Math.max(4, pitchDeg) * DEG_TO_RAD);
+      const visibleSpanM = Math.hypot(this.width, this.height) / Math.max(0.15, zoom);
+      const zHalf = vp.zHalf || Z_HALF;
+      const planeSpan = visibleSpanM / Math.max(0.18, sinPitch);
+      const extent = clamp(planeSpan * 0.80, 500, zHalf * 0.92);
+      const fadeRadius = extent * 0.94;
       const gridY = this.layoutBounds ? (this.layoutBounds[1] - 2.0) : (this.layoutMeanY - 2.0);
+
+      // Anchor quad center where the center camera ray hits gridY so orbiting high floors stays centered
+      let gx = this.cam.tx;
+      let gz = this.cam.tz;
+      if (vp.basis && vp.basis.fy > 0.12) {
+        const rayT = clamp((gridY - this.cam.ty) / vp.basis.fy, -extent * 0.35, extent * 0.35);
+        gx += rayT * vp.basis.fx;
+        gz += rayT * vp.basis.fz;
+      }
+
+      // Continuous 4x geometric LOD: 5m -> 20m -> 80m -> 320m -> 1280m (spacious architectural drafting scale)
+      const baseStep = 5.0;
+      const targetWorldStep = 60.0 / Math.max(0.15, zoom);
+      const rawLod = Math.log(Math.max(baseStep, targetWorldStep) / baseStep) / Math.LN2 * 0.5;
+      const lodLevel = Math.floor(rawLod);
+      const lodFrac = rawLod - lodLevel;
+      const s0 = baseStep * Math.pow(4, lodLevel);
+      const s1 = s0 * 4;
+      const s2 = s1 * 4;
 
       gl.useProgram(this.gridProg);
       gl.depthMask(false);
       gl.depthFunc(gl.LEQUAL);
       gl.uniformMatrix4fv(this.gridLoc.uMVP, false, mvp);
-      gl.uniform3f(this.gridLoc.uOrigin, this.cam.tx, gridY, this.cam.tz);
-      gl.uniform1f(this.gridLoc.uExtent, fadeRadius * 1.25);
-      gl.uniform1f(this.gridLoc.uStepMinor, stepMinor);
-      gl.uniform1f(this.gridLoc.uStepMajor, stepMajor);
+      gl.uniform3f(this.gridLoc.uOrigin, gx, gridY, gz);
+      gl.uniform1f(this.gridLoc.uExtent, extent);
+      gl.uniform4f(this.gridLoc.uGridLod, s0, s1, s2, lodFrac);
       gl.uniform1f(this.gridLoc.uFadeRadius, fadeRadius);
       gl.uniform1f(this.gridLoc.uAlphaScale, gridAlphaScale);
       gl.bindVertexArray(this.gridVao);
