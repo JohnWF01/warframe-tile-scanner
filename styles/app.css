@@ -930,6 +930,19 @@ button.active {
 .app-shell .btn-share {
   min-width: 82px;
 }
+.app-shell .btn-share #shareLinkLabel {
+  display: inline-grid;
+  justify-items: center;
+}
+.app-shell .btn-share #shareLinkLabel::after {
+  content: "Copied";
+  content: "Copied" / "";
+  font-weight: 600;
+  height: 0;
+  overflow: hidden;
+  visibility: hidden;
+  pointer-events: none;
+}
 .btn-share .share-icon-check { display: none; }
 .btn-share.copied .share-icon-default { display: none; }
 .btn-share.copied .share-icon-check { display: block; color: #ffffff; }
