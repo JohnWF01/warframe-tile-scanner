@@ -92,6 +92,22 @@ class TestWatcherSecurity(unittest.TestCase, WatcherTestMixin):
         self.stop_server()
         self.td.cleanup()
 
+    def test_responses_omit_server_header(self):
+        # Unauthenticated 403, preflight 204, unauthorized 401, and valid 200 must omit Server:
+        cases = [
+            ("GET", "/state", {}),
+            ("GET", "/state", {"Origin": "https://evil.com"}),
+            ("OPTIONS", "/state", {"Origin": watcher.PROD_ORIGIN}),
+            ("GET", "/state", {"Origin": watcher.PROD_ORIGIN}),
+            ("GET", "/state?after=-1", {"Origin": watcher.PROD_ORIGIN, "X-Live-Token": self.token}),
+        ]
+        for method, path, req_hdrs in cases:
+            _, hdrs, _ = self.request(method, path, req_hdrs)
+            self.assertNotIn("server", hdrs, f"Unexpected Server header on {method} {path}: {hdrs}")
+            joined = " ".join(f"{k}:{v}" for k, v in hdrs.items()).lower()
+            self.assertNotIn("tilescanner", joined)
+            self.assertNotIn("python", joined)
+
     def test_dns_rebinding_host_blocked(self):
         status, hdrs, body = self.request(
             "GET",
@@ -463,6 +479,30 @@ class TestWatcherLogWatching(unittest.TestCase, WatcherTestMixin):
         self.assertIsNone(cur["node"])
         self.assertTrue(cur["lp"].endswith("NoNodeAfterShip.lp"))
 
+    @unittest.skipUnless(os.name == "nt", "Windows FILE_SHARE_DELETE test")
+    def test_open_log_readonly_allows_concurrent_delete_and_rename_on_windows(self):
+        with tempfile.TemporaryDirectory() as td:
+            missing = os.path.join(td, "does_not_exist.log")
+            with self.assertRaises(FileNotFoundError):
+                watcher._open_log_readonly(missing)
+
+            p_del = os.path.join(td, "delete_me.log")
+            with open(p_del, "wb") as f:
+                f.write(b"hello world\r\n")
+            with watcher._open_log_readonly(p_del) as rf:
+                self.assertEqual(rf.read(5), b"hello")
+                # Must succeed while rf is still open (proves FILE_SHARE_DELETE is set)
+                os.remove(p_del)
+                self.assertEqual(rf.read(), b" world\r\n")
+
+            p_ren = os.path.join(td, "rename_me.log")
+            p_dst = os.path.join(td, "renamed.log")
+            with open(p_ren, "wb") as f:
+                f.write(b"rotated\r\n")
+            with watcher._open_log_readonly(p_ren) as rf:
+                os.rename(p_ren, p_dst)
+                self.assertEqual(rf.read(), b"rotated\r\n")
+
     def test_delete_and_recreate_log_on_windows_without_file_lock(self):
         authed = {"Origin": "http://127.0.0.1:8080", "X-Live-Token": self.token}
         # Must succeed on Windows (proving watcher.pyw holds no open handle)
@@ -562,7 +602,7 @@ class TestWatcherTrayAndHeadless(unittest.TestCase):
 
     @unittest.skipUnless(os.name == "nt", "Windows-only single-instance mutex test")
     def test_single_instance_mutex_is_atomic(self):
-        name = f"Local\\WarframeTileScannerTestMutex_{os.getpid()}"
+        name = f"Local\\TileLiveTestMutex_{os.getpid()}"
         h1, exists1 = watcher._acquire_single_instance_mutex(name)
         self.assertIsNotNone(h1)
         self.assertFalse(exists1)
@@ -586,7 +626,7 @@ class TestWatcherTrayAndHeadless(unittest.TestCase):
         shutdown = threading.Event()
         opened = []
         ready = threading.Event()
-        cls_name = f"WarframeTileScannerTrayTest_{os.getpid()}_1"
+        cls_name = f"TileLiveTrayTest_{os.getpid()}_1"
         tray = watcher.WindowsTray(
             cls_name,
             "http://127.0.0.1:8080/#live=55555.TestToken12345678",
@@ -638,7 +678,7 @@ class TestWatcherTrayAndHeadless(unittest.TestCase):
 
         shutdown = threading.Event()
         ready = threading.Event()
-        cls_name = f"WarframeTileScannerTrayTest_{os.getpid()}_2"
+        cls_name = f"TileLiveTrayTest_{os.getpid()}_2"
         tray = watcher.WindowsTray(
             cls_name,
             "http://127.0.0.1:8080/#live=55556.TestToken12345678",
@@ -675,7 +715,7 @@ class TestWatcherTrayAndHeadless(unittest.TestCase):
             self.assertFalse(t.is_alive())
             self.assertFalse(tray.icon_added)
             self.assertEqual(calls, [watcher.WindowsTray.NIM_ADD, watcher.WindowsTray.NIM_ADD, watcher.WindowsTray.NIM_DELETE])
-            self.assertEqual(tips, ["Tile Scanner Live", "Tile Scanner Live"])
+            self.assertEqual(tips, ["Tile Live", "Tile Live"])
             self.assertEqual(tray.status_text, "ZarimanDirectionalSurvival")
         self.assertIsNotNone(orig_notify)
 
@@ -754,17 +794,17 @@ class TestWatcherTrayAndHeadless(unittest.TestCase):
             self.assertEqual(st2.node, "TauNode123_Hard")
 
     def test_parse_tray_window_version(self):
-        self.assertEqual(watcher._parse_tray_window_version("Warframe Tile Scanner Live"), 2)
-        self.assertEqual(watcher._parse_tray_window_version("Warframe Tile Scanner Live v3"), 3)
-        self.assertEqual(watcher._parse_tray_window_version("Warframe Tile Scanner Live v12"), 12)
+        self.assertEqual(watcher._parse_tray_window_version("TileLive v2"), 2)
+        self.assertEqual(watcher._parse_tray_window_version("TileLive v5"), 5)
+        self.assertEqual(watcher._parse_tray_window_version("TileLive v12"), 12)
         self.assertEqual(watcher._parse_tray_window_version(""), 0)
         self.assertEqual(watcher._parse_tray_window_version("Unrelated Window"), 0)
         self.assertEqual(watcher._parse_tray_window_version(None), 0)
 
     @unittest.skipUnless(os.name == "nt", "Windows-only tray upgrade handoff test")
     def test_newer_watcher_replaces_older_tray_and_same_version_reopens(self):
-        mutex_name = f"Local\\WarframeTileScannerUpgradeTest_{os.getpid()}"
-        cls_name = f"WarframeTileScannerUpgradeTray_{os.getpid()}"
+        mutex_name = f"Local\\TileLiveUpgradeTest_{os.getpid()}"
+        cls_name = f"TileLiveUpgradeTray_{os.getpid()}"
 
         # 1. Start a simulated legacy v2 tray holding the singleton mutex
         h_old, exists_old = watcher._acquire_single_instance_mutex(mutex_name)

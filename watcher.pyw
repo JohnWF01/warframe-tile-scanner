@@ -26,7 +26,7 @@ import urllib.parse
 import webbrowser
 import zlib
 
-WATCHER_VERSION = 4  # Monotonic release number — increment whenever watcher.pyw changes
+WATCHER_VERSION = 5  # Monotonic release number — increment whenever watcher.pyw changes
 
 PROD_ORIGIN = "https://johnwf01.github.io"
 PROD_URL = "https://johnwf01.github.io/warframe-tile-scanner/"
@@ -62,11 +62,71 @@ STREAM_PREFETCH0_RE = re.compile(r", prefetch=0(?:,|\s|$)")
 NODE_VALID_RE = re.compile(r"^[A-Za-z0-9_]{1,64}$")
 PREFIXED_NODE_RE = re.compile(r"^(?:SolNode|ClanNode|SettlementNode|TauNode)\d+(?:_[A-Za-z0-9_]+)?$")
 
-TRAY_CLASS_PROD = "WarframeTileScannerTrayWindow"
-TRAY_CLASS_DEV = "WarframeTileScannerTrayWindowDev"
-TRAY_REOPEN_MSG_NAME = "WarframeTileScannerReopen"
-SINGLE_INSTANCE_MUTEX = "Local\\WarframeTileScannerLiveWatcher"
+TRAY_CLASS_PROD = "TileLiveWindow"
+TRAY_CLASS_DEV = "TileLiveWindowDev"
+TRAY_REOPEN_MSG_NAME = "TileLiveReopen"
+SINGLE_INSTANCE_MUTEX = "Local\\TileLiveInstance"
 ERROR_ALREADY_EXISTS = 183
+
+_WIN32_KERNEL32 = None
+_INVALID_HANDLE_VALUE = None
+
+
+def _get_win32_kernel32():
+    global _WIN32_KERNEL32, _INVALID_HANDLE_VALUE
+    if _WIN32_KERNEL32 is None:
+        import ctypes
+        from ctypes import wintypes
+
+        k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        k32.CreateFileW.argtypes = [
+            wintypes.LPCWSTR,
+            wintypes.DWORD,
+            wintypes.DWORD,
+            wintypes.LPVOID,
+            wintypes.DWORD,
+            wintypes.DWORD,
+            wintypes.HANDLE,
+        ]
+        k32.CreateFileW.restype = wintypes.HANDLE
+        k32.CloseHandle.argtypes = [wintypes.HANDLE]
+        k32.CloseHandle.restype = wintypes.BOOL
+        _INVALID_HANDLE_VALUE = ctypes.c_void_p(-1).value
+        _WIN32_KERNEL32 = k32
+    return _WIN32_KERNEL32
+
+
+def _win32_share_delete_opener(path, _flags):
+    import ctypes
+    import msvcrt
+
+    k32 = _get_win32_kernel32()
+    ctypes.set_last_error(0)
+    handle = k32.CreateFileW(
+        os.fspath(path),
+        0x80000000,  # GENERIC_READ
+        0x00000001 | 0x00000002 | 0x00000004,  # FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE
+        None,
+        3,  # OPEN_EXISTING
+        0x00000080,  # FILE_ATTRIBUTE_NORMAL
+        None,
+    )
+    if not handle or handle == _INVALID_HANDLE_VALUE:
+        raise ctypes.WinError(ctypes.get_last_error())
+    try:
+        return msvcrt.open_osfhandle(handle, os.O_RDONLY | os.O_BINARY)
+    except Exception:
+        k32.CloseHandle(handle)
+        raise
+
+
+def _open_log_readonly(path):
+    """Open path read-only in binary mode.
+    On Windows, shares READ|WRITE|DELETE so Warframe can rotate/delete EE.log
+    even if a poll overlaps the exact same microsecond."""
+    if os.name == "nt":
+        return open(path, "rb", opener=_win32_share_delete_opener)
+    return open(path, "rb")
 
 
 def safe_print(msg, stream=None):
@@ -92,7 +152,7 @@ def show_error(msg):
         try:
             import ctypes
 
-            ctypes.windll.user32.MessageBoxW(None, msg, "Warframe Tile Scanner", 0x10)
+            ctypes.windll.user32.MessageBoxW(None, msg, "Tile Live", 0x10)
             return
         except Exception:
             pass
@@ -449,7 +509,7 @@ class LogWatcher(threading.Thread):
                     stopped = True
 
         try:
-            with open(self.log_path, "rb") as f:
+            with _open_log_readonly(self.log_path) as f:
                 while pos > 0 and not stopped:
                     start = max(0, pos - REVERSE_CHUNK_BYTES)
                     f.seek(start)
@@ -555,7 +615,7 @@ class LogWatcher(threading.Thread):
             return
 
         try:
-            with open(self.log_path, "rb") as f:
+            with _open_log_readonly(self.log_path) as f:
                 f.seek(self.offset)
                 remaining = st.st_size - self.offset
                 while remaining > 0 and not self.shutdown_event.is_set():
@@ -595,7 +655,10 @@ class LiveRequestHandler(http.server.BaseHTTPRequestHandler):
         self.connection.settimeout(SOCKET_TIMEOUT_S)
 
     def version_string(self):
-        return "TileScannerLive"
+        return ""
+
+    def send_response(self, code, message=None):
+        self.send_response_only(code, message)
 
     def log_message(self, format, *args):
         return
@@ -824,19 +887,15 @@ def _release_single_instance_mutex(handle):
 
 
 def _parse_tray_window_version(title):
-    """Extract the watcher version from a tray window title.
-    Legacy v2 windows used 'Warframe Tile Scanner Live' without a version suffix."""
+    """Extract the watcher version from a tray window title."""
     if not isinstance(title, str):
         return 0
-    s = title.strip()
-    m = re.search(r"\bv(\d+)\s*$", s)
+    m = re.search(r"\bv(\d+)\s*$", title.strip())
     if m:
         try:
             return int(m.group(1))
         except ValueError:
             return 0
-    if s == "Warframe Tile Scanner Live":
-        return 2
     return 0
 
 
@@ -991,7 +1050,7 @@ class WindowsTray:
         except Exception:
             pass
 
-    TOOLTIP_TEXT = "Tile Scanner Live"
+    TOOLTIP_TEXT = "Tile Live"
 
     def set_mission(self, mission):
         label = str(mission).strip() if mission else "Watching EE.log"
@@ -1139,7 +1198,7 @@ class WindowsTray:
                     st = self.status_text
                 user32.AppendMenuW(
                     hmenu, self.MF_STRING | self.MF_DISABLED | self.MF_GRAYED, 0,
-                    f"Warframe Tile Scanner (v{self.version})",
+                    f"Tile Live (v{self.version})",
                 )
                 user32.AppendMenuW(
                     hmenu, self.MF_STRING | self.MF_DISABLED | self.MF_GRAYED, 0,
@@ -1239,11 +1298,7 @@ class WindowsTray:
                 self.hicon = None
             return False
 
-        win_title = (
-            f"Warframe Tile Scanner Live v{self.version}"
-            if self.version >= 3
-            else "Warframe Tile Scanner Live"
-        )
+        win_title = f"TileLive v{self.version}"
         hwnd = user32.CreateWindowExW(
             0, self.class_name, win_title, 0,
             0, 0, 0, 0, None, None, hinst, None,
@@ -1336,7 +1391,7 @@ def main(argv=None):
         server = LiveHTTPServer(("127.0.0.1", args.port), LiveRequestHandler, state, token, args.dev)
     except OSError as err:
         _release_single_instance_mutex(mutex_handle)
-        show_error(f"Could not start Warframe Tile Scanner watcher on 127.0.0.1:{args.port}\n\n{err}")
+        show_error(f"Could not start Tile Live watcher on 127.0.0.1:{args.port}\n\n{err}")
         return 1
 
     port = server.server_address[1]
@@ -1375,7 +1430,7 @@ def main(argv=None):
     if hasattr(signal, "SIGTERM"):
         signal.signal(signal.SIGTERM, request_shutdown)
 
-    safe_print(f"Warframe Tile Scanner — Live Mode (v{WATCHER_VERSION})")
+    safe_print(f"Tile Live (v{WATCHER_VERSION})")
     safe_print(f"Watching: {log_path}")
     if not os.path.exists(log_path):
         safe_print("  (Waiting for Warframe to create EE.log...)")
