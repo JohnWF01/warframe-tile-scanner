@@ -31,12 +31,13 @@
   <link rel="preconnect" href="https://fonts.googleapis.com" />
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
   <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Anton&family=IBM+Plex+Mono:wght@400;500;600;700&family=Inter:wght@400;500;600;700&display=swap" />
-  <link rel="stylesheet" href="./styles/app.css?v=5" />
+  <link rel="stylesheet" href="./styles/app.css?v=6" />
   <link rel="modulepreload" href="./src/main.js" />
   <link rel="modulepreload" href="./src/data-store.js" />
   <link rel="modulepreload" href="./src/lp-decoder.js" />
   <link rel="modulepreload" href="./src/log-parser.js" />
   <link rel="modulepreload" href="./src/live-bridge.js" />
+  <link rel="modulepreload" href="./src/session-controller.js" />
   <link rel="modulepreload" href="./src/room-labels.js" />
   <link rel="modulepreload" href="./src/renderer.js" />
   <link rel="modulepreload" href="./src/ui.js" />
@@ -87,6 +88,7 @@
         </div>
         <div class="landing-live-actions">
           <button type="button" id="btnLandingLiveRetry" class="btn-landing-live btn-landing-live-retry hidden">Retry</button>
+          <button type="button" id="btnLandingLiveReconnect" class="btn-landing-live btn-landing-live-retry hidden">Reconnect</button>
           <button type="button" id="btnLandingLive" class="btn-landing-live">Live Mode</button>
         </div>
       </div>
@@ -108,9 +110,9 @@
     <header class="topbar" aria-label="Workspace toolbar">
       <!-- Zone 1: Identity & File Actions -->
       <div class="topbar-group topbar-left">
-        <div class="brand-mark" aria-label="Tile Scanner">
+        <button type="button" id="btnHome" class="brand-mark" title="Back to home" aria-label="Tile Scanner — Back to home">
           <span class="brand-title">TILE <span class="brand-accent">SCANNER</span></span>
-        </div>
+        </button>
         <span class="toolbar-sep" aria-hidden="true"></span>
         <div class="tb-split" role="group" aria-label="Open layout">
           <button type="button" id="btnOpenLog" class="tb-btn tb-split-main" title="Open EE.log (or drop file anywhere)">

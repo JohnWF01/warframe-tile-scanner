@@ -698,7 +698,8 @@ test("LiveBridge auto-pivots on watcher restart, prefers fresh creds on reconnec
   assert.equal(missions[missions.length - 1].lp.endsWith("Code9999.lp"), true);
   reconnBridge.disconnect();
 
-  // 4. Dismissing an error on dead oldCreds does not wipe newer thirdCreds saved by another tab
+  // 4. Dismissing an error on dead oldCreds does not wipe newer thirdCreds saved by another tab,
+  //    and re-adopts preserved thirdCreds for 1-click Reconnect
   const staleErrBridge = new LiveBridge({
     fetchImpl: async () => {
       throw new TypeError("Failed to fetch");
@@ -707,9 +708,122 @@ test("LiveBridge auto-pivots on watcher restart, prefers fresh creds on reconnec
     tabStorage,
     initialRetryMs: [5],
   });
+  // Fail on oldCreds while storage still holds oldCreds, then another tab writes thirdCreds before Dismiss
+  saveLiveSession(oldCreds, storage);
   staleErrBridge.connect(oldCreds, { persist: false, silentOnFail: false });
   await new Promise((r) => setTimeout(r, 40));
   assert.equal(staleErrBridge.status, "error");
+  assert.notEqual(getLiveTabMode(tabStorage), "live", "failed initial connect must not persist tabMode=live");
+  saveLiveSession(thirdCreds, storage);
   staleErrBridge.disconnect({ forget: true });
   assert.deepEqual(loadLiveSession(storage), thirdCreds);
+  assert.equal(staleErrBridge.canReconnect, true);
+});
+
+test("LiveBridge pivots on watcher restart during connecting/401, retry() prefers fresh storage creds, and storage clear resets retryable error", async () => {
+  const storage = createFakeStorage();
+  const tabStorage = createFakeStorage();
+  const oldCreds = { port: 51331, token: "OldConnToken_1234567" };
+  const freshCreds = { port: 52442, token: "FreshConnToken_12345" };
+  const storageListeners = [];
+  const fakeWindow = {
+    addEventListener(type, fn) {
+      if (type === "storage") storageListeners.push(fn);
+    },
+  };
+
+  // 1. Storage event arriving during active `connecting` pivots immediately to freshCreds
+  saveLiveSession(oldCreds, storage);
+  const hitPorts = [];
+  const connBridge = new LiveBridge({
+    fetchImpl: async (url, opts) => {
+      const port = Number(new URL(url).port);
+      hitPorts.push(port);
+      if (port === oldCreds.port) {
+        return new Promise((_resolve, reject) => {
+          opts.signal?.addEventListener("abort", () => {
+            const e = new Error("aborted");
+            e.name = "AbortError";
+            reject(e);
+          });
+        });
+      }
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({ v: 2, seq: 1, lp: null, node: null }),
+      };
+    },
+    storage,
+    tabStorage,
+    storageEvents: fakeWindow,
+    initialRetryMs: [50],
+  });
+  connBridge.connect(oldCreds, { persist: false, silentOnFail: false });
+  assert.equal(connBridge.status, "connecting");
+  saveLiveSession(freshCreds, storage);
+  for (const fn of storageListeners) fn({ key: "wfts.live.v1" });
+  await new Promise((r) => setTimeout(r, 30));
+  assert.equal(connBridge.status, "connected");
+  assert.equal(connBridge.port, freshCreds.port);
+  connBridge.disconnect();
+
+  // 2. Non-retryable 401 error auto-recovers when another tab writes freshCreds via storage event
+  const err401Listeners = [];
+  saveLiveSession(oldCreds, storage);
+  const err401Bridge = new LiveBridge({
+    fetchImpl: async (url) => {
+      const port = Number(new URL(url).port);
+      if (port === oldCreds.port) return { ok: false, status: 401, json: async () => ({}) };
+      return { ok: true, status: 200, json: async () => ({ v: 2, seq: 1, lp: null, node: null }) };
+    },
+    storage,
+    tabStorage,
+    storageEvents: { addEventListener(t, fn) { if (t === "storage") err401Listeners.push(fn); } },
+  });
+  err401Bridge.connect(oldCreds, { persist: false, silentOnFail: false });
+  await new Promise((r) => setTimeout(r, 25));
+  assert.equal(err401Bridge.status, "error");
+  saveLiveSession(freshCreds, storage);
+  for (const fn of err401Listeners) fn({ key: "wfts.live.v1" });
+  await new Promise((r) => setTimeout(r, 25));
+  assert.equal(err401Bridge.status, "connected");
+  assert.equal(err401Bridge.port, freshCreds.port);
+  err401Bridge.disconnect();
+
+  // 3. retry() prefers fresh stored creds over dead pinned port, and storage clear resets retryable error
+  const clearListeners = [];
+  saveLiveSession(oldCreds, storage);
+  const retryBridge = new LiveBridge({
+    fetchImpl: async (url) => {
+      const port = Number(new URL(url).port);
+      if (port === oldCreds.port) throw new TypeError("Failed to fetch");
+      return { ok: true, status: 200, json: async () => ({ v: 2, seq: 1, lp: null, node: null }) };
+    },
+    storage,
+    tabStorage,
+    storageEvents: { addEventListener(t, fn) { if (t === "storage") clearListeners.push(fn); } },
+    initialRetryMs: [5],
+  });
+  retryBridge.connect(oldCreds, { persist: false, silentOnFail: false });
+  await new Promise((r) => setTimeout(r, 35));
+  assert.equal(retryBridge.status, "error");
+
+  // Another tab clears storage -> retryable error resets cleanly to idle
+  clearLiveSession(storage);
+  for (const fn of clearListeners) fn({ key: "wfts.live.v1" });
+  assert.equal(retryBridge.status, "idle");
+  assert.equal(retryBridge.canReconnect, false);
+
+  // Put retryBridge into error again, update storage silently (no event), then click Retry -> uses freshCreds
+  saveLiveSession(oldCreds, storage);
+  retryBridge.connect(oldCreds, { persist: false, silentOnFail: false });
+  await new Promise((r) => setTimeout(r, 35));
+  assert.equal(retryBridge.status, "error");
+  saveLiveSession(freshCreds, storage);
+  retryBridge.retry();
+  await new Promise((r) => setTimeout(r, 30));
+  assert.equal(retryBridge.status, "connected");
+  assert.equal(retryBridge.port, freshCreds.port);
+  retryBridge.disconnect();
 });

@@ -2317,7 +2317,9 @@ export class MapCanvasRenderer {
       this.gl.viewport(0, 0, glW, glH);
     }
 
-    this.scheduleRender();
+    if (this.spatial || (w > 0 && h > 0)) {
+      this.scheduleRender();
+    }
   }
 
   setLayout(spatial, summary, navMap) {
@@ -2338,6 +2340,35 @@ export class MapCanvasRenderer {
       this.worldExoSpawns = [];
       this.scheduleRender();
     }
+  }
+
+  clearLayout() {
+    if (this.rafId) {
+      if (typeof cancelAnimationFrame === "function") {
+        cancelAnimationFrame(this.rafId);
+      }
+      this.rafId = 0;
+    }
+    this.lastFrameMs = 0;
+    this._autoTransition = false;
+    this._clearZoomGesture(false);
+    this.clearHeldKeys();
+    this.drag = null;
+    this.activePointers.clear();
+    this.pinchState = null;
+    this.spatial = null;
+    this.summary = null;
+    this.navMap = new Map();
+    this.worldExoSpawns = [];
+    this.selectedRoomIdx = null;
+    this.selectedCapIdx = null;
+    this.hoveredHit = null;
+    this.canvas.style.cursor = "";
+    this._disposeGpuMeshes();
+    this._shadowDirty = true;
+    this.gpuMeshes?.clear();
+    this.sceneItems = [];
+    this._labelSpriteCache?.clear();
   }
 
   updateSummary(summary) {

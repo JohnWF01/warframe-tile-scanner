@@ -894,11 +894,121 @@ export async function parseLogFile(file, onProgress, options = {}) {
   return { runs, lineCount };
 }
 
+const SHORT_NODE_TO_PREFIX = {
+  s: "SolNode",
+  c: "ClanNode",
+  m: "SettlementNode",
+  t: "TauNode",
+};
+const NODE_PREFIX_TO_SHORT = {
+  SolNode: "s",
+  ClanNode: "c",
+  SettlementNode: "m",
+  TauNode: "t",
+};
+const SHORT_NODE_SUFFIX_RE = /\.([scmt])(\d+)$/;
+const SHARE_CODE_RE = /^[A-Za-z0-9+-]+$/;
+const LEADING_WRAP_RE = /^[\s"'`(<[]+/;
+const TRAILING_WRAP_RE = /[\s"'`)\]>,;!?]+$/;
+
+function stripWrapperPunctuation(text) {
+  return text.replace(LEADING_WRAP_RE, "").replace(TRAILING_WRAP_RE, "").trim();
+}
+
+/**
+ * Encodes a procedural `.lp` path and optional node ID into a compact, readable URL hash body
+ * without leading `#`, e.g. `Zariman/ZarimanDirectionalSurvival/<code>.s232`.
+ * @param {string} fullPath
+ * @param {string} [nodeId]
+ * @returns {string}
+ */
+export function encodeShareHash(fullPath, nodeId = "") {
+  const entry = typeof fullPath === "string" ? extractLayoutEntry(fullPath) : null;
+  if (!entry) return "";
+  const rel = entry.fullPath.slice(LP_MARKER.length, -3); // strip /Lotus/Levels/Proc/ and .lp
+  let nodeTag = "";
+  if (typeof nodeId === "string" && nodeId) {
+    const parsedNode = parsePrefixedNodeAt(nodeId, 0);
+    if (parsedNode && parsedNode.cur === nodeId.length) {
+      for (const [prefix, short] of Object.entries(NODE_PREFIX_TO_SHORT)) {
+        if (parsedNode.nodeId.startsWith(prefix)) {
+          nodeTag = `.${short}${parsedNode.nodeId.slice(prefix.length)}`;
+          break;
+        }
+      }
+    }
+  }
+  return `${rel}${nodeTag}`;
+}
+
+/**
+ * Parses a compact share hash (`#Region/Mission/<code>` or `#Region/Mission/<code>.s232`)
+ * into a validated layout entry and optional node ID.
+ * @param {string} hashStr
+ * @returns {{ entry: { fullPath: string, levelPath: string, region: string, mission: string, code: string }, nodeId: string } | null}
+ */
+export function parseShareHash(hashStr) {
+  if (typeof hashStr !== "string") return null;
+  const body = hashStr.startsWith("#") ? hashStr.slice(1) : hashStr;
+  if (!body || body.length > MAX_LINE_CHARS) return null;
+
+  for (const rawPart of body.split("&")) {
+    if (!rawPart || rawPart.includes("=")) continue;
+    let decoded = rawPart;
+    try {
+      decoded = decodeURIComponent(rawPart);
+    } catch {
+      // keep rawPart
+    }
+    const clean = decoded.replace(/^\/+/, "");
+    const lastSlash = clean.lastIndexOf("/");
+    if (lastSlash <= 0 || lastSlash === clean.length - 1) continue;
+
+    let pathPart = clean;
+    let nodeId = "";
+    const lastSeg = clean.slice(lastSlash + 1);
+    const suffixMatch = SHORT_NODE_SUFFIX_RE.exec(lastSeg);
+    if (suffixMatch) {
+      const prefix = SHORT_NODE_TO_PREFIX[suffixMatch[1]];
+      if (prefix) {
+        nodeId = `${prefix}${suffixMatch[2]}`;
+        pathPart = clean.slice(0, clean.length - suffixMatch[0].length);
+      }
+    }
+
+    const candidate = `${LP_MARKER}${pathPart.endsWith(".lp") ? pathPart : `${pathPart}.lp`}`;
+    const entry = extractLayoutEntry(candidate);
+    if (entry && SHARE_CODE_RE.test(entry.code)) {
+      return { entry, nodeId };
+    }
+  }
+  return null;
+}
+
+function parseSingleLineLpOrShare(rawLine) {
+  const unwrapped = stripWrapperPunctuation(rawLine);
+  if (!unwrapped) return null;
+
+  const direct = extractLayoutEntry(unwrapped);
+  if (direct) {
+    return { entry: direct, nodeId: "" };
+  }
+
+  const hashIdx = unwrapped.indexOf("#");
+  if (hashIdx !== -1) {
+    const hashCandidate = unwrapped.slice(hashIdx).replace(TRAILING_WRAP_RE, "");
+    const fromShare = parseShareHash(hashCandidate);
+    if (fromShare) return fromShare;
+  }
+
+  return null;
+}
+
 /**
  * Parses direct user-pasted layout input:
  * - bare `/Lotus/Levels/Proc/<Region>/<Mission>/<code>.lp` paths (with optional quotes/backticks)
- * - EE.log lines or short multi-line EE.log snippets (picking the latest layout & optional node)
- * - share URLs or `#lp=...&node=...` fragments
+ * - EE.log lines or multi-line EE.log snippets (via the full log scanner, picking latest layout & node)
+ * - compact share URLs or `#Region/Mission/<code>(.s232)` fragments (including wrapped Markdown/chat links)
  * @param {string} rawText
  * @returns {{ entry: { fullPath: string, levelPath: string, region: string, mission: string, code: string }, nodeId: string } | null}
  */
@@ -907,61 +1017,34 @@ export function parseDirectLpInput(rawText) {
   const trimmed = rawText.trim();
   if (!trimmed || trimmed.length > MAX_LINE_CHARS) return null;
 
-  const unwrapped = trimmed.replace(/^["'`]+|["'`]+$/g, "").trim();
-  const direct = extractLayoutEntry(unwrapped);
-  if (direct) {
-    return { entry: direct, nodeId: "" };
-  }
-
-  const hashIdx = unwrapped.indexOf("#");
-  const fragBody = hashIdx !== -1
-    ? unwrapped.slice(hashIdx + 1)
-    : (unwrapped.startsWith("lp=") ? unwrapped : "");
-  if (fragBody && fragBody.includes("lp=")) {
-    let lpVal = "";
-    let nodeVal = "";
-    for (const part of fragBody.split("&")) {
-      if (!part) continue;
-      const eq = part.indexOf("=");
-      if (eq === -1) continue;
-      try {
-        const key = decodeURIComponent(part.slice(0, eq));
-        if (key === "lp") lpVal = decodeURIComponent(part.slice(eq + 1));
-        else if (key === "node") nodeVal = decodeURIComponent(part.slice(eq + 1));
-      } catch {
-        // ignore malformed percent sequences
-      }
-    }
-    const fromHash = lpVal ? extractLayoutEntry(lpVal) : null;
-    if (fromHash) {
-      const parsedNode = nodeVal ? parsePrefixedNodeAt(nodeVal, 0) : null;
-      const cleanNode = parsedNode && parsedNode.cur === nodeVal.length ? parsedNode.nodeId : "";
-      return { entry: fromHash, nodeId: cleanNode };
-    }
-  }
-
   if (trimmed.includes("\n") || trimmed.includes("\r")) {
     const lines = trimmed.split(/\r?\n/);
-    let lastEntry = null;
-    let lastNode = "";
-    let activeNode = "";
-    for (let i = 0; i < lines.length && i < 200; i++) {
-      const line = lines[i];
-      const launch = extractNodeLaunch(line);
-      if (launch) {
-        activeNode = launch.nodeId;
-        continue;
-      }
-      const entry = extractLayoutEntry(line.replace(/^["'`]+|["'`]+$/g, ""));
-      if (entry) {
-        lastEntry = entry;
-        lastNode = activeNode;
-      }
+    // Reuse the full EE.log scanner so multi-line snippets match parseLogFile (Hub/Client nodes, resets, latest run)
+    const scanner = createLogScanner();
+    for (let i = 0; i < lines.length; i++) {
+      scanner.feedLine(lines[i]);
     }
-    if (lastEntry) {
-      return { entry: lastEntry, nodeId: lastNode };
+    const { runs } = scanner.finish();
+    if (runs.length > 0) {
+      const latest = runs[runs.length - 1];
+      return {
+        entry: {
+          fullPath: latest.fullPath,
+          levelPath: latest.levelPath,
+          region: latest.region,
+          mission: latest.mission,
+          code: latest.code,
+        },
+        nodeId: latest.nodeId || "",
+      };
     }
+    // Fallback for multi-line pastes of share URLs or wrapped bare .lp paths
+    for (let i = lines.length - 1; i >= 0; i--) {
+      const found = parseSingleLineLpOrShare(lines[i]);
+      if (found) return found;
+    }
+    return null;
   }
 
-  return null;
+  return parseSingleLineLpOrShare(trimmed);
 }

@@ -416,6 +416,10 @@ button.active {
 .landing-live-bar[data-live-status="reconnecting"] {
   border-color: rgba(245, 158, 11, 0.45);
 }
+.landing-live-bar[data-live-status="paused"] {
+  border-color: rgba(38, 212, 200, 0.34);
+}
+.landing-live-bar[data-live-status="paused"] .landing-live-text { color: #d5e2e4; }
 .landing-live-bar[data-live-status="error"] {
   border-color: rgba(220, 31, 58, 0.5);
   background: rgba(220, 31, 58, 0.08);
@@ -610,10 +614,39 @@ button.active {
 }
 
 /* Typographic Wordmark */
-.brand-mark {
+.app-shell .brand-mark {
   display: inline-flex;
   align-items: center;
-  padding-right: 4px;
+  padding: 4px 4px 4px 0;
+  border: none;
+  border-radius: var(--ds-radius-xs);
+  background: transparent;
+  cursor: pointer;
+  transition: opacity 110ms ease;
+}
+
+.app-shell .brand-mark:hover {
+  background: transparent;
+  border-color: transparent;
+  opacity: 0.85;
+}
+
+.app-shell .brand-mark:hover .brand-accent {
+  color: var(--ds-accent-hi);
+}
+
+.app-shell .brand-mark:active {
+  transform: translateY(1px);
+  transition: none;
+}
+
+.app-shell .brand-mark:focus {
+  outline: none;
+}
+
+.app-shell .brand-mark:focus-visible {
+  outline: 1px solid var(--ds-border-strong);
+  outline-offset: 2px;
 }
 
 .brand-title {
@@ -628,6 +661,7 @@ button.active {
 
 .brand-accent {
   color: var(--ds-accent);
+  transition: color 110ms ease;
 }
 
 /* Toolbar Buttons */

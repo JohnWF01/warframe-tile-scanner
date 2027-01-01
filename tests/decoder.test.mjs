@@ -5,7 +5,15 @@ import path from "node:path";
 import zlib from "node:zlib";
 import { fileURLToPath } from "node:url";
 
-import { extractLayoutEntry, extractNodeId, parseDirectLpInput, parseLogFile, parseLogText } from "../src/log-parser.js";
+import {
+  encodeShareHash,
+  extractLayoutEntry,
+  extractNodeId,
+  parseDirectLpInput,
+  parseLogFile,
+  parseLogText,
+  parseShareHash,
+} from "../src/log-parser.js";
 import { decodeCustomBase64, decodeLpCode, solveSpatialLayout, computeMainPath } from "../src/lp-decoder.js";
 import { predictGuaranteedNavPack, StaticMapStore } from "../src/data-store.js";
 import { hexToRgba, RoomLabelStore } from "../src/room-labels.js";
@@ -804,6 +812,15 @@ test("renderer supports dynamic open-world zHalf, focus+wheel zoom interruption,
     assert.ok(fakeCanvas.width >= 1 && fakeCanvas.height >= 1);
     assert.ok(r.overlay.width >= 1 && r.overlay.height >= 1);
 
+    // clearLayout() disposes state and cancels RAF cleanly without throwing
+    r.rafId = 42;
+    r.spatial = { rooms: [] };
+    r.heldKeys.add("w");
+    r.clearLayout();
+    assert.equal(r.rafId, 0);
+    assert.equal(r.spatial, null);
+    assert.equal(r.heldKeys.size, 0);
+
     // _frameSphere uses MIN_ZOOM (0.2) instead of 0.5 for huge open-world rooms
     r.width = 1280;
     r.height = 720;
@@ -1369,31 +1386,74 @@ test("renderer resizes on devicePixelRatio matchMedia change", async () => {
   }
 });
 
-test("parseDirectLpInput accepts bare .lp paths, EE.log lines, share URLs, and multi-line snippets", () => {
+test("encodeShareHash, parseShareHash, and parseDirectLpInput round-trip compact share URLs cleanly", () => {
   const lpPath = "/Lotus/Levels/Proc/Zariman/ZarimanDirectionalSurvival/LHARJtAFkiAEToSBONtPQXYHZjMCcRACEAAhAEA.lp";
+  const lpWithPlus = "/Lotus/Levels/Proc/Zariman/ZarimanDirectionalSurvival/LHJoo4AVlCEhZCTmQ6L+pAJgKCbEyiAAIAgCEAA.lp";
+
+  // Compact share hash with all node prefixes & without node
+  const hSol = encodeShareHash(lpWithPlus, "SolNode232");
+  assert.equal(hSol, "Zariman/ZarimanDirectionalSurvival/LHJoo4AVlCEhZCTmQ6L+pAJgKCbEyiAAIAgCEAA.s232");
+  assert.deepEqual(parseShareHash(`#${hSol}`)?.nodeId, "SolNode232");
+  assert.equal(parseShareHash(`#${hSol}`)?.entry.fullPath, lpWithPlus);
+
+  assert.equal(parseShareHash(`#${encodeShareHash(lpPath, "ClanNode2")}`)?.nodeId, "ClanNode2");
+  assert.equal(parseShareHash(`#${encodeShareHash(lpPath, "SettlementNode14")}`)?.nodeId, "SettlementNode14");
+  assert.equal(parseShareHash(`#${encodeShareHash(lpPath, "TauNode104")}`)?.nodeId, "TauNode104");
+
+  const hNoNode = encodeShareHash(lpPath, "");
+  assert.equal(hNoNode, "Zariman/ZarimanDirectionalSurvival/LHARJtAFkiAEToSBONtPQXYHZjMCcRACEAAhAEA");
+  assert.equal(parseShareHash(`#${hNoNode}`)?.nodeId, "");
+  assert.equal(parseShareHash(`#${hNoNode}`)?.entry.fullPath, lpPath);
+
+  // Coexists with &live=<port>.<token>
+  const withLive = parseShareHash(`#${hSol}&live=51234.abcdef123456`);
+  assert.equal(withLive?.entry.fullPath, lpWithPlus);
+  assert.equal(withLive?.nodeId, "SolNode232");
 
   // Bare path (and wrapped in backticks/quotes)
   const bare = parseDirectLpInput(`  \`${lpPath}\`  `);
   assert.equal(bare?.entry.fullPath, lpPath);
   assert.equal(bare?.nodeId, "");
 
-  // Share URL with percent-encoded slashes and '+' preserved
-  const lpWithPlus = "/Lotus/Levels/Proc/Zariman/ZarimanDirectionalSurvival/LHJoo4AVlCEhZCTmQ6L+pAJgKCbEyiAAIAgCEAA.lp";
-  const shareUrl = `https://johnwf01.github.io/warframe-tile-scanner/#lp=${encodeURIComponent(lpWithPlus)}&node=SolNode232`;
+  // Full compact share URL pasted into input or Ctrl+V (including Discord/Markdown wrappers)
+  const shareUrl = `https://johnwf01.github.io/warframe-tile-scanner/#${hSol}`;
   const fromUrl = parseDirectLpInput(shareUrl);
   assert.equal(fromUrl?.entry.fullPath, lpWithPlus);
   assert.equal(fromUrl?.nodeId, "SolNode232");
 
-  // Multi-line EE.log snippet preserves launch nodeId and picks latest .lp
-  const snippet = [
-    "142.100 Sys [Info]: launching level for SolNode232 (/Lotus/Levels/Proc/Zariman/ZarimanDirectionalSurvival)",
-    `143.250 Sys [Info]: ${lpPath}`,
-  ].join("\n");
-  const fromSnippet = parseDirectLpInput(snippet);
-  assert.equal(fromSnippet?.entry.fullPath, lpPath);
-  assert.equal(fromSnippet?.nodeId, "SolNode232");
+  const fromMarkdown = parseDirectLpInput(`[cascade map](${shareUrl})`);
+  assert.equal(fromMarkdown?.entry.fullPath, lpWithPlus);
+  assert.equal(fromMarkdown?.nodeId, "SolNode232");
 
-  // Unrelated clipboard text returns null cleanly
+  const fromAngle = parseDirectLpInput(`<${shareUrl}>`);
+  assert.equal(fromAngle?.entry.fullPath, lpWithPlus);
+  assert.equal(fromAngle?.nodeId, "SolNode232");
+
+  // Multi-line EE.log snippet picks LATEST layout (not first), supports Hub/Client nodes, and >200 lines
+  const multiMissionSnippet = [
+    "100.100 Sys [Info]: launching level for SolNode231 (/Lotus/Levels/Proc/Zariman/ZarimanDirectionalSurvival)",
+    `101.200 Sys [Info]: ${lpPath}`,
+    ...Array.from({ length: 220 }, (_, i) => `${110 + i}.000 Sys [Info]: unrelated filler line ${i}`),
+    "400.000 Script [Info]: EidolonMP.lua: Hub mission SolNode232",
+    `401.500 Sys [Info]: ${lpWithPlus}`,
+  ].join("\n");
+  const fromMulti = parseDirectLpInput(multiMissionSnippet);
+  assert.equal(fromMulti?.entry.fullPath, lpWithPlus);
+  assert.equal(fromMulti?.nodeId, "SolNode232");
+
+  // Multi-line EE.log snippet with Client loaded late node matches parseLogText
+  const clientLoadedSnippet = [
+    `500.000 Sys [Info]: ${lpPath}`,
+    '501.000 Sys [Info]: Client loaded {"name":"SolNode231"} with MissionInfo:',
+  ].join("\n");
+  const fromClientLoaded = parseDirectLpInput(clientLoadedSnippet);
+  assert.equal(fromClientLoaded?.entry.fullPath, lpPath);
+  assert.equal(fromClientLoaded?.nodeId, "SolNode231");
+
+  // Unrelated clipboard text & invalid hashes (including corrupted code chars) return null cleanly
+  assert.equal(parseShareHash(`#${hSol})`), null);
+  assert.equal(parseShareHash("#live=51234.abcdef"), null);
+  assert.equal(parseShareHash("#PlayerShip/Liset/ABC"), null);
   assert.equal(parseDirectLpInput("hello world"), null);
   assert.equal(parseDirectLpInput("https://example.com/#foo=bar"), null);
   assert.equal(parseDirectLpInput(""), null);

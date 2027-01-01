@@ -407,6 +407,13 @@ export class LiveBridge {
     return stored;
   }
 
+  _tryPivotToFreshCreds(refCreds, silentOnFail) {
+    const fresh = this._getDifferentStoredCreds(refCreds);
+    if (!fresh) return false;
+    this.connect(fresh, { persist: false, silentOnFail });
+    return true;
+  }
+
   _handleStorageEvent(e) {
     if (e && e.key !== null && e.key !== undefined && e.key !== CREDS_KEY) return;
     if (this.isFramed()) return;
@@ -414,6 +421,12 @@ export class LiveBridge {
     if (!stored) {
       if (this.status === "idle" && !this.isProbing && this.lastCreds) {
         this.setAvailableCreds(null);
+      } else if (this.status === "error" && this.retryableError) {
+        this.port = null;
+        this.token = null;
+        this.lastCreds = null;
+        this.retryableError = false;
+        this._emit("idle", "");
       }
       return;
     }
@@ -421,7 +434,7 @@ export class LiveBridge {
     const isDifferent = !current || stored.port !== current.port || stored.token !== current.token;
     if (!isDifferent) return;
 
-    if (this.status === "reconnecting" || (this.status === "error" && this.retryableError)) {
+    if (this.status === "connecting" || this.status === "reconnecting" || this.status === "error") {
       this.connect(stored, { persist: false, silentOnFail: false });
     } else if (this.isProbing) {
       this.connect(stored, { persist: false, silentOnFail: true });
@@ -469,7 +482,6 @@ export class LiveBridge {
     }
     if (!this.silentOnFail) {
       this._ensurePermissionWatch();
-      setLiveTabMode("live", this.tabStorage);
       this._emit("connecting", "Connecting to local watcher…");
     }
     this._poll(myRun);
@@ -477,8 +489,10 @@ export class LiveBridge {
   }
 
   retry() {
-    if (this.port && this.token) {
-      return this.connect({ port: this.port, token: this.token }, { persist: false, silentOnFail: false });
+    const stored = loadLiveSession(this.storage);
+    const creds = stored || (this.port && this.token ? { port: this.port, token: this.token } : null);
+    if (creds) {
+      return this.connect(creds, { persist: false, silentOnFail: false });
     }
     return false;
   }
@@ -508,10 +522,11 @@ export class LiveBridge {
     this.watcherVersion = null;
     this.updateAvailable = false;
     if (forget) {
-      this.lastCreds = null;
       if (activeCreds) {
         clearLiveSession(this.storage, activeCreds);
       }
+      const preserved = loadLiveSession(this.storage);
+      this.lastCreds = preserved;
       setLiveTabMode(null, this.tabStorage);
     } else {
       setLiveTabMode("paused", this.tabStorage);
@@ -556,12 +571,8 @@ export class LiveBridge {
 
       if (res.status === 401 || res.status === 403) {
         if (this.controller === ac) this.controller = null;
-        if (this.everConnected || this.silentOnFail) {
-          const fresh = this._getDifferentStoredCreds(pollCreds);
-          if (fresh) {
-            this.connect(fresh, { persist: false, silentOnFail: this.silentOnFail && !this.everConnected });
-            return;
-          }
+        if (this._tryPivotToFreshCreds(pollCreds, this.silentOnFail && !this.everConnected)) {
+          return;
         }
         clearLiveSession(this.storage, pollCreds);
         setLiveTabMode(null, this.tabStorage);
@@ -640,12 +651,10 @@ export class LiveBridge {
       if (err?.name === "AbortError" || myRun !== this.runId) return;
 
       if (!this.everConnected) {
+        if (this._tryPivotToFreshCreds(pollCreds, this.silentOnFail)) {
+          return;
+        }
         if (this.silentOnFail) {
-          const fresh = this._getDifferentStoredCreds(pollCreds);
-          if (fresh) {
-            this.connect(fresh, { persist: false, silentOnFail: true });
-            return;
-          }
           if (this.initialRetryIdx < this.initialRetryMs.length) {
             const delay = this.initialRetryMs[this.initialRetryIdx++];
             this._scheduleNext(myRun, delay);
@@ -686,9 +695,7 @@ export class LiveBridge {
         return;
       }
 
-      const fresh = this._getDifferentStoredCreds(pollCreds);
-      if (fresh) {
-        this.connect(fresh, { persist: false, silentOnFail: false });
+      if (this._tryPivotToFreshCreds(pollCreds, false)) {
         return;
       }
 

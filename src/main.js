@@ -5,14 +5,22 @@
 
 import { StaticMapStore } from "./data-store.js";
 import { RoomLabelStore, normalizeHexColor } from "./room-labels.js";
-import { extractLayoutEntry, parseDirectLpInput, parseLogFile } from "./log-parser.js";
+import {
+  encodeShareHash,
+  extractLayoutEntry,
+  parseDirectLpInput,
+  parseLogFile,
+  parseShareHash,
+} from "./log-parser.js";
 import {
   LiveBridge,
   getLiveTabMode,
   loadLiveSession,
   parseLiveFragment,
   saveLiveSession,
+  setLiveTabMode,
 } from "./live-bridge.js";
+import { SessionCoordinator, resolveBootPlan } from "./session-controller.js";
 import {
   applyCategoryColors,
   DEFAULT_CAMERA_SETTINGS,
@@ -31,7 +39,45 @@ import {
 } from "./ui.js";
 
 const PREFS_KEY = "wf_layout_scanner_prefs_v1";
+const TAB_RUN_KEY = "wf_layout_scanner_tab_run_v1";
 const NAV_GRACE_MS = 1400;
+
+function loadTabRun() {
+  try {
+    const raw = sessionStorage.getItem(TAB_RUN_KEY);
+    if (!raw) return null;
+    const obj = JSON.parse(raw);
+    if (!obj || typeof obj.lp !== "string") return null;
+    const parsed = extractLayoutEntry(obj.lp);
+    if (!parsed) return null;
+    const nodeId = typeof obj.node === "string" ? obj.node : "";
+    return { lp: parsed.fullPath, node: nodeId };
+  } catch {
+    return null;
+  }
+}
+
+function saveTabRun(lp, node = "") {
+  try {
+    sessionStorage.setItem(TAB_RUN_KEY, JSON.stringify({ lp, node: node || "" }));
+  } catch {
+    // ignore
+  }
+}
+
+function clearTabRun() {
+  try {
+    sessionStorage.removeItem(TAB_RUN_KEY);
+  } catch {
+    // ignore
+  }
+}
+
+function cleanAddressBar() {
+  if (window.location.hash) {
+    history.replaceState(null, "", window.location.pathname + window.location.search);
+  }
+}
 
 function loadPrefs() {
   try {
@@ -103,6 +149,7 @@ async function bootstrap() {
   const landingLiveDot = document.getElementById("landingLiveDot");
   const landingLiveText = document.getElementById("landingLiveText");
   const btnLandingLiveRetry = document.getElementById("btnLandingLiveRetry");
+  const btnLandingLiveReconnect = document.getElementById("btnLandingLiveReconnect");
   const btnLandingLive = document.getElementById("btnLandingLive");
 
   const dropOverlay = document.getElementById("dropOverlay");
@@ -117,6 +164,7 @@ async function bootstrap() {
   const settingsBodyEl = document.getElementById("settingsBody");
   const roomEditorPopEl = document.getElementById("roomEditorPop");
 
+  const btnHome = document.getElementById("btnHome");
   const btnOpenLog = document.getElementById("btnOpenLog");
   const btnOpenLp = document.getElementById("btnOpenLp");
   const lpPop = document.getElementById("lpPop");
@@ -182,10 +230,10 @@ async function bootstrap() {
   let activeScanAbort = null;
   let pendingRunKey = "";
   let pendingRunSeq = 0;
-  let manualLoadInitiated = false;
   let capLoadSeq = 0;
   let activeRunPillSeq = 0;
   let activeCapPillSeq = 0;
+  const session = new SessionCoordinator();
 
   function showLoadingPill(text, owner, seq) {
     if (owner === "run") activeRunPillSeq = seq;
@@ -507,9 +555,12 @@ async function bootstrap() {
     }
   }
 
-  async function loadRun(run, { updateHash = true, successToast = "", mySeq = ++resolveSeq } = {}) {
+  async function loadRun(run, { source = "manual", successToast = "", mySeq = ++resolveSeq } = {}) {
     if (!run) return false;
     cancelActiveScan();
+    if (source === "manual") {
+      session.beginManualLoad(mySeq);
+    }
     const isCurrent = () => mySeq === resolveSeq;
     const isOnLanding = () => !landingView.classList.contains("hidden");
     const runKey = `${run.fullPath}|${run.nodeId || ""}`;
@@ -529,6 +580,18 @@ async function bootstrap() {
 
     const commitLayout = (initialNavMap, navIncludedCaps) => {
       committed = true;
+      const commitEffect = session.onLayoutCommitted({
+        seq: mySeq,
+        source,
+        liveState: getLiveSnapshot(),
+        tabMode: getLiveTabMode(),
+      });
+      if (commitEffect.disconnectLive) {
+        liveBridge.disconnect(commitEffect.disconnectLive);
+      } else if (commitEffect.pauseTabMode) {
+        setLiveTabMode("paused");
+      }
+
       activeRun = run;
       selection = null;
       activeSpatial = targetSpatial;
@@ -555,18 +618,17 @@ async function bootstrap() {
       tooltipEl.classList.add("hidden");
       renderer.setLayout(activeSpatial, activeSummary, navToApply);
       refreshPanels(false, true);
+      const toastMsg = commitEffect.livePaused
+        ? (successToast ? `${successToast} · Live paused` : "Live paused")
+        : successToast;
       if (!renderer.gl) {
         showToast("WebGL2 is unavailable — 3D geometry cannot render.");
-      } else if (successToast) {
-        showToast(successToast);
+      } else if (toastMsg) {
+        showToast(toastMsg);
       }
 
-      if (updateHash) {
-        const params = new URLSearchParams();
-        params.set("lp", run.fullPath);
-        if (run.nodeId) params.set("node", run.nodeId);
-        history.replaceState(null, "", `#${params.toString()}`);
-      }
+      saveTabRun(run.fullPath, run.nodeId || "");
+      cleanAddressBar();
 
       if (needsAsyncCapUpgrade) {
         void ensureCapsLoadedForSpatial(activeSpatial);
@@ -682,21 +744,30 @@ async function bootstrap() {
     } finally {
       clearPendingRun(mySeq);
       releaseLoadingPill("run", mySeq);
+      if (source === "manual") {
+        const { replayMission } = session.onManualLoadSettled(mySeq, {
+          committed,
+          liveActive: liveBridge.isActive || liveBridge.isProbing,
+        });
+        if (replayMission) {
+          void deliverLiveMission(replayMission);
+        }
+      } else if (!committed) {
+        session.onLiveMissionSettled({ interruptedByManual: session.hasPendingManual });
+      }
     }
   }
 
   async function handleLogFile(file) {
     if (!file) return;
-    manualLoadInitiated = true;
-    if (liveBridge.status !== "idle" || liveBridge.isProbing) {
-      liveBridge.disconnect({ forget: liveBridge.status === "error" });
-    }
     cancelActiveScan();
     const mySeq = ++resolveSeq;
     clearPendingRun();
+    session.beginManualLoad(mySeq);
     const scanAbort = new AbortController();
     activeScanAbort = scanAbort;
     const isOnLanding = () => !landingView.classList.contains("hidden");
+    let handedOffToLoadRun = false;
 
     if (isOnLanding()) {
       landingStatus.textContent = `Scanning ${file.name} (${formatFileSize(file.size)})…`;
@@ -733,8 +804,9 @@ async function bootstrap() {
       }
 
       const latestRun = parsedRuns[parsedRuns.length - 1];
+      handedOffToLoadRun = true;
       await loadRun(latestRun, {
-        updateHash: true,
+        source: "manual",
         successToast: `Loaded layout from ${file.name}`,
         mySeq,
       });
@@ -753,10 +825,20 @@ async function bootstrap() {
         releaseLoadingPill("run", mySeq);
         showToast(msg);
       }
+    } finally {
+      if (!handedOffToLoadRun) {
+        const { replayMission } = session.onManualLoadSettled(mySeq, {
+          committed: false,
+          liveActive: liveBridge.isActive || liveBridge.isProbing,
+        });
+        if (replayMission) {
+          void deliverLiveMission(replayMission);
+        }
+      }
     }
   }
 
-  async function loadDirectLp(rawInput, nodeId = "", updateHash = true, { successToast = "" } = {}) {
+  async function loadDirectLp(rawInput, nodeId = "", { source = "manual", successToast = "" } = {}) {
     const parsedInput = parseDirectLpInput(rawInput);
     if (!parsedInput) {
       const onLanding = !landingView.classList.contains("hidden");
@@ -778,7 +860,7 @@ async function bootstrap() {
       ...parsedInput.entry,
       logTimeSec: null,
     };
-    return loadRun(nextRun, { updateHash, successToast });
+    return loadRun(nextRun, { source, successToast });
   }
 
   // Use native <input type="file"> directly so Chromium browsers don't block %LOCALAPPDATA%\Warframe
@@ -804,15 +886,17 @@ async function bootstrap() {
 
   function renderLiveUi(state) {
     const status = state.status;
+    const isPaused = status === "idle" && Boolean(state.canReconnect);
     if (topbarLiveDot) topbarLiveDot.dataset.status = status;
     if (landingLiveDot) landingLiveDot.dataset.status = status;
     if (liveCardDot) liveCardDot.dataset.status = status;
     if (btnLive) btnLive.dataset.liveStatus = status;
-    if (landingLiveBar) landingLiveBar.dataset.liveStatus = status;
+    if (landingLiveBar) landingLiveBar.dataset.liveStatus = isPaused ? "paused" : status;
 
     if (landingLiveText && btnLandingLive) {
       const canLandingRetry = status === "error" && Boolean(state.port);
       btnLandingLiveRetry?.classList.toggle("hidden", !canLandingRetry);
+      btnLandingLiveReconnect?.classList.toggle("hidden", !isPaused);
       if (status === "connected") {
         landingLiveText.textContent = `Live · ${state.detail || "Watching EE.log"}`;
         btnLandingLive.textContent = "Manage";
@@ -822,6 +906,9 @@ async function bootstrap() {
       } else if (status === "error") {
         landingLiveText.textContent = state.detail || "Live connection failed";
         btnLandingLive.textContent = "Live Mode";
+      } else if (isPaused) {
+        landingLiveText.textContent = "Live paused";
+        btnLandingLive.textContent = "Manage";
       } else {
         landingLiveText.textContent = "Auto-update maps live from EE.log";
         btnLandingLive.textContent = "Live Mode";
@@ -868,46 +955,71 @@ async function bootstrap() {
     }
   }
 
+  async function deliverLiveMission({ lp, node }) {
+    const cleanNode = node || "";
+    const key = `${lp}|${cleanNode}`;
+    if ((activeRun && activeRun.fullPath === lp && activeRun.nodeId === cleanNode)
+        || pendingRunKey === key) {
+      session.onLiveMissionSettled();
+      return;
+    }
+    if (activeRun && activeRun.fullPath === lp && activeSpatial) {
+      activeRun = { ...activeRun, nodeId: cleanNode };
+      refreshPanels(true, true);
+      saveTabRun(activeRun.fullPath, cleanNode);
+      session.onLiveMissionSettled();
+      return;
+    }
+    const parsed = extractLayoutEntry(lp);
+    if (!parsed) {
+      session.onLiveMissionSettled();
+      return;
+    }
+    const wasInWorkspace = landingView.classList.contains("hidden");
+    await loadRun(
+      { id: 1, nodeId: cleanNode, ...parsed, logTimeSec: null },
+      { source: "live", successToast: wasInWorkspace ? "Live layout updated" : "" }
+    );
+  }
+
   const liveBridge = new LiveBridge({
     onStatus(state) {
       renderLiveUi(state);
     },
-    async onMission({ lp, node }) {
-      const cleanNode = node || "";
-      const key = `${lp}|${cleanNode}`;
-      if ((activeRun && activeRun.fullPath === lp && activeRun.nodeId === cleanNode)
-          || pendingRunKey === key) {
-        return;
+    onMission(mission) {
+      const decision = session.onLiveMission(mission);
+      if (decision.action === "deliver") {
+        return deliverLiveMission(decision.mission);
       }
-      if (activeRun && activeRun.fullPath === lp && activeSpatial) {
-        activeRun = { ...activeRun, nodeId: cleanNode };
-        refreshPanels(true, true);
-        const params = new URLSearchParams();
-        params.set("lp", activeRun.fullPath);
-        if (cleanNode) params.set("node", cleanNode);
-        history.replaceState(null, "", `#${params.toString()}`);
-        return;
-      }
-      const parsed = extractLayoutEntry(lp);
-      if (!parsed) return;
-      const wasInWorkspace = landingView.classList.contains("hidden");
-      await loadRun(
-        { id: 1, nodeId: cleanNode, ...parsed, logTimeSec: null },
-        { updateHash: true, successToast: wasInWorkspace ? "Live layout updated" : "" }
-      );
     },
   });
+  const getLiveSnapshot = () => ({
+    status: liveBridge.status,
+    isActive: liveBridge.isActive,
+    isProbing: liveBridge.isProbing,
+    canReconnect: liveBridge.canReconnect,
+  });
+  function requestLiveTakeover(action) {
+    if (session.hasPendingManual || activeScanAbort) {
+      cancelActiveScan();
+      resolveSeq++;
+      clearPendingRun();
+      activeRunPillSeq = 0;
+      if (activeCapPillSeq === 0) loadingPill.classList.add("hidden");
+      if (!landingView.classList.contains("hidden")) {
+        landingProgress.classList.add("hidden");
+        landingProgressFill.style.width = "0%";
+        landingStatus.textContent = "";
+        landingStatus.className = "landing-status";
+      }
+    }
+    session.onLiveRequested();
+    action();
+  }
   renderLiveUi(liveBridge.getState());
 
   const loadManualDirectLp = () => {
-    const raw = pasteLpInput.value;
-    if (parseDirectLpInput(raw)) {
-      manualLoadInitiated = true;
-      if (liveBridge.status !== "idle" || liveBridge.isProbing) {
-        liveBridge.disconnect({ forget: liveBridge.status === "error" });
-      }
-    }
-    loadDirectLp(raw);
+    loadDirectLp(pasteLpInput.value, "", { source: "manual" });
   };
   btnLoadLp.addEventListener("click", loadManualDirectLp);
   pasteLpInput.addEventListener("keydown", (e) => {
@@ -997,13 +1109,11 @@ async function bootstrap() {
   let shareCopyTimer = null;
   btnShareLink.addEventListener("click", async () => {
     if (!activeRun) return;
-    const url = new URL(window.location.href);
-    const params = new URLSearchParams();
-    params.set("lp", activeRun.fullPath);
-    if (activeRun.nodeId) params.set("node", activeRun.nodeId);
-    url.hash = params.toString();
+    const shareHash = encodeShareHash(activeRun.fullPath, activeRun.nodeId);
+    if (!shareHash) return;
+    const url = new URL(window.location.pathname + window.location.search, window.location.origin);
+    url.hash = shareHash;
     const shareText = url.toString();
-    history.replaceState(null, "", `#${params.toString()}`);
 
     const copied = await copyTextToClipboard(shareText);
     if (copied) {
@@ -1017,7 +1127,7 @@ async function bootstrap() {
         btnShareLink.classList.remove("copied");
       }, 1500);
     } else {
-      showToast("Clipboard blocked — copy the link from the address bar");
+      showToast("Clipboard blocked — unable to copy share link");
     }
   });
 
@@ -1094,13 +1204,10 @@ async function bootstrap() {
       workspaceLpInput?.focus({ preventScroll: true });
       return;
     }
-    manualLoadInitiated = true;
-    if (liveBridge.status !== "idle" || liveBridge.isProbing) {
-      liveBridge.disconnect({ forget: liveBridge.status === "error" });
-    }
     if (workspaceLpInput) workspaceLpInput.value = "";
     closeLpPop();
-    loadDirectLp(parsedInput.entry.fullPath, parsedInput.nodeId, true, {
+    loadDirectLp(parsedInput.entry.fullPath, parsedInput.nodeId, {
+      source: "manual",
       successToast: "Loaded .lp layout",
     });
   };
@@ -1174,10 +1281,11 @@ async function bootstrap() {
   });
   btnCloseLive?.addEventListener("click", () => closeLivePop());
 
-  btnLandingLiveRetry?.addEventListener("click", () => liveBridge.retry());
-  btnLiveRetry?.addEventListener("click", () => liveBridge.retry());
+  btnLandingLiveRetry?.addEventListener("click", () => requestLiveTakeover(() => liveBridge.retry()));
+  btnLandingLiveReconnect?.addEventListener("click", () => requestLiveTakeover(() => liveBridge.reconnect()));
+  btnLiveRetry?.addEventListener("click", () => requestLiveTakeover(() => liveBridge.retry()));
   btnLiveDismiss?.addEventListener("click", () => liveBridge.disconnect({ forget: true }));
-  btnLiveReconnect?.addEventListener("click", () => liveBridge.reconnect());
+  btnLiveReconnect?.addEventListener("click", () => requestLiveTakeover(() => liveBridge.reconnect()));
   btnLiveDisconnect?.addEventListener("click", () => {
     liveBridge.disconnect();
     showToast("Disconnected from Live Mode");
@@ -1242,6 +1350,61 @@ async function bootstrap() {
       closeSettingsPop();
     }
   });
+
+  function returnToLanding() {
+    cancelActiveScan();
+    resolveSeq++;
+    clearPendingRun();
+    activeRunPillSeq = 0;
+    activeCapPillSeq = 0;
+    loadingPill.classList.add("hidden");
+
+    const homeEffect = session.onReturnHome({
+      liveState: getLiveSnapshot(),
+      tabMode: getLiveTabMode(),
+    });
+    if (homeEffect.disconnectLive) {
+      liveBridge.disconnect(homeEffect.disconnectLive);
+    } else if (homeEffect.pauseTabMode) {
+      setLiveTabMode("paused");
+    }
+
+    clearTimeout(toastTimer);
+    toastEl.classList.remove("show");
+    clearTimeout(shareCopyTimer);
+    if (btnShareLink && shareLinkLabel) {
+      btnShareLink.classList.remove("copied");
+      shareLinkLabel.textContent = "Share";
+    }
+    resetDragUi();
+
+    closeColorPicker();
+    closeLpPop();
+    closeLivePop();
+    closeSettingsPop();
+    closeHelpPop();
+    closeRoomNamesModal();
+
+    selection = null;
+    activeRun = null;
+    activeSpatial = null;
+    activeSummary = null;
+    lastTooltipKey = null;
+    tooltipEl.classList.add("hidden");
+    renderer.clearLayout();
+    refreshPanels();
+
+    clearTabRun();
+    cleanAddressBar();
+
+    landingProgress.classList.add("hidden");
+    landingProgressFill.style.width = "0%";
+    landingStatus.textContent = "";
+    landingStatus.className = "landing-status";
+    appShell.classList.add("hidden");
+    landingView.classList.remove("hidden");
+  }
+  btnHome?.addEventListener("click", returnToLanding);
 
   // Room Names JSON modal
   function updateRoomNamesModalSummary() {
@@ -1331,12 +1494,9 @@ async function bootstrap() {
     closeLivePop();
     closeSettingsPop();
     closeHelpPop();
-    manualLoadInitiated = true;
-    if (liveBridge.status !== "idle" || liveBridge.isProbing) {
-      liveBridge.disconnect({ forget: liveBridge.status === "error" });
-    }
     const wasInWorkspace = landingView.classList.contains("hidden");
-    loadDirectLp(parsedInput.entry.fullPath, parsedInput.nodeId, true, {
+    loadDirectLp(parsedInput.entry.fullPath, parsedInput.nodeId, {
+      source: "manual",
       successToast: wasInWorkspace ? "Loaded .lp from clipboard" : "",
     });
   });
@@ -1467,76 +1627,79 @@ async function bootstrap() {
     }
   });
 
-  // Parse hash parameters with decodeURIComponent so raw '+' inside .lp base64 codes isn't converted to space
-  function parseHashParams(hashStr) {
-    const out = Object.create(null);
-    const body = hashStr.startsWith("#") ? hashStr.slice(1) : hashStr;
-    if (!body) return out;
-    for (const part of body.split("&")) {
-      if (!part) continue;
-      const eq = part.indexOf("=");
-      const rawKey = eq === -1 ? part : part.slice(0, eq);
-      const rawVal = eq === -1 ? "" : part.slice(eq + 1);
-      try {
-        const key = decodeURIComponent(rawKey);
-        if (key === "lp" || key === "node") {
-          out[key] = decodeURIComponent(rawVal);
-        }
-      } catch {
-        // ignore malformed percent sequences
-      }
-    }
-    return out;
-  }
-
-  // Load shared layouts from URL hash on boot and on same-tab hash changes (#lp=...&node=...)
-  async function loadFromHash({ isBoot = false } = {}) {
+  // Load shared layouts / #live handoffs on same-tab hash changes (#Region/Mission/<code>[.s232])
+  async function loadFromHash() {
     if (window.location.hash.length <= 1) return;
     const liveFromHash = parseLiveFragment(window.location.hash);
     if (liveFromHash) {
       saveLiveSession({ port: liveFromHash.port, token: liveFromHash.token });
       const cleanUrl = liveFromHash.cleanedHash || (window.location.pathname + window.location.search);
       history.replaceState(null, "", cleanUrl);
-      liveBridge.connect({ port: liveFromHash.port, token: liveFromHash.token }, { persist: false });
+      requestLiveTakeover(() => {
+        liveBridge.connect({ port: liveFromHash.port, token: liveFromHash.token }, { persist: false });
+      });
     }
     if (window.location.hash.length <= 1) return;
-    const params = parseHashParams(window.location.hash);
-    const lp = params.lp || "";
-    const node = params.node || "";
-    if (lp && (!activeRun || activeRun.fullPath !== lp || activeRun.nodeId !== node)) {
-      if (!isBoot && !liveFromHash && (liveBridge.status !== "idle" || liveBridge.isProbing)) {
-        liveBridge.disconnect({ forget: liveBridge.status === "error" });
+    const shared = parseShareHash(window.location.hash);
+    cleanAddressBar();
+    if (!shared) return;
+    const lp = shared.entry.fullPath;
+    const node = shared.nodeId;
+    const targetKey = `${lp}|${node}`;
+    const matchesActiveRun = Boolean(activeRun && activeRun.fullPath === lp && activeRun.nodeId === node);
+    const hasDifferentPendingRun = Boolean(pendingRunKey && pendingRunKey !== targetKey);
+    if (liveFromHash) {
+      if (!matchesActiveRun || hasDifferentPendingRun) {
+        await loadDirectLp(lp, node, { source: "live" });
       }
-      await loadDirectLp(lp, node, false);
+      return;
+    }
+    const shareEffect = session.onHashShare({
+      matchesActiveRun,
+      hasDifferentPendingRun,
+      liveState: getLiveSnapshot(),
+      tabMode: getLiveTabMode(),
+    });
+    if (shareEffect.shouldLoad) {
+      await loadDirectLp(lp, node, { source: "manual" });
+    } else if (shareEffect.disconnectLive) {
+      liveBridge.disconnect(shareEffect.disconnectLive);
+      if (shareEffect.livePaused) showToast("Live paused");
+    } else if (shareEffect.pauseTabMode) {
+      setLiveTabMode("paused");
     }
   }
   window.addEventListener("hashchange", () => {
-    loadFromHash({ isBoot: false });
+    loadFromHash();
   });
-  const hasInitialLp = Boolean(parseHashParams(window.location.hash).lp);
-  if (hasInitialLp) {
-    // Do not block Live Mode startup behind #lp navmesh download
-    loadFromHash({ isBoot: true });
+
+  // Single unified boot router
+  const initialShare = parseShareHash(window.location.hash);
+  const savedTabRun = loadTabRun();
+  const bootPlan = resolveBootPlan({
+    bootLive,
+    initialShare,
+    savedTabRun,
+    savedLive: loadLiveSession(),
+    tabMode: getLiveTabMode(),
+  });
+  cleanAddressBar();
+
+  if (bootPlan.pauseTabMode) {
+    setLiveTabMode("paused");
   }
-  if (!manualLoadInitiated) {
-    if (bootLive) {
-      liveBridge.connect({ port: bootLive.port, token: bootLive.token }, { persist: false, silentOnFail: false });
-    } else {
-      const savedLive = loadLiveSession();
-      const tabMode = getLiveTabMode();
-      if (savedLive && !liveBridge.isActive) {
-        if (tabMode === "live" || (!hasInitialLp && tabMode !== "paused")) {
-          // Silently probe background watcher across new tabs / bookmarks / F5 reloads
-          liveBridge.connect(savedLive, { persist: false, silentOnFail: true });
-        } else {
-          // Paused tab or new tab opened from a friend's #lp= share link: keep 1-click Reconnect
-          liveBridge.setAvailableCreds(savedLive);
-        }
-      }
-    }
-  } else {
-    const avail = bootLive || loadLiveSession();
-    if (avail && !liveBridge.isActive) liveBridge.setAvailableCreds(avail);
+  if (bootPlan.initialLayout) {
+    loadDirectLp(bootPlan.initialLayout.lp, bootPlan.initialLayout.node, {
+      source: bootPlan.initialLayout.source,
+    });
+  }
+  if (bootPlan.liveAction.type === "connect") {
+    liveBridge.connect(bootPlan.liveAction.creds, {
+      persist: false,
+      silentOnFail: bootPlan.liveAction.silentOnFail,
+    });
+  } else if (bootPlan.liveAction.type === "available") {
+    liveBridge.setAvailableCreds(bootPlan.liveAction.creds);
   }
 }
 
