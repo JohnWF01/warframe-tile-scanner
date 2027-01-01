@@ -321,6 +321,14 @@ async function bootstrap() {
     }
     const wasLanding = !landingView.classList.contains("hidden");
     if (!wasLanding) return false;
+    if (pasteLpInput) {
+      pasteLpInput.value = "";
+      if (document.activeElement === pasteLpInput) pasteLpInput.blur();
+    }
+    landingProgress.classList.add("hidden");
+    landingProgressFill.style.width = "0%";
+    landingStatus.textContent = "";
+    landingStatus.className = "landing-status";
     landingView.classList.add("hidden");
     appShell.classList.remove("hidden");
     syncTopbarHeight();
@@ -1434,6 +1442,8 @@ async function bootstrap() {
     clearTabRun();
     cleanAddressBar();
 
+    if (pasteLpInput) pasteLpInput.value = "";
+    if (workspaceLpInput) workspaceLpInput.value = "";
     landingProgress.classList.add("hidden");
     landingProgressFill.style.width = "0%";
     landingStatus.textContent = "";
