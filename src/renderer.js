@@ -258,7 +258,7 @@ export class MapCanvasRenderer {
     this.lineLoc = {
       uMVP: gl.getUniformLocation(this.lineProg, "uMVP"),
       uLineMode: gl.getUniformLocation(this.lineProg, "uLineMode"),
-      uCreaseFade: gl.getUniformLocation(this.lineProg, "uCreaseFade"),
+      uLineAlpha: gl.getUniformLocation(this.lineProg, "uLineAlpha"),
       uItemTex: gl.getUniformLocation(this.lineProg, "uItemTex"),
     };
 
@@ -304,8 +304,10 @@ export class MapCanvasRenderer {
     if (b.slabBuf) gl.deleteBuffer(b.slabBuf);
     if (b.lineVao) gl.deleteVertexArray(b.lineVao);
     if (b.lineBuf) gl.deleteBuffer(b.lineBuf);
-    if (b.creaseVao) gl.deleteVertexArray(b.creaseVao);
-    if (b.creaseBuf) gl.deleteBuffer(b.creaseBuf);
+    if (b.detailLineVao) gl.deleteVertexArray(b.detailLineVao);
+    if (b.detailLineBuf) gl.deleteBuffer(b.detailLineBuf);
+    if (b.cornerLineVao) gl.deleteVertexArray(b.cornerLineVao);
+    if (b.cornerLineBuf) gl.deleteBuffer(b.cornerLineBuf);
     if (b.rimVao) gl.deleteVertexArray(b.rimVao);
     if (b.rimBuf) gl.deleteBuffer(b.rimBuf);
   }
@@ -331,7 +333,8 @@ export class MapCanvasRenderer {
     let fbTriVertTotal = 0;
     let slabVertTotal = 0;
     let lineVertTotal = 0;
-    let creaseVertTotal = 0;
+    let detailLineVertTotal = 0;
+    let cornerLineVertTotal = 0;
     let rimVertTotal = 0;
 
     for (let i = 0; i < items.length; i++) {
@@ -342,7 +345,8 @@ export class MapCanvasRenderer {
       else triVertTotal += src.triVertCount;
       slabVertTotal += src.slabVertCount;
       lineVertTotal += (src.lines?.length || 0) / 3;
-      creaseVertTotal += (src.creaseLines?.length || 0) / 3;
+      detailLineVertTotal += (src.detailLines?.length || 0) / 3;
+      cornerLineVertTotal += (src.cornerLines?.length || 0) / 3;
       rimVertTotal += (src.rimLines?.length || 0) / 3;
     }
 
@@ -352,10 +356,11 @@ export class MapCanvasRenderer {
     // Slab vertices: pos(3) + norm(3) + itemId(1) = 7 floats (28 bytes)
     const slabData = new Float32Array(slabVertTotal * 7);
     const lineData = new Float32Array(lineVertTotal * 4);
-    const creaseData = new Float32Array(creaseVertTotal * 4);
+    const detailLineData = new Float32Array(detailLineVertTotal * 4);
+    const cornerLineData = new Float32Array(cornerLineVertTotal * 4);
     const rimData = new Float32Array(rimVertTotal * 4);
 
-    let tp = 0, ftp = 0, sp = 0, lp = 0, cp = 0, rp = 0;
+    let tp = 0, ftp = 0, sp = 0, lp = 0, dlp = 0, clp = 0, rp = 0;
     for (let i = 0; i < items.length; i++) {
       const it = items[i];
       const src = useClean ? it._cleanSrc : it._rawSrc;
@@ -397,11 +402,19 @@ export class MapCanvasRenderer {
         lineData[lp++] = id;
       }
 
-      const cv = src.creaseLines;
-      if (cv) {
-        for (let k = 0; k < cv.length; k += 3) {
-          creaseData[cp++] = cv[k]; creaseData[cp++] = cv[k + 1]; creaseData[cp++] = cv[k + 2];
-          creaseData[cp++] = id;
+      const dlv = src.detailLines;
+      if (dlv) {
+        for (let k = 0; k < dlv.length; k += 3) {
+          detailLineData[dlp++] = dlv[k]; detailLineData[dlp++] = dlv[k + 1]; detailLineData[dlp++] = dlv[k + 2];
+          detailLineData[dlp++] = id;
+        }
+      }
+
+      const clv = src.cornerLines;
+      if (clv) {
+        for (let k = 0; k < clv.length; k += 3) {
+          cornerLineData[clp++] = clv[k]; cornerLineData[clp++] = clv[k + 1]; cornerLineData[clp++] = clv[k + 2];
+          cornerLineData[clp++] = id;
         }
       }
 
@@ -467,7 +480,8 @@ export class MapCanvasRenderer {
     const fbTriG = makeFloorVao(fbTriData);
     const slabG = makeSlabVao(slabData);
     const lineG = makePosIdVao(lineData);
-    const creaseG = makePosIdVao(creaseData);
+    const detailLineG = makePosIdVao(detailLineData);
+    const cornerLineG = makePosIdVao(cornerLineData);
     const rimG = makePosIdVao(rimData);
 
     return {
@@ -483,9 +497,12 @@ export class MapCanvasRenderer {
       lineVao: lineG.vao,
       lineBuf: lineG.buf,
       lineCount: lineVertTotal,
-      creaseVao: creaseG.vao,
-      creaseBuf: creaseG.buf,
-      creaseCount: creaseVertTotal,
+      detailLineVao: detailLineG.vao,
+      detailLineBuf: detailLineG.buf,
+      detailLineCount: detailLineVertTotal,
+      cornerLineVao: cornerLineG.vao,
+      cornerLineBuf: cornerLineG.buf,
+      cornerLineCount: cornerLineVertTotal,
       rimVao: rimG.vao,
       rimBuf: rimG.buf,
       rimCount: rimVertTotal,
@@ -2040,36 +2057,53 @@ export class MapCanvasRenderer {
         gl.disable(gl.POLYGON_OFFSET_FILL);
       }
 
-      // 2. 3-Tier Architectural Ink Linework: Slab Underside Rims + Interior Creases + Primary Outlines/Corners
+      // 2. Zoom-Adaptive Architectural Ink Linework:
+      //    Far overview stays airy and collision-free; close-up reveals full pillar cutouts, slab rims, & vertical corners.
       gl.enable(gl.BLEND);
       if ((batch.rimVao && batch.rimCount > 0) ||
-          (batch.creaseVao && batch.creaseCount > 0) ||
-          (batch.lineVao && batch.lineCount > 0)) {
+          (batch.lineVao && batch.lineCount > 0) ||
+          (batch.detailLineVao && batch.detailLineCount > 0) ||
+          (batch.cornerLineVao && batch.cornerLineCount > 0)) {
         gl.useProgram(this.lineProg);
         gl.uniformMatrix4fv(this.lineLoc.uMVP, false, mvp);
-        // Smoothly taper interior ramp creases when zoomed far out so tiny rooms stay crisp & uncluttered
-        const creaseFade = clamp((zoom - 1.1) / 2.2, 0.25, 1.0);
-        gl.uniform1f(this.lineLoc.uCreaseFade, creaseFade);
         gl.uniform1i(this.lineLoc.uItemTex, 1);
         gl.depthFunc(gl.LEQUAL);
 
-        // 2a. Slab underside rim lines
+        const smooth01 = (t) => t * t * (3 - 2 * t);
+        const closeT = smooth01(clamp((zoom - 1.5) / 1.8, 0, 1));
+        const detailAlpha = smooth01(clamp((zoom - 1.7) / 1.6, 0, 1)) * 0.92;
+        const cornerAlpha = smooth01(clamp((zoom - 2.0) / 1.6, 0, 1)) * 0.90;
+        const rimAlpha = lerp(0.30, 0.86, closeT);
+        const majorAlpha = lerp(0.76, 0.96, closeT);
+
+        // 2a. Major slab underside rim lines (soft at overview zoom so 2px slabs never double-ink)
         if (batch.rimVao && batch.rimCount > 0) {
           gl.uniform1f(this.lineLoc.uLineMode, 2.0);
+          gl.uniform1f(this.lineLoc.uLineAlpha, rimAlpha);
           gl.bindVertexArray(batch.rimVao);
           gl.drawArrays(gl.LINES, 0, batch.rimCount);
         }
 
-        // 2b. Subtle interior dihedral ramp/step crease lines
-        if (batch.creaseVao && batch.creaseCount > 0) {
-          gl.uniform1f(this.lineLoc.uLineMode, 1.0);
-          gl.bindVertexArray(batch.creaseVao);
-          gl.drawArrays(gl.LINES, 0, batch.creaseCount);
+        // 2b. Small interior pillar/prop cutout outlines (fade out completely at far overview zoom)
+        if (detailAlpha > 0.01 && batch.detailLineVao && batch.detailLineCount > 0) {
+          gl.uniform1f(this.lineLoc.uLineMode, 0.0);
+          gl.uniform1f(this.lineLoc.uLineAlpha, detailAlpha);
+          gl.bindVertexArray(batch.detailLineVao);
+          gl.drawArrays(gl.LINES, 0, batch.detailLineCount);
         }
 
-        // 2c. Primary outer contours + sharp vertical slab corner ink lines
+        // 2c. Real vertical slab corner ink lines (fade in cleanly as slabs grow taller on screen)
+        if (cornerAlpha > 0.01 && batch.cornerLineVao && batch.cornerLineCount > 0) {
+          gl.uniform1f(this.lineLoc.uLineMode, 0.0);
+          gl.uniform1f(this.lineLoc.uLineAlpha, cornerAlpha);
+          gl.bindVertexArray(batch.cornerLineVao);
+          gl.drawArrays(gl.LINES, 0, batch.cornerLineCount);
+        }
+
+        // 2d. Primary outer silhouettes & major architectural openings
         if (batch.lineVao && batch.lineCount > 0) {
           gl.uniform1f(this.lineLoc.uLineMode, 0.0);
+          gl.uniform1f(this.lineLoc.uLineAlpha, majorAlpha);
           gl.bindVertexArray(batch.lineVao);
           gl.drawArrays(gl.LINES, 0, batch.lineCount);
         }

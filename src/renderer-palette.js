@@ -30,32 +30,6 @@ export const DEFAULT_CATEGORY_COLORS = {
   DOOR: "#faf6ec",    // Crisp ivory diamond with technical ink outline
 };
 
-// Curated clean warm anime/architectural gouache washes for distinct named landmark rooms
-// (used only when no custom room color or custom DEFAULT category color is set)
-export const ARCH_ROOM_WASHES = [
-  "#8dbdb2", // Fresh celadon-mint (e.g. Park)
-  "#78a6c8", // Crisp sky-cerulean (e.g. Brig)
-  "#d29965", // Warm sunlit terracotta-apricot (e.g. Amphi)
-  "#929ec6", // Clean periwinkle-indigo
-  "#a3b880", // Warm sunlit sage
-];
-
-export const ARCH_ROOM_PRESETS = {
-  IntPark: "#8dbdb2",
-  IntParkB: "#8dbdb2",
-  IntParkC: "#8dbdb2",
-  IntCellBlockA: "#78a6c8",
-  IntAmphitheatre: "#d29965",
-  IntShuttleBay: "#78a6c8",
-  IntSchool: "#d29965",
-  IntHydroponics: "#8dbdb2",
-  IntCargoBay: "#a3b880",
-  IntLivingQuarters: "#929ec6",
-  IntIndoctrinationHall: "#d29965",
-  IntMelicaLab: "#929ec6",
-  IntLunaroCourt: "#78a6c8",
-};
-
 export const CATEGORY_COLORS = {
   S: { stroke: "#62a37a", fill: "rgba(98, 163, 122, 0.28)", badge: "#62a37a" },
   E: { stroke: "#d89044", fill: "rgba(216, 144, 68, 0.28)", badge: "#d89044" },
@@ -124,18 +98,6 @@ export function hexToRgb01(hex) {
 
 export function getRoomColorHex(room, info) {
   if (info?.color) return info.color;
-  // Give named/Exo landmark rooms distinct architectural gouache washes unless user customized DEFAULT
-  if (
-    (!room.cat || room.cat === "DEFAULT") &&
-    CATEGORY_COLORS.DEFAULT.stroke === DEFAULT_CATEGORY_COLORS.DEFAULT &&
-    (info?.callout || (info?.exos !== null && info?.exos !== undefined))
-  ) {
-    if (ARCH_ROOM_PRESETS[room.name]) return ARCH_ROOM_PRESETS[room.name];
-    let h = 0;
-    const s = String(room.name || "");
-    for (let i = 0; i < s.length; i++) h = (h * 31 + s.charCodeAt(i)) | 0;
-    return ARCH_ROOM_WASHES[Math.abs(h) % ARCH_ROOM_WASHES.length];
-  }
   return (CATEGORY_COLORS[room.cat] || CATEGORY_COLORS.DEFAULT).stroke;
 }
 
@@ -144,7 +106,8 @@ export function getRoomColorHex(room, info) {
 export function getRoomIdleTint(room, info) {
   const catTint = CATEGORY_TINT[room?.cat] ?? CATEGORY_TINT.DEFAULT;
   if (info?.color) return Math.max(0.76, catTint);
-  if ((!room?.cat || room.cat === "DEFAULT") && !info?.callout && (info?.exos === null || info?.exos === undefined)) {
+  const isDefaultCat = !room?.cat || room.cat === "DEFAULT" || !CATEGORY_COLORS[room.cat];
+  if (isDefaultCat && !info?.callout && (info?.exos === null || info?.exos === undefined)) {
     return 0.22;
   }
   return catTint;

@@ -19,8 +19,9 @@ export const Z_HALF = 2500;
 export const SLAB_DEPTH = 1.45;
 
 const FLAT_NORMAL_Y_THRESHOLD = 0.985;   // ~10 deg from horizontal: protect flat floors from normal bleed
-const CREASE_DOT_THRESHOLD = 0.94;       // ~20 deg bend between adjacent triangles -> subtle interior crease
-const CORNER_DOT_THRESHOLD = 0.78;       // ~38.7 deg turn between adjacent boundary walls -> vertical corner ink
+const CORNER_DOT_THRESHOLD = 0.57;       // ~55 deg turn between adjacent boundary walls -> vertical corner ink
+const CORNER_MIN_EDGE_LEN = 0.35;        // Ignore tiny navmesh teeth (<0.35m) when placing vertical corner ink
+const DETAIL_HOLE_AREA_M2 = 14.0;        // Small interior pillar/prop cutouts fade out at far overview zoom
 const NO_EDGE_DIST = 99.0;
 
 export function clamp(v, lo, hi) {
@@ -366,125 +367,183 @@ function smoothMeshNormals(triVerts, triIdx, nv) {
 /**
  * Single topological pass over kept triangles that produces 100% geometrically locked:
  * 1. `slabVerts`: extruded cutaway side walls along open boundary edges (`count === 1`)
- * 2. `lines`: primary architectural ink lines (exact top boundary contours + sharp vertical slab corners)
- * 3. `rimLines`: dark underside rim along slab bottoms
- * 4. `creaseLines`: subtle interior dihedral creases where ramps/steps bend (`count === 2`, dot < 0.94)
- * 5. `triEdgeDist`: exact perpendicular world-meter distance to open boundary edges per triangle vertex
+ * 2. `lines`: major architectural top contours (main room perimeter & large openings — crisp at all zooms)
+ * 3. `detailLines`: small interior prop/pillar cutout outlines & rims (< 14 m², fade in smoothly on zoom-in)
+ * 4. `cornerLines`: real >= 55 deg vertical slab corners (fade in smoothly on zoom-in, zero far-view collisions)
+ * 5. `rimLines`: major slab underside rims
+ * 6. `triEdgeDist`: exact perpendicular world-meter distance to open boundary edges per triangle vertex
  */
-function buildTopologicalArchitecture(triVerts, triIndices, wx, wy, wz, depth = SLAB_DEPTH, triCentroidsXZ = null) {
+function buildTopologicalArchitecture(triIndices, wx, wy, wz, depth = SLAB_DEPTH, triCentroidsXZ = null) {
   const nIdx = triIndices.length;
   if (nIdx < 3) {
     return {
       slabVerts: new Float32Array(0),
       lines: new Float32Array(0),
+      detailLines: new Float32Array(0),
+      cornerLines: new Float32Array(0),
       rimLines: new Float32Array(0),
-      creaseLines: new Float32Array(0),
       triEdgeDist: new Float32Array(0),
     };
   }
 
   const edgeMap = new Map();
   const edgeKey = (u, v) => (u < v ? u * 1048576 + v : v * 1048576 + u);
-  const addEdge = (u, v, ox, oz, triIdxNum) => {
+  const addEdge = (u, v, ox, oz) => {
     const key = edgeKey(u, v);
     const cur = edgeMap.get(key);
     if (!cur) {
-      edgeMap.set(key, { u, v, ox, oz, count: 1, t0: triIdxNum, t1: -1 });
+      edgeMap.set(key, { u, v, ox, oz, count: 1 });
     } else {
       cur.count++;
-      if (cur.count === 2) cur.t1 = triIdxNum;
     }
   };
 
-  for (let i = 0, ti = 0, tNum = 0; i + 2 < nIdx; i += 3, ti += 2, tNum++) {
+  for (let i = 0, ti = 0; i + 2 < nIdx; i += 3, ti += 2) {
     const a = triIndices[i], b = triIndices[i + 1], c = triIndices[i + 2];
     const area2 = Math.abs(
       (wx[b] - wx[a]) * (wz[c] - wz[a]) - (wz[b] - wz[a]) * (wx[c] - wx[a])
     );
     if (area2 > 1e-4 || !triCentroidsXZ) {
-      addEdge(a, b, wx[c], wz[c], tNum);
-      addEdge(b, c, wx[a], wz[a], tNum);
-      addEdge(c, a, wx[b], wz[b], tNum);
+      addEdge(a, b, wx[c], wz[c]);
+      addEdge(b, c, wx[a], wz[a]);
+      addEdge(c, a, wx[b], wz[b]);
     } else {
       const cx = triCentroidsXZ[ti];
       const cz = triCentroidsXZ[ti + 1];
-      addEdge(a, b, cx, cz, tNum);
-      addEdge(b, c, cx, cz, tNum);
-      addEdge(c, a, cx, cz, tNum);
+      addEdge(a, b, cx, cz);
+      addEdge(b, c, cx, cz);
+      addEdge(c, a, cx, cz);
     }
   }
 
-  let openCount = 0;
-  let creaseCount = 0;
+  // Collect all valid open boundary edges and chain them into loops to classify small interior prop holes
+  const openEdges = [];
+  const vertAdj = new Map();
   for (const e of edgeMap.values()) {
-    if (e.count === 1) {
-      openCount++;
-    } else if (e.count === 2 && e.t1 >= 0) {
-      const o0 = e.t0 * 18 + 3;
-      const o1 = e.t1 * 18 + 3;
-      const dot =
-        triVerts[o0] * triVerts[o1] +
-        triVerts[o0 + 1] * triVerts[o1 + 1] +
-        triVerts[o0 + 2] * triVerts[o1 + 2];
-      if (dot < CREASE_DOT_THRESHOLD) {
-        const dx = wx[e.v] - wx[e.u];
-        const dy = wy[e.v] - wy[e.u];
-        const dz = wz[e.v] - wz[e.u];
-        if (dx * dx + dy * dy + dz * dz >= 0.0625) { // >= 0.25m edge length
-          e.isCrease = true;
-          creaseCount++;
+    if (e.count !== 1) continue;
+    const len = Math.hypot(wx[e.v] - wx[e.u], wz[e.v] - wz[e.u]);
+    if (len < 0.04) continue;
+    const idx = openEdges.length;
+    openEdges.push({ e, len, isDetail: false });
+    let au = vertAdj.get(e.u);
+    if (!au) { au = []; vertAdj.set(e.u, au); }
+    au.push(idx);
+    let av = vertAdj.get(e.v);
+    if (!av) { av = []; vertAdj.set(e.v, av); }
+    av.push(idx);
+  }
+
+  // Trace closed boundary loops and compute XZ areas so tiny (< 14 m²) interior pillar/crate cutouts
+  // can fade out smoothly at far overview zoom without ever hiding a small room's outer silhouette.
+  const visited = new Uint8Array(openEdges.length);
+  const loops = [];
+  let maxLoopArea = 0;
+
+  for (let startIdx = 0; startIdx < openEdges.length; startIdx++) {
+    if (visited[startIdx]) continue;
+    visited[startIdx] = 1;
+    const first = openEdges[startIdx].e;
+    const edgeIndices = [startIdx];
+    const verts = [first.u, first.v];
+    let curV = first.v;
+    const startV = first.u;
+    let closed = false;
+
+    while (true) {
+      if (curV === startV) {
+        closed = true;
+        break;
+      }
+      const adj = vertAdj.get(curV);
+      if (!adj) break;
+      let nextIdx = -1;
+      for (let k = 0; k < adj.length; k++) {
+        if (!visited[adj[k]]) {
+          nextIdx = adj[k];
+          break;
         }
+      }
+      if (nextIdx === -1) break;
+      visited[nextIdx] = 1;
+      edgeIndices.push(nextIdx);
+      const ne = openEdges[nextIdx].e;
+      curV = (ne.u === curV) ? ne.v : ne.u;
+      verts.push(curV);
+    }
+
+    let areaXZ = Infinity;
+    if (closed && verts.length >= 4) {
+      let a2 = 0;
+      const n = verts.length - 1;
+      for (let k = 0; k < n; k++) {
+        const va = verts[k], vb = verts[k + 1];
+        a2 += wx[va] * wz[vb] - wx[vb] * wz[va];
+      }
+      areaXZ = Math.abs(a2) * 0.5;
+      if (areaXZ > maxLoopArea) maxLoopArea = areaXZ;
+    }
+    loops.push({ edgeIndices, closed, areaXZ });
+  }
+
+  const detailThresh = Math.min(DETAIL_HOLE_AREA_M2, maxLoopArea * 0.45);
+  for (let i = 0; i < loops.length; i++) {
+    const lp = loops[i];
+    if (lp.closed && lp.areaXZ < detailThresh) {
+      for (let k = 0; k < lp.edgeIndices.length; k++) {
+        openEdges[lp.edgeIndices[k]].isDetail = true;
       }
     }
   }
 
-  const slabOut = new Float32Array(openCount * 36);
-  const rimOut = new Float32Array(openCount * 6);
-  const topLineList = [];
-  const creaseOut = new Float32Array(creaseCount * 6);
+  const slabOut = new Float32Array(openEdges.length * 36);
+  const majorLineList = [];
+  const detailLineList = [];
+  const cornerLineList = [];
+  const rimLineList = [];
   const vertNormals = new Map(); // vertexIdx -> flat array [nx0, nz0, nx1, nz1, ...]
 
   let sPtr = 0;
-  let rPtr = 0;
-  let cPtr = 0;
 
-  for (const e of edgeMap.values()) {
-    if (e.count === 1) {
-      const x0 = wx[e.u], y0 = wy[e.u], z0 = wz[e.u];
-      const x1 = wx[e.v], y1 = wy[e.v], z1 = wz[e.v];
-      const ex = x1 - x0;
-      const ez = z1 - z0;
-      const len = Math.hypot(ex, ez);
-      if (len < 0.04) continue;
+  for (let i = 0; i < openEdges.length; i++) {
+    const { e, len, isDetail } = openEdges[i];
+    const x0 = wx[e.u], y0 = wy[e.u], z0 = wz[e.u];
+    const x1 = wx[e.v], y1 = wy[e.v], z1 = wz[e.v];
+    const ex = x1 - x0;
+    const ez = z1 - z0;
 
-      let nx = ez / len;
-      let nz = -ex / len;
-      const ix = e.ox - (x0 + x1) * 0.5;
-      const iz = e.oz - (z0 + z1) * 0.5;
-      if (nx * ix + nz * iz > 0) {
-        nx = -nx;
-        nz = -nz;
-      }
+    let nx = ez / len;
+    let nz = -ex / len;
+    const ix = e.ox - (x0 + x1) * 0.5;
+    const iz = e.oz - (z0 + z1) * 0.5;
+    if (nx * ix + nz * iz > 0) {
+      nx = -nx;
+      nz = -nz;
+    }
 
-      const y0b = y0 - depth;
-      const y1b = y1 - depth;
+    const y0b = y0 - depth;
+    const y1b = y1 - depth;
 
-      // Tri 1 & 2: extruded vertical cutaway slab wall (normal.y encodes bottomFrac 0..1)
-      slabOut[sPtr++] = x0; slabOut[sPtr++] = y0;  slabOut[sPtr++] = z0; slabOut[sPtr++] = nx; slabOut[sPtr++] = 0; slabOut[sPtr++] = nz;
-      slabOut[sPtr++] = x1; slabOut[sPtr++] = y1;  slabOut[sPtr++] = z1; slabOut[sPtr++] = nx; slabOut[sPtr++] = 0; slabOut[sPtr++] = nz;
-      slabOut[sPtr++] = x1; slabOut[sPtr++] = y1b; slabOut[sPtr++] = z1; slabOut[sPtr++] = nx; slabOut[sPtr++] = 1; slabOut[sPtr++] = nz;
+    // Tri 1 & 2: extruded vertical cutaway slab wall (normal.y encodes bottomFrac 0..1)
+    slabOut[sPtr++] = x0; slabOut[sPtr++] = y0;  slabOut[sPtr++] = z0; slabOut[sPtr++] = nx; slabOut[sPtr++] = 0; slabOut[sPtr++] = nz;
+    slabOut[sPtr++] = x1; slabOut[sPtr++] = y1;  slabOut[sPtr++] = z1; slabOut[sPtr++] = nx; slabOut[sPtr++] = 0; slabOut[sPtr++] = nz;
+    slabOut[sPtr++] = x1; slabOut[sPtr++] = y1b; slabOut[sPtr++] = z1; slabOut[sPtr++] = nx; slabOut[sPtr++] = 1; slabOut[sPtr++] = nz;
 
-      slabOut[sPtr++] = x0; slabOut[sPtr++] = y0;  slabOut[sPtr++] = z0; slabOut[sPtr++] = nx; slabOut[sPtr++] = 0; slabOut[sPtr++] = nz;
-      slabOut[sPtr++] = x1; slabOut[sPtr++] = y1b; slabOut[sPtr++] = z1; slabOut[sPtr++] = nx; slabOut[sPtr++] = 1; slabOut[sPtr++] = nz;
-      slabOut[sPtr++] = x0; slabOut[sPtr++] = y0b; slabOut[sPtr++] = z0; slabOut[sPtr++] = nx; slabOut[sPtr++] = 1; slabOut[sPtr++] = nz;
+    slabOut[sPtr++] = x0; slabOut[sPtr++] = y0;  slabOut[sPtr++] = z0; slabOut[sPtr++] = nx; slabOut[sPtr++] = 0; slabOut[sPtr++] = nz;
+    slabOut[sPtr++] = x1; slabOut[sPtr++] = y1b; slabOut[sPtr++] = z1; slabOut[sPtr++] = nx; slabOut[sPtr++] = 1; slabOut[sPtr++] = nz;
+    slabOut[sPtr++] = x0; slabOut[sPtr++] = y0b; slabOut[sPtr++] = z0; slabOut[sPtr++] = nx; slabOut[sPtr++] = 1; slabOut[sPtr++] = nz;
 
-      // Exact top ink border locked 1:1 to slab top edge
-      topLineList.push(x0, y0, z0, x1, y1, z1);
+    if (isDetail) {
+      // Small interior prop/pillar hole: top & underside lines fade in smoothly on zoom-in
+      detailLineList.push(x0, y0, z0, x1, y1, z1);
+      detailLineList.push(x0, y0b, z0, x1, y1b, z1);
+    } else {
+      // Major silhouette/opening: crisp at all zoom levels
+      majorLineList.push(x0, y0, z0, x1, y1, z1);
+      rimLineList.push(x0, y0b, z0, x1, y1b, z1);
+    }
 
-      // Exact underside rim locked 1:1 to slab bottom edge
-      rimOut[rPtr++] = x0; rimOut[rPtr++] = y0b; rimOut[rPtr++] = z0;
-      rimOut[rPtr++] = x1; rimOut[rPtr++] = y1b; rimOut[rPtr++] = z1;
-
+    // Only track real architectural wall segments (>= 0.35m) for vertical corner ink lines
+    if (len >= CORNER_MIN_EDGE_LEN) {
       let nu = vertNormals.get(e.u);
       if (!nu) { nu = []; vertNormals.set(e.u, nu); }
       nu.push(nx, nz);
@@ -492,13 +551,10 @@ function buildTopologicalArchitecture(triVerts, triIndices, wx, wy, wz, depth = 
       let nvList = vertNormals.get(e.v);
       if (!nvList) { nvList = []; vertNormals.set(e.v, nvList); }
       nvList.push(nx, nz);
-    } else if (e.isCrease) {
-      creaseOut[cPtr++] = wx[e.u]; creaseOut[cPtr++] = wy[e.u]; creaseOut[cPtr++] = wz[e.u];
-      creaseOut[cPtr++] = wx[e.v]; creaseOut[cPtr++] = wy[e.v]; creaseOut[cPtr++] = wz[e.v];
     }
   }
 
-  // Emit crisp vertical architectural ink lines at sharp slab corners
+  // Emit crisp vertical architectural ink lines only at real sharp slab corners (> ~55 deg)
   for (const [vIdx, nList] of vertNormals.entries()) {
     const count = nList.length >> 1;
     if (count < 2) continue;
@@ -509,7 +565,7 @@ function buildTopologicalArchitecture(triVerts, triIndices, wx, wy, wz, depth = 
     }
     if (isCorner) {
       const vx = wx[vIdx], vy = wy[vIdx], vz = wz[vIdx];
-      topLineList.push(vx, vy, vz, vx, vy - depth, vz);
+      cornerLineList.push(vx, vy, vz, vx, vy - depth, vz);
     }
   }
 
@@ -559,9 +615,10 @@ function buildTopologicalArchitecture(triVerts, triIndices, wx, wy, wz, depth = 
 
   return {
     slabVerts: sPtr === slabOut.length ? slabOut : slabOut.subarray(0, sPtr),
-    lines: new Float32Array(topLineList),
-    rimLines: rPtr === rimOut.length ? rimOut : rimOut.subarray(0, rPtr),
-    creaseLines: cPtr === creaseOut.length ? creaseOut : creaseOut.subarray(0, cPtr),
+    lines: new Float32Array(majorLineList),
+    detailLines: new Float32Array(detailLineList),
+    cornerLines: new Float32Array(cornerLineList),
+    rimLines: new Float32Array(rimLineList),
     triEdgeDist,
   };
 }
@@ -836,8 +893,8 @@ export function buildWorldMesh(nav, xform3d, mode = "both") {
       cleanTriCount = hasCleanDiff ? cleanPickList.length / 9 : triCount;
     }
 
-    // Extract topology & interior creases from raw face normals BEFORE slope normal smoothing
-    cleanArch = buildTopologicalArchitecture(cleanTriVerts, cleanTriIdx, wx, wy, wz, SLAB_DEPTH, cleanTriCentroidsXZ);
+    // Extract topology from kept triangles before slope normal smoothing
+    cleanArch = buildTopologicalArchitecture(cleanTriIdx, wx, wy, wz, SLAB_DEPTH, cleanTriCentroidsXZ);
     smoothMeshNormals(cleanTriVerts, cleanTriIdx, nv);
 
     cleanRes = {
@@ -848,7 +905,8 @@ export function buildWorldMesh(nav, xform3d, mode = "both") {
       slabVertCount: cleanArch.slabVerts.length / 6,
       rimLines: cleanArch.rimLines,
       lines: cleanArch.lines,
-      creaseLines: cleanArch.creaseLines,
+      detailLines: cleanArch.detailLines,
+      cornerLines: cleanArch.cornerLines,
     };
   }
 
@@ -857,7 +915,7 @@ export function buildWorldMesh(nav, xform3d, mode = "both") {
     if (wantClean && !hasCleanDiff && cleanArch) {
       rawArch = cleanArch;
     } else {
-      rawArch = buildTopologicalArchitecture(rawTriVerts, rawTriIdx, wx, wy, wz, SLAB_DEPTH, rawTriCentroidsXZ);
+      rawArch = buildTopologicalArchitecture(rawTriIdx, wx, wy, wz, SLAB_DEPTH, rawTriCentroidsXZ);
       smoothMeshNormals(rawTriVerts, rawTriIdx, nv);
     }
     rawRes = {
@@ -868,7 +926,8 @@ export function buildWorldMesh(nav, xform3d, mode = "both") {
       slabVertCount: rawArch.slabVerts.length / 6,
       rimLines: rawArch.rimLines,
       lines: rawArch.lines,
-      creaseLines: rawArch.creaseLines,
+      detailLines: rawArch.detailLines,
+      cornerLines: rawArch.cornerLines,
     };
   }
 
@@ -931,7 +990,8 @@ export function buildFallbackQuadMesh(rectXZ, y) {
     slabVertCount: 0,
     rimLines: new Float32Array(0),
     lines,
-    creaseLines: new Float32Array(0),
+    detailLines: new Float32Array(0),
+    cornerLines: new Float32Array(0),
   };
   return {
     clean: shared,

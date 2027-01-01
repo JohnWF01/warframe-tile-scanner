@@ -209,8 +209,8 @@ precision highp float;
 layout(location = 0) in vec3 aPos;
 layout(location = 1) in float aItemId;
 uniform mat4 uMVP;
-uniform float uLineMode;   // 0 = primary outer/corner ink, 1 = subtle interior ramp creases, 2 = slab underside rims
-uniform float uCreaseFade; // Zoom-responsive opacity multiplier for interior crease lines
+uniform float uLineMode;  // 0 = primary/detail/corner ink, 2 = slab underside rims
+uniform float uLineAlpha; // Zoom-adaptive ink weight to prevent far-view ink collisions
 uniform sampler2D uItemTex;
 out vec4 vColor;
 void main() {
@@ -223,17 +223,13 @@ void main() {
   }
   if (uLineMode > 1.5) {
     // Crisp dark slab underside rim for ground separation
-    vColor = vec4(0.145, 0.120, 0.100, 0.88);
-  } else if (uLineMode > 0.5) {
-    // Refined secondary drafting pen for interior ramp/step creases
-    float hi = row2.r;
-    vec3 inkRgb = hi > 0.7 ? vec3(0.06, 0.45, 0.42) : vec3(0.16, 0.135, 0.115);
-    vColor = vec4(inkRgb, 0.36 * uCreaseFade);
+    vColor = vec4(0.145, 0.120, 0.100, uLineAlpha);
   } else {
-    // Primary archival technical ink outline (top contours + vertical slab corners)
+    // Primary archival technical ink outline (shifts to vivid teal-ink when selected)
     float hi = row2.r;
     vec3 inkRgb = hi > 0.7 ? vec3(0.06, 0.45, 0.42) : vec3(0.135, 0.112, 0.094);
-    vColor = vec4(inkRgb, 0.96);
+    float a = hi > 0.7 ? max(uLineAlpha, 0.94) : uLineAlpha;
+    vColor = vec4(inkRgb, a);
   }
   gl_Position = uMVP * vec4(aPos, 1.0);
 }

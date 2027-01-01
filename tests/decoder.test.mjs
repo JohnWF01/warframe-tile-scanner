@@ -1505,10 +1505,11 @@ test("buildWorldMesh locks outlines to slabs, protects flat floor normals, and e
     assert.equal(c.triVerts[off + 2], 0, `Flat floor vertex ${i} nz should be 0`);
   }
 
-  // 2. Ramp-to-floor hinge (edge 3-2) must emit an interior dihedral crease line
-  assert.ok(c.creaseLines.length >= 6, "Expected ramp-to-floor dihedral crease line");
+  // 2. Open floors must emit zero interior wireframe diagonal crease lines
+  assert.equal(c.creaseLines, undefined, "Interior wireframe creaseLines should not be emitted");
 
-  // 3. Top borders in c.lines must match slab top edges 1:1 (including the 0.2m notch) + emit vertical slab corners
+  // 3. Top borders in c.lines must match slab top edges 1:1 (including the 0.2m notch),
+  //    and vertical slab corners should appear only on real >= 55 deg corners (>= 0.35m edges), not micro-notches
   const quant = (x, y, z) => `${Math.round(x * 100)},${Math.round(y * 100)},${Math.round(z * 100)}`;
   const segKey = (x0, y0, z0, x1, y1, z1) => {
     const a = quant(x0, y0, z0);
@@ -1524,20 +1525,22 @@ test("buildWorldMesh locks outlines to slabs, protects flat floor normals, and e
     ));
   }
   let topLineMatches = 0;
-  let verticalCorners = 0;
   for (let i = 0; i < c.lines.length; i += 6) {
     const x0 = c.lines[i], y0 = c.lines[i + 1], z0 = c.lines[i + 2];
     const x1 = c.lines[i + 3], y1 = c.lines[i + 4], z1 = c.lines[i + 5];
-    const isVert = Math.hypot(x1 - x0, z1 - z0) < 1e-4 && Math.abs(y1 - y0) > 1.0;
-    if (isVert) {
-      verticalCorners++;
-    } else {
-      assert.ok(slabTopEdges.has(segKey(x0, y0, z0, x1, y1, z1)), "Top outline segment must match an exact slab top edge");
-      topLineMatches++;
-    }
+    assert.ok(slabTopEdges.has(segKey(x0, y0, z0, x1, y1, z1)), "Top outline segment must match an exact slab top edge");
+    topLineMatches++;
   }
   assert.equal(topLineMatches, slabTopEdges.size, "Every slab top edge must have a matching top ink outline");
-  assert.ok(verticalCorners >= 4, `Expected >= 4 vertical slab corner ink lines on rectangular perimeter, got ${verticalCorners}`);
+  // The 0.2m notch on SW skips corner-tagging; the other 3 major 90-deg corners emit vertical corner ink lines in cornerLines
+  let verticalCorners = 0;
+  for (let i = 0; i < c.cornerLines.length; i += 6) {
+    const x0 = c.cornerLines[i], y0 = c.cornerLines[i + 1], z0 = c.cornerLines[i + 2];
+    const x1 = c.cornerLines[i + 3], y1 = c.cornerLines[i + 4], z1 = c.cornerLines[i + 5];
+    assert.ok(Math.hypot(x1 - x0, z1 - z0) < 1e-4 && Math.abs(y1 - y0) > 1.0, "cornerLines must be vertical slab corners");
+    verticalCorners++;
+  }
+  assert.equal(verticalCorners, 3, `Expected 3 real >= 0.35m rectangular vertical corners (excluding 0.2m notch), got ${verticalCorners}`);
 
   // 4. Exact per-triangle boundary distances must be finite, non-negative, and never all-zero on opposite vertices
   for (let i = 0; i < c.triEdgeDist.length; i++) {
