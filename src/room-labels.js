@@ -363,7 +363,7 @@ export class RoomLabelStore {
     return JSON.stringify({ schemaVersion: 1, tilesets: this.overrides }, null, 2);
   }
 
-  importJson(rawText, merge = true) {
+  importJson(rawText, merge = true, opts = null) {
     const cleanText = typeof rawText === "string" && rawText.charCodeAt(0) === 0xFEFF
       ? rawText.slice(1)
       : rawText;
@@ -399,6 +399,10 @@ export class RoomLabelStore {
         }
       }
       if (Object.keys(next[normLp]).length === 0) delete next[normLp];
+    }
+
+    if (opts?.rejectEmpty && imported === 0) {
+      throw new Error("No valid custom rooms found in JSON");
     }
 
     this.overrides = next;

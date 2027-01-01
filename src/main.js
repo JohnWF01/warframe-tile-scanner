@@ -211,9 +211,11 @@ async function bootstrap() {
   const btnLabels = document.getElementById("btnLabels");
   const labelModeBadge = document.getElementById("labelModeBadge");
 
-  // Room Names modal elements
+  // Import / Export modal elements
   const roomNamesModal = document.getElementById("roomNamesModal");
   const roomNamesSummaryEl = document.getElementById("roomNamesSummary");
+  const roomNamesErrorEl = document.getElementById("roomNamesError");
+  const roomNamesFooterEl = document.getElementById("roomNamesFooter");
   const btnCloseRoomNames = document.getElementById("btnCloseRoomNames");
   const btnExportRoomNames = document.getElementById("btnExportRoomNames");
   const btnImportRoomNames = document.getElementById("btnImportRoomNames");
@@ -1238,6 +1240,7 @@ async function bootstrap() {
     closeLivePop();
     closeSettingsPop();
     closeHelpPop();
+    closeRoomNamesModal();
     if (!lpPop) return;
     resetLpPopError();
     lpPop.classList.remove("hidden");
@@ -1299,6 +1302,7 @@ async function bootstrap() {
     closeLpPop();
     closeSettingsPop();
     closeHelpPop();
+    closeRoomNamesModal();
     if (!livePop) return;
     livePop.classList.toggle("live-pop-centered", centered);
     livePop.classList.remove("hidden");
@@ -1354,6 +1358,7 @@ async function bootstrap() {
     closeLpPop();
     closeHelpPop();
     closeLivePop();
+    closeRoomNamesModal();
     if (willOpen) {
       settingsPop.classList.remove("hidden");
       btnSettings.classList.add("active");
@@ -1369,6 +1374,7 @@ async function bootstrap() {
     closeLpPop();
     closeSettingsPop();
     closeLivePop();
+    closeRoomNamesModal();
     if (willOpen) {
       helpPop.classList.remove("hidden");
       btnHelp.classList.add("active");
@@ -1405,6 +1411,12 @@ async function bootstrap() {
         && !btnSettings.contains(e.target)
         && !e.target.closest?.(".color-picker-pop")) {
       closeSettingsPop();
+    }
+    if (!roomNamesModal.classList.contains("hidden")
+        && !roomNamesModal.contains(e.target)
+        && !path.includes(roomNamesModal)
+        && !btnRoomNames.contains(e.target)) {
+      closeRoomNamesModal();
     }
   });
 
@@ -1465,33 +1477,64 @@ async function bootstrap() {
   }
   btnHome?.addEventListener("click", returnToLanding);
 
-  // Room Names JSON modal
+  // Import / Export JSON modal
+  let resetConfirmArmed = false;
+  let resetConfirmTimer = 0;
+
+  function setRoomNamesError(msg) {
+    if (!roomNamesErrorEl) return;
+    roomNamesErrorEl.textContent = msg || "";
+    roomNamesErrorEl.classList.toggle("hidden", !msg);
+  }
+  function disarmResetConfirm() {
+    resetConfirmArmed = false;
+    if (resetConfirmTimer) {
+      clearTimeout(resetConfirmTimer);
+      resetConfirmTimer = 0;
+    }
+    if (btnResetAllRoomNames) {
+      btnResetAllRoomNames.textContent = "Reset";
+      btnResetAllRoomNames.classList.remove("confirming");
+    }
+  }
   function updateRoomNamesModalSummary() {
     const cnt = roomLabels.overrideCount();
     roomNamesSummaryEl.textContent = String(cnt);
+    btnExportRoomNames.disabled = cnt === 0;
+    roomNamesFooterEl?.classList.toggle("hidden", cnt === 0);
+    if (cnt === 0) disarmResetConfirm();
   }
   function openRoomNamesModal() {
     closeLpPop();
     closeSettingsPop();
     closeHelpPop();
     closeLivePop();
+    setRoomNamesError("");
+    disarmResetConfirm();
     updateRoomNamesModalSummary();
     roomNamesModal.classList.remove("hidden");
-    if ("inert" in appShell) appShell.inert = true;
-    btnCloseRoomNames?.focus({ preventScroll: true });
+    btnRoomNames.classList.add("active");
   }
   function closeRoomNamesModal() {
     if (roomNamesModal.classList.contains("hidden")) return;
+    setRoomNamesError("");
+    disarmResetConfirm();
     roomNamesModal.classList.add("hidden");
-    if ("inert" in appShell) appShell.inert = false;
-    btnRoomNames?.focus({ preventScroll: true });
+    btnRoomNames.classList.remove("active");
   }
-  btnRoomNames.addEventListener("click", openRoomNamesModal);
-  btnCloseRoomNames.addEventListener("click", closeRoomNamesModal);
-  roomNamesModal.addEventListener("click", (e) => {
-    if (e.target === roomNamesModal) closeRoomNamesModal();
+  btnRoomNames.addEventListener("click", (e) => {
+    e.stopPropagation();
+    if (roomNamesModal.classList.contains("hidden")) {
+      openRoomNamesModal();
+    } else {
+      closeRoomNamesModal();
+    }
   });
+  btnCloseRoomNames.addEventListener("click", () => closeRoomNamesModal());
   btnExportRoomNames.addEventListener("click", () => {
+    if (roomLabels.overrideCount() === 0) return;
+    setRoomNamesError("");
+    disarmResetConfirm();
     const blob = new Blob([roomLabels.exportJson()], { type: "application/json" });
     const url = URL.createObjectURL(blob);
     const a = document.createElement("a");
@@ -1505,23 +1548,36 @@ async function bootstrap() {
     }, 1000);
     showToast("Exported room-names.json");
   });
-  btnImportRoomNames.addEventListener("click", () => importRoomNamesInput.click());
+  btnImportRoomNames.addEventListener("click", () => {
+    setRoomNamesError("");
+    disarmResetConfirm();
+    importRoomNamesInput.click();
+  });
   importRoomNamesInput.addEventListener("change", async () => {
     const f = importRoomNamesInput.files?.[0];
     importRoomNamesInput.value = "";
     if (!f) return;
     try {
       const text = await f.text();
-      const count = roomLabels.importJson(text, true);
-      showToast(`Imported ${count} room override${count === 1 ? "" : "s"}`);
+      const count = roomLabels.importJson(text, false, { rejectEmpty: true });
+      setRoomNamesError("");
+      showToast(`Imported ${count} custom room${count === 1 ? "" : "s"}`);
     } catch (err) {
-      showToast(`Import failed: ${err.message || err}`);
+      setRoomNamesError(err.message || "Invalid JSON file");
     }
   });
   btnResetAllRoomNames.addEventListener("click", () => {
-    if (!confirm("Reset all custom room names and colors back to defaults?")) return;
+    if (!resetConfirmArmed) {
+      resetConfirmArmed = true;
+      btnResetAllRoomNames.textContent = "Confirm?";
+      btnResetAllRoomNames.classList.add("confirming");
+      resetConfirmTimer = setTimeout(disarmResetConfirm, 4000);
+      return;
+    }
+    disarmResetConfirm();
+    setRoomNamesError("");
     roomLabels.resetAll();
-    showToast("Reset to default room callouts");
+    showToast("Reset custom rooms to defaults");
   });
 
   // Continuous CAD keyboard navigation & crisp one-shot shortcuts
@@ -1542,7 +1598,6 @@ async function bootstrap() {
 
   // Global Ctrl+V paste to load a .lp string or share URL directly from clipboard
   window.addEventListener("paste", (e) => {
-    if (!roomNamesModal.classList.contains("hidden")) return;
     if (isTypingTarget(e.target) || isTypingTarget(document.activeElement)) return;
     const text = e.clipboardData?.getData("text/plain") || "";
     const parsedInput = parseDirectLpInput(text);
@@ -1553,6 +1608,7 @@ async function bootstrap() {
     closeLivePop();
     closeSettingsPop();
     closeHelpPop();
+    closeRoomNamesModal();
     const wasInWorkspace = landingView.classList.contains("hidden");
     loadDirectLp(parsedInput.entry.fullPath, parsedInput.nodeId, {
       source: "manual",
@@ -1590,8 +1646,6 @@ async function bootstrap() {
       return;
     }
 
-    // Never fire map shortcuts while the Room Names modal is open
-    if (!roomNamesModal.classList.contains("hidden")) return;
     if (isTypingTarget(e.target)) return;
 
     renderer.setModifiers(e.shiftKey, e.altKey);

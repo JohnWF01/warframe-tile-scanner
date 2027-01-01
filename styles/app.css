@@ -524,7 +524,7 @@ button.active {
 .live-pop,
 .settings-pop,
 .help-pop,
-.modal-backdrop,
+.room-names-pop,
 .tooltip,
 .toast,
 .drop-overlay,
@@ -539,7 +539,7 @@ button.active {
 .live-pop .mono,
 .settings-pop .mono,
 .help-pop .mono,
-.modal-backdrop .mono,
+.room-names-pop .mono,
 .tooltip .mono,
 .color-picker-pop .mono {
   font-family: var(--ds-font-mono);
@@ -1516,6 +1516,12 @@ button.active {
 .ds-btn:focus-visible {
   outline: none;
   border-color: var(--ds-border-strong);
+}
+
+.ds-btn:disabled {
+  opacity: 0.42;
+  cursor: not-allowed;
+  pointer-events: none;
 }
 
 .ds-btn-primary {
@@ -2642,43 +2648,20 @@ button.active {
 }
 
 /* =========================================================================
-   Room Names Modal
+   Import / Export Popover
    ========================================================================= */
-.modal-backdrop {
+.room-names-pop {
   position: fixed;
-  inset: 0;
-  z-index: 80;
-  background: rgba(6, 6, 6, 0.74);
+  top: calc(var(--topbar-h) + 8px);
+  right: 12px;
+  z-index: 65;
+  width: 312px;
+  max-width: calc(100vw - 24px);
+  max-height: calc(100vh - var(--topbar-h) - 20px);
   display: flex;
-  align-items: center;
-  justify-content: center;
-  padding: 20px;
-}
-
-.modal-card {
-  width: 100%;
-  max-width: 344px;
+  flex-direction: column;
   overflow: hidden;
   animation: dsPopIn 100ms var(--ds-ease);
-}
-
-.modal-head {
-  display: flex;
-  justify-content: space-between;
-  align-items: center;
-  gap: 12px;
-  padding: 10px 10px 10px 14px;
-  border-bottom: 1px solid var(--ds-border);
-}
-
-.modal-head h3 {
-  margin: 0;
-  font-family: var(--ds-font-mono);
-  font-size: 12px;
-  font-weight: 600;
-  text-transform: uppercase;
-  letter-spacing: 0.05em;
-  color: #ffffff;
 }
 
 .modal-body {
@@ -2686,6 +2669,13 @@ button.active {
   display: flex;
   flex-direction: column;
   gap: 12px;
+}
+
+.modal-desc {
+  margin: 0;
+  font-size: 12px;
+  line-height: 1.45;
+  color: var(--ds-text-muted);
 }
 
 .modal-stat-row {
@@ -2721,8 +2711,45 @@ button.active {
   gap: 8px;
 }
 
-.modal-actions .ds-btn-danger {
-  margin-left: auto;
+.modal-actions .ds-btn {
+  flex: 1;
+}
+
+.modal-error {
+  margin: 0;
+  font-size: 11.5px;
+  line-height: 1.4;
+  color: var(--ds-danger-text);
+}
+
+.modal-footer {
+  display: flex;
+  justify-content: flex-end;
+  padding: 8px 14px;
+  border-top: 1px solid var(--ds-border-subtle);
+}
+
+.modal-reset-link {
+  padding: 2px 6px;
+  border: 1px solid transparent;
+  border-radius: var(--ds-radius-xs);
+  background: transparent;
+  font-family: var(--ds-font-mono);
+  font-size: 11px;
+  font-weight: 500;
+  color: var(--ds-text-muted);
+  cursor: pointer;
+  transition: color 90ms ease, background 90ms ease, border-color 90ms ease;
+}
+
+.modal-reset-link:hover {
+  color: var(--ds-danger-text);
+}
+
+.modal-reset-link.confirming {
+  color: var(--ds-danger-text);
+  background: var(--ds-danger-soft);
+  border-color: var(--ds-danger-border);
 }
 
 /* =========================================================================

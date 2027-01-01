@@ -896,6 +896,13 @@ test("RoomLabelStore preserves sibling-inherited colors across callout edits, no
   const imported = store.importJson('\uFEFF{"schemaVersion":1,"tilesets":{"/Lotus/Levels/Proc/Zariman/ZarimanDirectionalSurvival":{"IntPark":{"callout":"Park","color":"#22c55e"}}}}', true);
   assert.equal(imported, 1);
   assert.equal(store.getRoomInfo(surv, "IntPark")?.callout, "Park");
+
+  // rejectEmpty prevents replacing saved edits with empty/unrecognized JSON
+  assert.throws(
+    () => store.importJson('{"foo":1}', false, { rejectEmpty: true }),
+    /No valid custom rooms/
+  );
+  assert.equal(store.getRoomInfo(surv, "IntPark")?.callout, "Park");
 });
 
 test("predictGuaranteedNavPack has zero false-positive violations across all static level definitions", () => {
