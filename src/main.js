@@ -898,22 +898,34 @@ async function bootstrap() {
   function renderLiveUi(state) {
     const status = state.status;
     const isPaused = status === "idle" && Boolean(state.canReconnect);
+    const uiStatus = isPaused ? "paused" : status;
     const hasUpdate = status === "connected" && Boolean(state.updateAvailable);
-    if (topbarLiveDot) topbarLiveDot.dataset.status = status;
-    if (landingLiveDot) landingLiveDot.dataset.status = status;
+    if (topbarLiveDot) topbarLiveDot.dataset.status = uiStatus;
+    if (landingLiveDot) landingLiveDot.dataset.status = uiStatus;
     if (liveCardDot) liveCardDot.dataset.status = status;
     if (btnLive) {
-      btnLive.dataset.liveStatus = status;
+      btnLive.dataset.liveStatus = uiStatus;
       if (hasUpdate) {
         btnLive.dataset.liveUpdate = "true";
-        btnLive.title = `Live EE.log mode · Update available (watcher v${state.latestVersion})`;
       } else {
         delete btnLive.dataset.liveUpdate;
+      }
+      if (status === "connected") {
+        btnLive.title = hasUpdate
+          ? `Live · ${state.detail || "Watching EE.log"} · Update available (watcher v${state.latestVersion})`
+          : `Live · ${state.detail || "Watching EE.log"}`;
+      } else if (status === "connecting" || status === "reconnecting") {
+        btnLive.title = `Live · ${state.detail || "Connecting…"}`;
+      } else if (status === "error") {
+        btnLive.title = state.detail ? `Live error · ${state.detail}` : "Live connection failed";
+      } else if (isPaused) {
+        btnLive.title = "Live paused · Click to reconnect";
+      } else {
         btnLive.title = "Live EE.log auto-update mode";
       }
     }
     if (landingLiveBar) {
-      landingLiveBar.dataset.liveStatus = isPaused ? "paused" : status;
+      landingLiveBar.dataset.liveStatus = uiStatus;
       if (hasUpdate) {
         landingLiveBar.dataset.liveUpdate = "true";
       } else {

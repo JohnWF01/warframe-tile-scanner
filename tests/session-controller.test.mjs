@@ -2,6 +2,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 
 import {
+  LATEST_WATCHER_VERSION,
   LiveBridge,
   getLiveTabMode,
   loadLiveSession,
@@ -303,7 +304,7 @@ test("SessionCoordinator + LiveBridge integration: Home pause persists across F5
       return Promise.resolve({
         ok: true,
         status: 200,
-        json: async () => ({ v: 2, seq: 1, lp: LP_A, node: "SolNode232" }),
+        json: async () => ({ v: LATEST_WATCHER_VERSION, seq: 1, lp: LP_A, node: "SolNode232" }),
       });
     }
     if (pollCount === 2) {
@@ -316,7 +317,7 @@ test("SessionCoordinator + LiveBridge integration: Home pause persists across F5
         releaseSecondPoll = () => resolve({
           ok: true,
           status: 200,
-          json: async () => ({ v: 2, seq: 2, lp: LP_B, node: "SolNode177" }),
+          json: async () => ({ v: LATEST_WATCHER_VERSION, seq: 2, lp: LP_B, node: "SolNode177" }),
         });
       });
     }

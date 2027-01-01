@@ -6,7 +6,7 @@
  */
 
 export const LATEST_WATCHER_VERSION = 5;
-export const MIN_WATCHER_VERSION = 1;
+export const MIN_WATCHER_VERSION = 5;
 
 const CREDS_KEY = "wfts.live.v1";
 const TAB_MODE_KEY = "wfts.live.tab.v1";

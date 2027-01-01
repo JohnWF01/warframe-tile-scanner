@@ -3,6 +3,7 @@ import assert from "node:assert/strict";
 
 import {
   LATEST_WATCHER_VERSION,
+  MIN_WATCHER_VERSION,
   LiveBridge,
   clearLiveSession,
   getLiveTabMode,
@@ -376,15 +377,18 @@ test("LiveBridge auto-retries immediately when browser local-network permission 
   bridge.disconnect({ forget: true });
 });
 
-test("LiveBridge marks updateAvailable when connected to older compatible watcher v1", async () => {
+test("LiveBridge rejects watcher below MIN_WATCHER_VERSION and clears stored session", async () => {
   const storage = createFakeStorage();
   const tabStorage = createFakeStorage();
+  const outdatedVer = MIN_WATCHER_VERSION - 1;
+  const creds = { port: 55444, token: "CompatToken_12345678" };
+  saveLiveSession(creds, storage);
   const bridge = new LiveBridge({
     fetchImpl: async () => ({
       ok: true,
       status: 200,
       json: async () => ({
-        v: 1,
+        v: outdatedVer,
         seq: 1,
         lp: "/Lotus/Levels/Proc/Zariman/ZarimanDirectionalSurvival/Code1234.lp",
         node: "SolNode232",
@@ -394,12 +398,14 @@ test("LiveBridge marks updateAvailable when connected to older compatible watche
     tabStorage,
   });
 
-  bridge.connect({ port: 55444, token: "CompatToken_12345678" });
+  bridge.connect(creds);
   await new Promise((r) => setTimeout(r, 40));
 
-  assert.equal(bridge.status, "connected");
-  assert.equal(bridge.watcherVersion, 1);
-  assert.equal(bridge.updateAvailable, LATEST_WATCHER_VERSION > 1);
+  assert.equal(bridge.status, "error");
+  assert.equal(bridge.watcherVersion, outdatedVer);
+  assert.match(bridge.detail, /outdated/i);
+  assert.equal(loadLiveSession(storage), null);
+  assert.equal(bridge.canReconnect, false);
   bridge.disconnect({ forget: true });
 });
 
@@ -751,7 +757,7 @@ test("LiveBridge pivots on watcher restart during connecting/401, retry() prefer
       return {
         ok: true,
         status: 200,
-        json: async () => ({ v: 2, seq: 1, lp: null, node: null }),
+        json: async () => ({ v: LATEST_WATCHER_VERSION, seq: 1, lp: null, node: null }),
       };
     },
     storage,
@@ -775,7 +781,7 @@ test("LiveBridge pivots on watcher restart during connecting/401, retry() prefer
     fetchImpl: async (url) => {
       const port = Number(new URL(url).port);
       if (port === oldCreds.port) return { ok: false, status: 401, json: async () => ({}) };
-      return { ok: true, status: 200, json: async () => ({ v: 2, seq: 1, lp: null, node: null }) };
+      return { ok: true, status: 200, json: async () => ({ v: LATEST_WATCHER_VERSION, seq: 1, lp: null, node: null }) };
     },
     storage,
     tabStorage,
@@ -798,7 +804,7 @@ test("LiveBridge pivots on watcher restart during connecting/401, retry() prefer
     fetchImpl: async (url) => {
       const port = Number(new URL(url).port);
       if (port === oldCreds.port) throw new TypeError("Failed to fetch");
-      return { ok: true, status: 200, json: async () => ({ v: 2, seq: 1, lp: null, node: null }) };
+      return { ok: true, status: 200, json: async () => ({ v: LATEST_WATCHER_VERSION, seq: 1, lp: null, node: null }) };
     },
     storage,
     tabStorage,

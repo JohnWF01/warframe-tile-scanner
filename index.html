@@ -31,7 +31,7 @@
   <link rel="preconnect" href="https://fonts.googleapis.com" />
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
   <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Anton&family=IBM+Plex+Mono:wght@400;500;600;700&family=Inter:wght@400;500;600;700&display=swap" />
-  <link rel="stylesheet" href="./styles/app.css?v=6" />
+  <link rel="stylesheet" href="./styles/app.css?v=9" />
   <link rel="modulepreload" href="./src/main.js" />
   <link rel="modulepreload" href="./src/data-store.js" />
   <link rel="modulepreload" href="./src/lp-decoder.js" />
@@ -128,6 +128,7 @@
         <button type="button" id="btnLive" class="tb-btn btn-live" title="Live EE.log auto-update mode">
           <span class="live-dot" id="topbarLiveDot" aria-hidden="true"></span>
           <span class="btn-text">Live</span>
+          <span class="live-update-dot" aria-hidden="true"></span>
         </button>
         <button type="button" id="btnShareLink" class="tb-btn btn-share" title="Copy shareable URL for the current layout">
           <svg class="ui-icon share-icon-default" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
@@ -286,9 +287,12 @@
           </div>
         </div>
         <div id="liveReconnectBar" class="live-reconnect-bar hidden">
-          <div class="live-reconnect-copy">
-            <span class="live-reconnect-title">Live paused</span>
-            <span class="live-reconnect-sub mono" id="liveReconnectSub">127.0.0.1</span>
+          <div class="live-reconnect-main">
+            <span class="live-dot" data-status="paused" aria-hidden="true"></span>
+            <div class="live-reconnect-copy">
+              <span class="live-reconnect-title">Live paused</span>
+              <span class="live-reconnect-sub mono" id="liveReconnectSub">127.0.0.1</span>
+            </div>
           </div>
           <button type="button" id="btnLiveReconnect" class="ds-btn ds-btn-primary live-reconnect-btn">Reconnect</button>
         </div>
