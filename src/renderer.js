@@ -2845,6 +2845,9 @@ export class MapCanvasRenderer {
     const showCaps = Boolean(this.options.caps);
 
     const toByte = (v) => clamp(Math.round(v * 255), 0, 255);
+    const zoomT = clamp((this.cam.zoom - 2.0) / 7.0, 0, 1);
+    const roomIdleEdgeAlpha = lerp(0.50, 0.72, zoomT);
+    const capIdleEdgeAlpha = lerp(0.32, 0.44, zoomT);
 
     for (let i = 0; i < items.length; i++) {
       const it = items[i];
@@ -2861,7 +2864,7 @@ export class MapCanvasRenderer {
         edgeRgb = isSelected ? [0.404, 0.910, 0.875] : (isHovered ? [0.97, 0.98, 0.99] : rgb);
         tint = isSelected ? 0.34 : (isHovered ? 0.28 : (info?.color ? 0.26 : 0.21));
         hi = isSelected ? 0.9 : (isHovered ? 0.5 : 0.0);
-        edgeAlpha = isSelected || isHovered ? 1.0 : 0.92;
+        edgeAlpha = isSelected || isHovered ? 1.0 : roomIdleEdgeAlpha;
         visible = 1.0;
       } else {
         const info = capInfos[it.capIdx] || null;
@@ -2871,7 +2874,7 @@ export class MapCanvasRenderer {
         edgeRgb = isSelected ? [0.404, 0.910, 0.875] : (isHovered ? [0.95, 0.97, 0.99] : rgb);
         tint = isSelected ? 0.34 : (isHovered ? 0.28 : (info?.color ? 0.26 : 0.12));
         hi = isSelected ? 0.9 : (isHovered ? 0.5 : 0.0);
-        edgeAlpha = isSelected || isHovered ? 1.0 : 0.52;
+        edgeAlpha = isSelected || isHovered ? 1.0 : capIdleEdgeAlpha;
         visible = showCaps ? 1.0 : 0.0;
       }
       const floorAlpha = it.isFallback ? 0.45 : 0.97;
