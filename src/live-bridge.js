@@ -615,6 +615,11 @@ export class LiveBridge {
         return;
       }
 
+      const prevStatus = this.status;
+      const prevDetail = this.detail;
+      const prevVersion = this.watcherVersion;
+      const prevUpdate = this.updateAvailable;
+
       this.watcherVersion = payload.v;
       if (payload.v < MIN_WATCHER_VERSION) {
         clearLiveSession(this.storage, pollCreds);
@@ -633,10 +638,19 @@ export class LiveBridge {
       this.retryableError = false;
       this.backoffIdx = 0;
       this.seq = payload.seq;
-      setLiveTabMode("live", this.tabStorage);
+      if (prevStatus !== "connected") {
+        setLiveTabMode("live", this.tabStorage);
+      }
 
       const waitingMsg = payload.lp ? "Watching EE.log" : "Watching EE.log (waiting for mission…)";
-      this._emit("connected", waitingMsg);
+      if (
+        prevStatus !== "connected"
+        || prevDetail !== waitingMsg
+        || prevVersion !== this.watcherVersion
+        || prevUpdate !== this.updateAvailable
+      ) {
+        this._emit("connected", waitingMsg);
+      }
 
       if (payload.lp && payload.seq !== this.lastDeliveredSeq) {
         this.lastDeliveredSeq = payload.seq;

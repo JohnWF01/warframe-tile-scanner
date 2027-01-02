@@ -422,8 +422,7 @@ async function bootstrap() {
       let top = clientY + pad;
       if (left + tooltipW > window.innerWidth - 10) left = clientX - tooltipW - pad;
       if (top + tooltipH > window.innerHeight - 10) top = clientY - tooltipH - pad;
-      tooltipEl.style.left = `${Math.max(8, left)}px`;
-      tooltipEl.style.top = `${Math.max(8, top)}px`;
+      tooltipEl.style.transform = `translate3d(${Math.round(Math.max(8, left))}px, ${Math.round(Math.max(8, top))}px, 0)`;
     },
   });
 
