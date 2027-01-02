@@ -165,6 +165,10 @@ async function bootstrap() {
   const roomEditorPopEl = document.getElementById("roomEditorPop");
 
   const btnHome = document.getElementById("btnHome");
+  const btnMobileMenu = document.getElementById("btnMobileMenu");
+  const btnCloseMobileMenu = document.getElementById("btnCloseMobileMenu");
+  const topbarDrawer = document.getElementById("topbarDrawer");
+  const mobileMenuLiveDot = document.getElementById("mobileMenuLiveDot");
   const btnOpenLog = document.getElementById("btnOpenLog");
   const btnOpenLp = document.getElementById("btnOpenLp");
   const lpPop = document.getElementById("lpPop");
@@ -235,6 +239,9 @@ async function bootstrap() {
   let capLoadSeq = 0;
   let activeRunPillSeq = 0;
   let activeCapPillSeq = 0;
+  let hudMobileExpanded = false;
+  const mobileMedia = typeof window.matchMedia === "function" ? window.matchMedia("(max-width: 768px)") : null;
+  const isMobileViewport = () => (mobileMedia ? mobileMedia.matches : window.innerWidth <= 768);
   const session = new SessionCoordinator();
 
   function showLoadingPill(text, owner, seq) {
@@ -371,10 +378,16 @@ async function bootstrap() {
     },
     onSelectRoom(idx) {
       selection = idx !== null ? { kind: "room", idx } : null;
+      if (selection && isMobileViewport() && hudMobileExpanded) {
+        hudMobileExpanded = false;
+      }
       refreshPanels();
     },
     onSelectCap(capIdx) {
       selection = capIdx !== null ? { kind: "cap", idx: capIdx } : null;
+      if (selection && isMobileViewport() && hudMobileExpanded) {
+        hudMobileExpanded = false;
+      }
       refreshPanels();
     },
     onHover(hit, clientX, clientY) {
@@ -541,6 +554,7 @@ async function bootstrap() {
       const nodeInfo = store.getNodeInfo(activeRun?.nodeId);
       renderBreakdownHud(hudEl, activeRun, activeSpatial, activeSummary, nodeInfo, {
         selectedRoomIdx: selection?.kind === "room" ? selection.idx : null,
+        mobileExpanded: hudMobileExpanded,
       });
 
       if (!skipEditorRebuild) {
@@ -623,6 +637,7 @@ async function bootstrap() {
 
       activeRun = run;
       selection = null;
+      hudMobileExpanded = false;
       activeSpatial = targetSpatial;
       activeSummary = roomLabels.summarizeLayout(activeSpatial);
 
@@ -908,7 +923,10 @@ async function bootstrap() {
       openLogFilePicker();
     }
   });
-  btnOpenLog.addEventListener("click", () => openLogFilePicker());
+  btnOpenLog.addEventListener("click", () => {
+    closeMobileMenu();
+    openLogFilePicker();
+  });
 
   fileInput.addEventListener("change", () => {
     const file = fileInput.files?.[0];
@@ -922,6 +940,12 @@ async function bootstrap() {
     const uiStatus = isPaused ? "paused" : status;
     const hasUpdate = status === "connected" && Boolean(state.updateAvailable);
     if (topbarLiveDot) topbarLiveDot.dataset.status = uiStatus;
+    if (mobileMenuLiveDot) mobileMenuLiveDot.dataset.status = uiStatus;
+    if (btnMobileMenu) {
+      btnMobileMenu.dataset.liveStatus = uiStatus;
+      if (hasUpdate) btnMobileMenu.dataset.liveUpdate = "true";
+      else delete btnMobileMenu.dataset.liveUpdate;
+    }
     if (landingLiveDot) landingLiveDot.dataset.status = uiStatus;
     if (liveCardDot) liveCardDot.dataset.status = status;
     if (btnLive) {
@@ -1234,6 +1258,59 @@ async function bootstrap() {
   });
   bindToggle(chkExos, "exos");
 
+  // Mobile Controls Drawer & Collapsible Breakdown HUD
+  const closeMobileMenu = ({ restoreFocus = false } = {}) => {
+    if (topbarDrawer && topbarDrawer.classList.contains("open")) {
+      topbarDrawer.classList.remove("open");
+      btnMobileMenu?.classList.remove("active");
+      btnMobileMenu?.setAttribute("aria-expanded", "false");
+      if (restoreFocus) btnMobileMenu?.focus({ preventScroll: true });
+    }
+  };
+
+  const openMobileMenu = () => {
+    closeLpPop();
+    closeLivePop();
+    closeSettingsPop();
+    closeHelpPop();
+    closeRoomNamesModal();
+    if (!topbarDrawer) return;
+    topbarDrawer.classList.add("open");
+    btnMobileMenu?.classList.add("active");
+    btnMobileMenu?.setAttribute("aria-expanded", "true");
+  };
+
+  btnMobileMenu?.addEventListener("click", (e) => {
+    e.stopPropagation();
+    if (topbarDrawer?.classList.contains("open")) {
+      closeMobileMenu();
+    } else {
+      openMobileMenu();
+    }
+  });
+  btnCloseMobileMenu?.addEventListener("click", () => closeMobileMenu({ restoreFocus: true }));
+
+  if (mobileMedia) {
+    const onMobileMediaChange = (e) => {
+      if (!e.matches) closeMobileMenu();
+    };
+    if (typeof mobileMedia.addEventListener === "function") {
+      mobileMedia.addEventListener("change", onMobileMediaChange);
+    }
+  }
+
+  hudEl?.addEventListener("click", (e) => {
+    if (!isMobileViewport()) return;
+    if (!e.target?.closest?.(".tm-header")) return;
+    hudMobileExpanded = !hudMobileExpanded;
+    hudEl.classList.toggle("is-expanded", hudMobileExpanded);
+    const btn = hudEl.querySelector(".tm-toggle-btn");
+    if (btn) {
+      btn.setAttribute("aria-expanded", hudMobileExpanded ? "true" : "false");
+      btn.setAttribute("aria-label", hudMobileExpanded ? "Collapse mission details" : "Expand mission details");
+    }
+  });
+
   // Floating Load .lp, Settings, Help & Live popovers
   const DEFAULT_LP_HINT_HTML = 'Tip: press <kbd class="kbd">Ctrl+V</kbd> anywhere to load a .lp string';
 
@@ -1256,6 +1333,7 @@ async function bootstrap() {
   };
 
   const openLpPop = () => {
+    closeMobileMenu();
     closeLivePop();
     closeSettingsPop();
     closeHelpPop();
@@ -1318,6 +1396,7 @@ async function bootstrap() {
   };
 
   const openLivePop = (centered = false) => {
+    closeMobileMenu();
     closeLpPop();
     closeSettingsPop();
     closeHelpPop();
@@ -1374,6 +1453,7 @@ async function bootstrap() {
   btnSettings.addEventListener("click", (e) => {
     e.stopPropagation();
     const willOpen = settingsPop.classList.contains("hidden");
+    closeMobileMenu();
     closeLpPop();
     closeHelpPop();
     closeLivePop();
@@ -1390,6 +1470,7 @@ async function bootstrap() {
   btnHelp.addEventListener("click", (e) => {
     e.stopPropagation();
     const willOpen = helpPop.classList.contains("hidden");
+    closeMobileMenu();
     closeLpPop();
     closeSettingsPop();
     closeLivePop();
@@ -1405,6 +1486,12 @@ async function bootstrap() {
 
   document.addEventListener("click", (e) => {
     const path = typeof e.composedPath === "function" ? e.composedPath() : [];
+    if (topbarDrawer && topbarDrawer.classList.contains("open")
+        && !topbarDrawer.contains(e.target)
+        && !path.includes(topbarDrawer)
+        && !btnMobileMenu?.contains(e.target)) {
+      closeMobileMenu();
+    }
     if (lpPop && !lpPop.classList.contains("hidden")
         && !lpPop.contains(e.target)
         && !path.includes(lpPop)
@@ -1467,6 +1554,7 @@ async function bootstrap() {
     resetDragUi();
 
     closeColorPicker();
+    closeMobileMenu();
     closeLpPop();
     closeLivePop();
     closeSettingsPop();
@@ -1474,6 +1562,7 @@ async function bootstrap() {
     closeRoomNamesModal();
 
     selection = null;
+    hudMobileExpanded = false;
     activeRun = null;
     activeSpatial = null;
     activeSummary = null;
@@ -1524,6 +1613,7 @@ async function bootstrap() {
     if (cnt === 0) disarmResetConfirm();
   }
   function openRoomNamesModal() {
+    closeMobileMenu();
     closeLpPop();
     closeSettingsPop();
     closeHelpPop();
@@ -1623,6 +1713,7 @@ async function bootstrap() {
     if (!parsedInput) return;
     e.preventDefault();
     closeColorPicker();
+    closeMobileMenu();
     closeLpPop();
     closeLivePop();
     closeSettingsPop();
@@ -1647,6 +1738,10 @@ async function bootstrap() {
 
     // Always let Escape close open modal/popovers even when focus is inside a settings input
     if (k === "escape") {
+      if (topbarDrawer && topbarDrawer.classList.contains("open")) {
+        closeMobileMenu({ restoreFocus: true });
+        return;
+      }
       if (!roomNamesModal.classList.contains("hidden")) {
         closeRoomNamesModal();
         return;

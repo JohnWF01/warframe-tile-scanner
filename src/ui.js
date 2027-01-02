@@ -200,13 +200,29 @@ export function renderBreakdownHud(hudEl, run, spatial, summary, nodeInfo, callb
     bodyHtml = `<div class="tm-empty">Click any room to label or color.</div>`;
   }
 
+  const isMobileExpanded = Boolean(callbacks.mobileExpanded);
+  hudEl.classList.toggle("is-expanded", isMobileExpanded);
+
+  const countBadgeHtml = !hasExos && rows.length > 0
+    ? `<span class="tm-room-count mono" aria-label="${rows.length} ${rows.length === 1 ? "room" : "rooms"}">${rows.length}</span>`
+    : "";
+  const toggleBtnHtml = `<button type="button" class="tm-toggle-btn" aria-expanded="${isMobileExpanded ? "true" : "false"}" aria-label="${isMobileExpanded ? "Collapse mission details" : "Expand mission details"}">
+      <svg class="tm-chevron" viewBox="0 0 12 12" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+        <polyline points="2.5 4.5 6 8 9.5 4.5" />
+      </svg>
+    </button>`;
+
   hudEl.innerHTML = `
     <div class="tm-header">
       <div class="tm-head-main">
         <div class="tm-eyebrow mono">${escapeHtml(eyebrow)}</div>
         <div class="tm-title">${escapeHtml(title)}</div>
       </div>
-      ${heroMetricHtml ? `<div class="tm-head-right">${heroMetricHtml}</div>` : ""}
+      <div class="tm-head-right${heroMetricHtml ? "" : " tm-head-right-mobile-only"}">
+        ${heroMetricHtml}
+        ${countBadgeHtml}
+        ${toggleBtnHtml}
+      </div>
     </div>
     ${bodyHtml}
   `;
