@@ -10,6 +10,7 @@ import tempfile
 import threading
 import time
 import unittest
+import zlib
 from types import SimpleNamespace
 from unittest import mock
 
@@ -573,6 +574,19 @@ class TestWatcherTrayAndHeadless(unittest.TestCase):
         self.assertTrue(png.startswith(b"\x89PNG\r\n\x1a\n"))
         width, height, bit_depth, color_type = struct.unpack(">IIBB", png[16:26])
         self.assertEqual((width, height, bit_depth, color_type), (32, 32, 8, 6))
+        # Verify 4-bar drafting palette pixels match favicon.svg
+        idat_len = struct.unpack(">I", png[33:37])[0]
+        raw = zlib.decompress(png[41:41 + idat_len])
+        def px(x, y):
+            off = y * (1 + 32 * 4) + 1 + x * 4
+            return raw[off:off + 4]
+        self.assertEqual(px(0, 0), b"\x00\x00\x00\x00")      # rounded transparent corner
+        self.assertEqual(px(8, 12), b"\xef\xe7\xd0\xff")     # warm drafting paper background
+        self.assertEqual(px(5, 12), b"\x1f\x1e\x1a\xff")     # bar 1 (ink)
+        self.assertEqual(px(12, 12), b"\x1f\x1e\x1a\xff")    # bar 2 (ink)
+        self.assertEqual(px(19, 12), b"\xd6\x49\x3f\xff")    # bar 3 (red accent)
+        self.assertEqual(px(26, 26), b"\x1f\x1e\x1a\xff")    # bar 4 (ink, full height)
+        self.assertEqual(px(19, 26), b"\xef\xe7\xd0\xff")    # below shorter center bar 3
 
     def test_safe_print_handles_pythonw_none_streams(self):
         with mock.patch.object(watcher.sys, "stdout", None):

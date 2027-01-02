@@ -837,9 +837,9 @@ def _png_chunk(tag, payload):
 def _build_tray_icon_png():
     """Render the 32x32 Warframe Tile Scanner favicon as an in-memory PNG (zero external files)."""
     size = 32
-    bg = b"\x11\x10\x0f\xff"
-    bar = b"\xf5\xf5\xf4\xff"
-    laser = b"\xef\x44\x44\xff"
+    bg = b"\xef\xe7\xd0\xff"
+    ink = b"\x1f\x1e\x1a\xff"
+    accent = b"\xd6\x49\x3f\xff"
     clear = b"\x00\x00\x00\x00"
     rows = bytearray()
     for y in range(size):
@@ -849,10 +849,12 @@ def _build_tray_icon_png():
             dy = max(6 - y, 0, y - 25)
             if dx * dx + dy * dy > 36:
                 rows.extend(clear)
-            elif 4 <= x <= 27 and 15 <= y <= 17:
-                rows.extend(laser)
-            elif 7 <= y <= 24 and (7 <= x <= 10 or 14 <= x <= 16 or 20 <= x <= 24):
-                rows.extend(bar)
+            elif 4 <= y <= 27 and (3 <= x <= 7 or 24 <= x <= 28):
+                rows.extend(ink)
+            elif 4 <= y <= 24 and 10 <= x <= 15:
+                rows.extend(ink)
+            elif 4 <= y <= 24 and 18 <= x <= 21:
+                rows.extend(accent)
             else:
                 rows.extend(bg)
     ihdr = struct.pack(">IIBBBBB", size, size, 8, 6, 0, 0, 0)
