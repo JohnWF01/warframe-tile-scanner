@@ -27,7 +27,7 @@ export const DEFAULT_CATEGORY_COLORS = {
   B: "#c8463a",       // Technical crimson
   D: "#998eb5",       // Muted drafting lavender
   EXO: "#17a598",     // Crisp architectural teal-jade
-  DOOR: "#faf6ec",    // Crisp ivory diamond with technical ink outline
+  DOOR: "#d63838",    // Crisp vermilion-red diamond with technical ink outline
 };
 
 export const CATEGORY_COLORS = {
@@ -41,7 +41,7 @@ export const CATEGORY_COLORS = {
   D: { stroke: "#998eb5", fill: "rgba(153, 142, 181, 0.26)", badge: "#998eb5" },
   DEFAULT: { stroke: "#7ea3b8", fill: "rgba(126, 163, 184, 0.24)", badge: "#7ea3b8" },
   EXO: { stroke: "#17a598", fill: "rgba(23, 165, 152, 0.34)", badge: "#17a598" },
-  DOOR: { stroke: "#faf6ec", fill: "rgba(250, 246, 236, 0.96)", badge: "#faf6ec" },
+  DOOR: { stroke: "#d63838", fill: "rgba(214, 56, 56, 0.96)", badge: "#d63838" },
 };
 
 export const CATEGORY_TINT = {
