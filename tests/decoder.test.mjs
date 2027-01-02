@@ -1619,3 +1619,48 @@ test("buildMeshBVH / rayIntersectsBVH matches brute-force rayIntersectsMesh acro
   applyCategoryColors({});
   assert.equal(getCategoryColorsVersion(), vBefore + 1);
 });
+
+test("log-parser preserves host Sanctuary Onslaught DarkSectorSpawn node across zones without leaking to non-DarkSector", async () => {
+  const log = [
+    "10.000 Sys [Info]: launching level for SolNode802 (/Lotus/Levels/DarkSectors/DarkSectorSpawn.level)",
+    "15.000 Sys [Info]: /Lotus/Levels/Proc/Grineer/GrineerAsteroidDarkSector/G0QA1111.lp",
+    "45.000 Sys [Info]: /Lotus/Levels/Proc/Corpus/CorpusShipDarkSector/C0QA2222.lp",
+    "75.000 Sys [Info]: /Lotus/Levels/Proc/Orokin/OrokinTowerDarkSector/O0QA3333.lp",
+    "95.000 Sys [Info]: /Lotus/Levels/Proc/Hub/RelayStationHubTwoB/R0QA4444.lp",
+  ].join("\n");
+
+  const full = parseLogText(log);
+  assert.equal(full.runs.length, 4);
+  assert.equal(full.runs[0].nodeId, "SolNode802");
+  assert.equal(full.runs[1].nodeId, "SolNode802");
+  assert.equal(full.runs[2].nodeId, "SolNode802");
+  assert.equal(full.runs[3].nodeId, "", "DarkSectorSpawn node must not leak onto non-DarkSector Relay/mission");
+
+  // Reverse latestOnly scan must agree on multi-zone DarkSector runs
+  const zone3Log = log.split("\n").slice(0, 4).join("\n");
+  const blob = new Blob([zone3Log]);
+  const rev = await parseLogFile(blob, null, { latestOnly: true, chunkBytes: 128 });
+  assert.equal(rev.runs.length, 1);
+  assert.equal(rev.runs[0].fullPath, "/Lotus/Levels/Proc/Orokin/OrokinTowerDarkSector/O0QA3333.lp");
+  assert.equal(rev.runs[0].nodeId, "SolNode802");
+});
+
+test("log-parser falls back to client JSON hubMission and never binds pending node onto *Hub", async () => {
+  const log = [
+    '10.000 Script [Info]: ThemedSquadOverlay.lua: LoadLevelMsg received. Client joining mission in-progress: {"name":"FornaxCasinoHub_HUB","hubMission":"TauNode104_Hard"}',
+    "12.000 Sys [Info]: /Lotus/Levels/Proc/TauFornax/CasinoToDocksCascade/BByoX4eiETMJ.lp: 2, prio: 1, layer: 255, (0, 0, 0, 1)",
+    '14.000 Sys [Info]: Client loaded {"name":"FornaxCasinoHub_HUB","hubMission":"TauNode104_Hard"} with MissionInfo:',
+    '50.000 Script [Info]: ThemedSquadOverlay.lua: LoadLevelMsg received. Client joining mission in-progress: {"name":"FornaxJunkyardHub2_HUB","hubMission":"TauNode123"}',
+    "90.000 Sys [Info]: /Lotus/Levels/Proc/TauFornax/CasinoHub/AT82gAA.lp",
+  ].join("\n");
+
+  const full = parseLogText(log);
+  assert.equal(full.runs.length, 2);
+  assert.equal(full.runs[0].nodeId, "TauNode104");
+  assert.equal(full.runs[1].nodeId, "", "Stale hubMission pendingNode must not bind onto *Hub");
+
+  const missionOnly = log.split("\n").slice(0, 3).join("\n");
+  const rev = await parseLogFile(new Blob([missionOnly]), null, { latestOnly: true, chunkBytes: 128 });
+  assert.equal(rev.runs.length, 1);
+  assert.equal(rev.runs[0].nodeId, "TauNode104");
+});

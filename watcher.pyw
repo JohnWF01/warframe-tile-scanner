@@ -52,9 +52,10 @@ CLIENT_LOADED_SUFFIX = " with MissionInfo:"
 HUB_MISSION_MARKER = "EidolonMP.lua: Hub mission"
 PLAYERSHIP_MARKER = "/Lotus/Levels/Proc/PlayerShip/"
 SPACE_MARKER = "/Lotus/Levels/Proc/Space/"
+DARK_SECTOR_LAUNCH_PATH = "/Lotus/Levels/DarkSectors/DarkSectorSpawn.level"
 
 LAUNCH_RE = re.compile(
-    r"launching level for ([A-Za-z0-9_]{1,64}) \((/Lotus/Levels/Proc/[^)\s]{1,4096})\)"
+    r"launching level for ([A-Za-z0-9_]{1,64}) \((/Lotus/Levels/Proc/[^)\s]{1,4096}|/Lotus/Levels/DarkSectors/DarkSectorSpawn\.level)\)"
 )
 LP_VALID_RE = re.compile(r"^/Lotus/Levels/Proc/[A-Za-z0-9_./+-]+\.lp$")
 LP_PRIO_SUFFIX_RE = re.compile(r"^: \d+, prio: ")
@@ -209,6 +210,20 @@ def validate_prefixed_node(node):
     return node if PREFIXED_NODE_RE.match(node) else None
 
 
+def _is_dark_sector_level(level_dir):
+    return isinstance(level_dir, str) and level_dir.endswith("DarkSector")
+
+
+def _is_hub_level(level_dir):
+    return isinstance(level_dir, str) and level_dir.endswith("Hub")
+
+
+def _matches_active_level(active_level, level_dir):
+    return active_level == level_dir or (
+        active_level == DARK_SECTOR_LAUNCH_PATH and _is_dark_sector_level(level_dir)
+    )
+
+
 def _extract_client_json_node(line, after_idx, require_loaded_suffix):
     b0 = line.find("{", after_idx)
     if b0 == -1:
@@ -226,7 +241,9 @@ def _extract_client_json_node(line, after_idx, require_loaded_suffix):
         obj = json.loads(line[b0:b1 + 1])
     except ValueError:
         return None
-    return validate_prefixed_node(obj.get("name")) if isinstance(obj, dict) else None
+    if not isinstance(obj, dict):
+        return None
+    return validate_prefixed_node(obj.get("name")) or validate_prefixed_node(obj.get("hubMission"))
 
 
 def parse_event(raw_bytes):
@@ -298,6 +315,7 @@ class LogScanner:
         self.active_level = None
         self.pending_node = None
         self.last_lp = None
+        self.last_level = None
         self.last_node = None
 
     def feed(self, event):
@@ -305,11 +323,11 @@ class LogScanner:
             return None
         kind = event[0]
         if kind == "launch":
-            self.last_lp = self.last_node = self.pending_node = None
+            self.last_lp = self.last_level = self.last_node = self.pending_node = None
             self.active_node, self.active_level = event[1], event[2]
             return None
         if kind == "pending_node":
-            self.last_lp = self.last_node = None
+            self.last_lp = self.last_level = self.last_node = None
             self.active_node = self.active_level = None
             self.pending_node = event[1]
             return None
@@ -317,7 +335,7 @@ class LogScanner:
             node = event[1]
             if not node:
                 return None
-            if self.last_lp and self.last_node is None:
+            if self.last_lp and self.last_node is None and not _is_hub_level(self.last_level):
                 self.last_node = node
                 return (self.last_lp, node)
             if self.last_lp is None and self.active_node is None:
@@ -328,19 +346,20 @@ class LogScanner:
             return None
         _, lp, lp_dir = event
         node = None
-        if self.active_node and self.active_level == lp_dir:
+        if self.active_node and _matches_active_level(self.active_level, lp_dir):
             node = self.active_node
         else:
-            if self.active_node and self.active_level != lp_dir:
+            if self.active_node and not _matches_active_level(self.active_level, lp_dir):
                 self.active_node = self.active_level = None
             if self.pending_node:
-                node = self.pending_node
+                if not _is_hub_level(lp_dir):
+                    node = self.pending_node
                 self.pending_node = None
         if node is None and lp == self.last_lp:
             node = self.last_node
         if lp == self.last_lp and node == self.last_node:
             return None
-        self.last_lp, self.last_node = lp, node
+        self.last_lp, self.last_level, self.last_node = lp, lp_dir, node
         return (lp, node)
 
 
@@ -500,7 +519,9 @@ class LogWatcher(threading.Thread):
                     target_dir = ev[2]
                     collected.append(ev)
                     last_target_idx = len(collected) - 1
-                elif ev[2] == target_dir:
+                elif ev[2] == target_dir or (
+                    _is_dark_sector_level(target_dir) and _is_dark_sector_level(ev[2])
+                ):
                     collected.append(ev)
                     last_target_idx = len(collected) - 1
                 else:

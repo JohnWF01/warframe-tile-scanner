@@ -889,6 +889,47 @@ class TestWatcherTrayAndHeadless(unittest.TestCase):
             new_shutdown.set()
             t_new.join(timeout=2.0)
 
+    def test_dark_sector_onslaught_and_hub_mission_parity(self):
+        lines = [
+            b"10.000 Sys [Info]: launching level for SolNode802 (/Lotus/Levels/DarkSectors/DarkSectorSpawn.level)\n",
+            b"15.000 Sys [Info]: /Lotus/Levels/Proc/Grineer/GrineerAsteroidDarkSector/G0QA1111.lp\n",
+            b"45.000 Sys [Info]: /Lotus/Levels/Proc/Corpus/CorpusShipDarkSector/C0QA2222.lp\n",
+            b"60.000 Sys [Info]: /Lotus/Levels/Proc/Corpus/CorpusShip/NonDarkSector.lp\n",
+        ]
+        sc = watcher.LogScanner()
+        out = [r for raw in lines if (r := sc.feed(watcher.parse_event(raw)))]
+        self.assertEqual(out, [
+            ("/Lotus/Levels/Proc/Grineer/GrineerAsteroidDarkSector/G0QA1111.lp", "SolNode802"),
+            ("/Lotus/Levels/Proc/Corpus/CorpusShipDarkSector/C0QA2222.lp", "SolNode802"),
+            ("/Lotus/Levels/Proc/Corpus/CorpusShip/NonDarkSector.lp", None),
+        ])
+
+        # Reverse scan_initial across multi-zone DarkSector must recover SolNode802
+        with tempfile.TemporaryDirectory() as td:
+            p = os.path.join(td, "EE.log")
+            with open(p, "wb") as f:
+                f.write(b"".join(lines[:3]))
+            ev = threading.Event()
+            st = watcher.LiveState(ev)
+            lw = watcher.LogWatcher(p, st, ev, quiet=True)
+            lw.scan_initial()
+            self.assertEqual(st.lp, "/Lotus/Levels/Proc/Corpus/CorpusShipDarkSector/C0QA2222.lp")
+            self.assertEqual(st.node, "SolNode802")
+
+        # Client JSON hubMission fallback + never bind onto *Hub
+        hub_lines = [
+            b'10.000 Script [Info]: ThemedSquadOverlay.lua: LoadLevelMsg received. Client joining mission in-progress: {"name":"FornaxCasinoHub_HUB","hubMission":"TauNode104_Hard"}\n',
+            b"12.000 Sys [Info]: /Lotus/Levels/Proc/TauFornax/CasinoToDocksCascade/BByoX4eiETMJ.lp: 2, prio: 1, layer: 255, (0, 0, 0, 1)\n",
+            b'50.000 Script [Info]: ThemedSquadOverlay.lua: LoadLevelMsg received. Client joining mission in-progress: {"name":"FornaxJunkyardHub2_HUB","hubMission":"TauNode123"}\n',
+            b"90.000 Sys [Info]: /Lotus/Levels/Proc/TauFornax/CasinoHub/AT82gAA.lp\n",
+        ]
+        sc2 = watcher.LogScanner()
+        out2 = [r for raw in hub_lines if (r := sc2.feed(watcher.parse_event(raw)))]
+        self.assertEqual(out2, [
+            ("/Lotus/Levels/Proc/TauFornax/CasinoToDocksCascade/BByoX4eiETMJ.lp", "TauNode104_Hard"),
+            ("/Lotus/Levels/Proc/TauFornax/CasinoHub/AT82gAA.lp", None),
+        ])
+
 
 if __name__ == "__main__":
     unittest.main()
