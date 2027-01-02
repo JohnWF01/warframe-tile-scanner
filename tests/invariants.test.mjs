@@ -252,3 +252,29 @@ test("Watcher version parity: watcher.pyw WATCHER_VERSION matches src/live-bridg
     `watcher.pyw WATCHER_VERSION (${pyVersion}) != src/live-bridge.js LATEST_WATCHER_VERSION (${LATEST_WATCHER_VERSION})`
   );
 });
+
+test("Renderer overlay invariant: cached label sprites draw at exact sub-pixel coordinates without integer rounding", () => {
+  const overlaySrc = readSrc("renderer-overlay.js");
+  const drawCalls = [...overlaySrc.matchAll(/ctx\.drawImage\s*\(([^)]*)\)/g)].map((m) => m[1]);
+  assert.ok(drawCalls.length > 0, "Expected at least one ctx.drawImage(...) call in src/renderer-overlay.js");
+  for (const args of drawCalls) {
+    assert.equal(
+      /\bMath\.(?:round|floor|ceil|trunc)\s*\(/.test(args) || /\|\s*0\b/.test(args),
+      false,
+      `ctx.drawImage(${args}) must not snap label coordinates to integer pixels (causes 1px stair-step jitter during zoom/orbit)`
+    );
+  }
+});
+
+test("Renderer ink invariant: architectural outlines use anti-aliased instanced quads instead of aliased gl.LINES", () => {
+  const rendererSrc = readSrc("renderer.js");
+  assert.equal(
+    /\bgl\.LINES\b/.test(rendererSrc),
+    false,
+    "src/renderer.js must not draw raw gl.LINES (causes binary aliased pixel-popping on ANGLE/D3D11 during zoom)"
+  );
+  assert.ok(
+    /drawArraysInstanced\s*\(\s*gl\.TRIANGLE_STRIP/.test(rendererSrc),
+    "src/renderer.js should render architectural ink lines via instanced anti-aliased TRIANGLE_STRIP quads"
+  );
+});

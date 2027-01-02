@@ -45,7 +45,9 @@ export class MapOverlayRenderer {
     if (!ctx) return;
 
     const { dpr, width, height, spatial, summary, options, worldExoSpawns, gpuMeshes, selectedRoomIdx, hoveredHit } = state;
-    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    const scaleX = (this.canvas && width > 0 && this.canvas.width > 0) ? (this.canvas.width / width) : dpr;
+    const scaleY = (this.canvas && height > 0 && this.canvas.height > 0) ? (this.canvas.height / height) : dpr;
+    ctx.setTransform(scaleX, 0, 0, scaleY, 0, 0);
     ctx.clearRect(0, 0, width, height);
 
     if (!spatial) return;
@@ -226,7 +228,7 @@ export class MapOverlayRenderer {
   }
 
   _getLabelSprite(title, customColor, catTag, catColor, isSelected, isHovered, hasCallout, dpr) {
-    const scale = Math.max(2, Math.min(3, dpr || 1));
+    const scale = Math.max(2, Math.min(3, Math.ceil((dpr || 1) * 1.5)));
     if (this._labelSpriteScale !== scale) {
       this._labelSpriteCache.clear();
       this._labelSpriteScale = scale;
@@ -237,22 +239,29 @@ export class MapOverlayRenderer {
 
     if (typeof document === "undefined") return null;
 
-    const titleFont = isSelected || isHovered
-      ? "600 11.5px system-ui, -apple-system, Segoe UI, sans-serif"
-      : "600 11px system-ui, -apple-system, Segoe UI, sans-serif";
+    // Consistent typography matching the architectural drafting workspace (never resizes on hover)
+    const isLandmark = Boolean(hasCallout || isSelected);
+    const titleFont = isLandmark
+      ? '700 12.5px "Inter", -apple-system, BlinkMacSystemFont, "Segoe UI", system-ui, sans-serif'
+      : '600 10.5px "IBM Plex Mono", ui-monospace, SFMono-Regular, Menlo, Consolas, monospace';
 
     const mctx = this.ctx;
     mctx.font = titleFont;
     const titleW = mctx.measureText(title).width;
-    const accentW = customColor ? 3 : 0;
-    const padL = 8;
-    const padR = 8;
-    const catW = catTag ? 12 : 0;
-    const totalW = Math.ceil(accentW + padL + catW + titleW + padR);
-    const pillH = 20;
-    const pad = 2;
-    const w = totalW + pad * 2;
-    const h = pillH + pad * 2;
+
+    const dotSlot = customColor ? 11 : 0;
+    const catBoxW = catTag ? 14 : 0;
+    const catGap = catTag ? 5 : 0;
+    const contentW = dotSlot + catBoxW + catGap + titleW;
+
+    const padX = isSelected ? 7 : 6;
+    const padY = isSelected ? 3 : 5;
+    const textH = isLandmark ? 15 : 13;
+    const innerW = Math.ceil(contentW + padX * 2);
+    const innerH = textH + padY * 2;
+    const margin = 4; // Generous transparent gutter for clean bilinear sub-pixel sampling
+    const w = innerW + margin * 2;
+    const h = innerH + margin * 2;
 
     const sc = document.createElement("canvas");
     sc.width = Math.ceil(w * scale);
@@ -262,52 +271,133 @@ export class MapOverlayRenderer {
 
     sctx.setTransform(scale, 0, 0, scale, 0, 0);
     sctx.textBaseline = "middle";
-
-    const x0 = pad;
-    const y0 = pad;
-    const textY = y0 + pillH * 0.5 + 0.5;
-
-    // Crisp Architectural Technical Callout Tag with sharp ink border & hard offset shadow
-    roundRectPath(sctx, x0 + 2, y0 + 2, totalW, pillH, 2.5);
-    sctx.fillStyle = "rgba(24, 24, 24, 0.16)";
-    sctx.fill();
-
-    roundRectPath(sctx, x0, y0, totalW, pillH, 2.5);
-    sctx.fillStyle = isSelected ? "#ffffff" : "rgba(250, 247, 240, 0.96)";
-    sctx.fill();
-
-    if (customColor) {
-      sctx.save();
-      roundRectPath(sctx, x0, y0, totalW, pillH, 2.5);
-      sctx.clip();
-      const wash = sctx.createLinearGradient(x0, 0, x0 + Math.min(totalW, 84), 0);
-      wash.addColorStop(0, hexToRgba(customColor, 0.18));
-      wash.addColorStop(1, hexToRgba(customColor, 0));
-      sctx.fillStyle = wash;
-      sctx.fillRect(x0, y0, totalW, pillH);
-      sctx.fillStyle = customColor;
-      sctx.fillRect(x0, y0, accentW, pillH);
-      sctx.restore();
-    }
-
-    roundRectPath(sctx, x0 + 0.5, y0 + 0.5, totalW - 1, pillH - 1, 2.5);
-    sctx.strokeStyle = isSelected ? "#c83b32" : "#1a1a1a";
-    sctx.lineWidth = isSelected ? 1.6 : 1.15;
-    sctx.stroke();
-
-    let curX = x0 + accentW + padL;
     sctx.textAlign = "left";
 
-    if (catTag) {
-      sctx.fillStyle = catColor || "#55504a";
-      sctx.font = "700 10px ui-monospace, SFMono-Regular, Consolas, monospace";
-      sctx.fillText(catTag, curX, textY);
-      curX += catW;
-    }
+    const x0 = margin;
+    const y0 = margin;
+    const cy = y0 + innerH * 0.5;
+    const textY = cy + 0.5;
+    let curX = x0 + padX;
 
-    sctx.fillStyle = isSelected ? "#c83b32" : (hasCallout ? "#181818" : "#3a3733");
-    sctx.font = titleFont;
-    sctx.fillText(title, curX, textY);
+    if (isSelected) {
+      // Selected room: compact dark architectural ink stamp matching the workspace header language
+      const pillH = 20;
+      const py = cy - pillH * 0.5;
+      roundRectPath(sctx, x0, py, innerW, pillH, 2.5);
+      sctx.fillStyle = "rgba(24, 24, 24, 0.94)";
+      sctx.fill();
+
+      roundRectPath(sctx, x0 + 0.5, py + 0.5, innerW - 1, pillH - 1, 2.5);
+      sctx.strokeStyle = customColor || "#17a598";
+      sctx.lineWidth = 1.15;
+      sctx.stroke();
+
+      if (customColor) {
+        sctx.beginPath();
+        sctx.arc(curX + 3.5, cy, 3.0, 0, TWO_PI);
+        sctx.fillStyle = customColor;
+        sctx.fill();
+        curX += dotSlot;
+      }
+
+      if (catTag) {
+        const tagY = cy - 6.5;
+        roundRectPath(sctx, curX, tagY, catBoxW, 13, 2);
+        sctx.fillStyle = catColor || "#7ea3b8";
+        sctx.fill();
+        sctx.fillStyle = "#181818";
+        sctx.font = '700 9px "IBM Plex Mono", ui-monospace, SFMono-Regular, Consolas, monospace';
+        sctx.textAlign = "center";
+        sctx.fillText(catTag, curX + catBoxW * 0.5, textY);
+        sctx.textAlign = "left";
+        curX += catBoxW + catGap;
+      }
+
+      sctx.fillStyle = "#faf7f0";
+      sctx.font = titleFont;
+      sctx.fillText(title, curX, textY);
+    } else {
+      // Native cartographic drafting lettering: inked directly onto the plan with a tight
+      // warm drafting-paper knockout halo so rooms & geometry stay unobstructed.
+      if (customColor) {
+        const dx = curX + 3.5;
+        sctx.beginPath();
+        sctx.arc(dx, cy, 4.9, 0, TWO_PI);
+        sctx.fillStyle = "rgba(248, 244, 234, 0.92)";
+        sctx.fill();
+
+        sctx.beginPath();
+        sctx.arc(dx, cy, 3.5, 0, TWO_PI);
+        sctx.fillStyle = "#181818";
+        sctx.fill();
+
+        sctx.beginPath();
+        sctx.arc(dx, cy, 2.5, 0, TWO_PI);
+        sctx.fillStyle = customColor;
+        sctx.fill();
+        curX += dotSlot;
+      }
+
+      if (catTag) {
+        const tagY = cy - 6.5;
+        roundRectPath(sctx, curX - 1.25, tagY - 1.25, catBoxW + 2.5, 15.5, 2.5);
+        sctx.fillStyle = "rgba(248, 244, 234, 0.92)";
+        sctx.fill();
+
+        roundRectPath(sctx, curX, tagY, catBoxW, 13, 2);
+        sctx.fillStyle = catColor || "#7ea3b8";
+        sctx.fill();
+        sctx.strokeStyle = "#181818";
+        sctx.lineWidth = 1;
+        sctx.stroke();
+
+        sctx.fillStyle = "#faf7f0";
+        sctx.font = '700 9px "IBM Plex Mono", ui-monospace, SFMono-Regular, Consolas, monospace';
+        sctx.textAlign = "center";
+        sctx.fillText(catTag, curX + catBoxW * 0.5, textY);
+        sctx.textAlign = "left";
+        curX += catBoxW + catGap;
+      }
+
+      sctx.font = titleFont;
+      sctx.lineJoin = "round";
+      sctx.lineCap = "round";
+      sctx.miterLimit = 2;
+
+      // Pass 1: subtle warm-paper buffer to separate ink lettering from crossing room lines
+      if (typeof sctx.strokeText === "function") {
+        sctx.strokeStyle = "rgba(245, 240, 227, 0.58)";
+        sctx.lineWidth = isLandmark ? 4.4 : 3.6;
+        sctx.strokeText(title, curX, textY);
+
+        // Pass 2: tight crisp warm-ivory collar for high contrast without boxy puffiness
+        sctx.strokeStyle = "rgba(250, 247, 240, 0.96)";
+        sctx.lineWidth = isLandmark ? 2.6 : 2.2;
+        sctx.strokeText(title, curX, textY);
+      }
+
+      // Pass 3: crisp archival drafting ink glyphs
+      sctx.fillStyle = isLandmark ? "#161412" : "#2c2824";
+      sctx.fillText(title, curX, textY);
+
+      // Subtle architectural underline rule on hover (zero width/layout shift)
+      if (isHovered) {
+        const uy = cy + (isLandmark ? 8.5 : 7.5);
+        sctx.beginPath();
+        sctx.moveTo(curX, uy);
+        sctx.lineTo(curX + titleW, uy);
+        sctx.strokeStyle = "rgba(250, 247, 240, 0.94)";
+        sctx.lineWidth = 3.2;
+        sctx.stroke();
+
+        sctx.beginPath();
+        sctx.moveTo(curX, uy);
+        sctx.lineTo(curX + titleW, uy);
+        sctx.strokeStyle = customColor || "#17a598";
+        sctx.lineWidth = 1.5;
+        sctx.stroke();
+      }
+    }
 
     if (this._labelSpriteCache.size >= 256) {
       this._labelSpriteCache.clear();
@@ -382,7 +472,8 @@ export class MapOverlayRenderer {
 
       const sprite = this._getLabelSprite(title, customColor, catTag, catColor, isSelected, isHovered, Boolean(info?.callout), dpr);
       if (sprite) {
-        ctx.drawImage(sprite.canvas, Math.round(sx - sprite.w * 0.5), Math.round(sy - sprite.h * 0.5), sprite.w, sprite.h);
+        // Keep exact sub-pixel coordinates (never Math.round) so labels glide smoothly with WebGL2 geometry
+        ctx.drawImage(sprite.canvas, sx - sprite.w * 0.5, sy - sprite.h * 0.5, sprite.w, sprite.h);
       }
     }
     ctx.restore();

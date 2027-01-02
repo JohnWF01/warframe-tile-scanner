@@ -156,11 +156,13 @@ function createMock2DContext(drawLog) {
     moveTo() {},
     lineTo() {},
     quadraticCurveTo() {},
+    arc() {},
     closePath() {},
     fill() {},
     stroke() {},
     clip() {},
     fillRect() {},
+    strokeText() {},
     fillText(txt) { drawLog.texts.push(txt); },
     createLinearGradient() { return { addColorStop() {} }; },
     drawImage(canvas, x, y, w, h) { drawLog.images.push({ canvas, x, y, w, h }); },
@@ -287,7 +289,39 @@ test("MapCanvasRenderer labelMode restricts Named to callouts/selection, caches 
     assert.equal(renderer._labelSpriteScale, 3);
     assert.ok(drawLog.texts.length > textsBefore, "DPR scale change must invalidate and re-rasterize sprites");
 
-    // 4. Regression (ee6f188): Fallback room geometry aligns Y to portalCenter[1] (not 0) and marks isFallback
+    // 4. Regression (a12c897 / b1c02b3): labels preserve exact sub-pixel coordinates during camera motion
+    //    (never integer-snapped via Math.round, which causes 1px stair-step jitter while zooming/orbiting)
+    //    and hover state never changes label sprite dimensions.
+    renderer.options.labelMode = "named";
+    renderer.selectedRoomIdx = null;
+    renderer.hoveredHit = null;
+    const fractionalPositions = [];
+    for (let step = 0; step < 5; step++) {
+      const vpStep = buildOrthoViewProjectionMatrix([30 + step * 0.17, 0, 0], step * 0.31, 44.5, 1.37 + step * 0.03, 1000, 600);
+      drawLog.images.length = 0;
+      renderer._drawLabels(renderer.octx, vpStep.mvp, 1000, 600, vpStep.zoom);
+      assert.equal(drawLog.images.length, 1);
+      const img = drawLog.images[0];
+      const expected = projectPoint3D(60, 0, 0, vpStep.mvp, 1000, 600);
+      assert.ok(Math.abs(img.x - (expected[0] - img.w * 0.5)) < 1e-6, `Label X snapped/drifted: got ${img.x}, expected ${expected[0] - img.w * 0.5}`);
+      assert.ok(Math.abs(img.y - (expected[1] - img.h * 0.5)) < 1e-6, `Label Y snapped/drifted: got ${img.y}, expected ${expected[1] - img.h * 0.5}`);
+      fractionalPositions.push({ x: img.x, y: img.y, w: img.w, h: img.h });
+    }
+    assert.ok(
+      fractionalPositions.some((p) => Math.abs(p.x - Math.round(p.x)) > 1e-3 || Math.abs(p.y - Math.round(p.y)) > 1e-3),
+      "Sub-pixel camera sweep must emit non-integer drawImage coordinates"
+    );
+
+    const idleW = fractionalPositions[0].w;
+    const idleH = fractionalPositions[0].h;
+    renderer.hoveredHit = { kind: "room", idx: 3 };
+    drawLog.images.length = 0;
+    renderer._drawLabels(renderer.octx, vp.mvp, 1000, 600, 1.0);
+    assert.equal(drawLog.images[0].w, idleW, "Hovering a room must not resize its label width");
+    assert.equal(drawLog.images[0].h, idleH, "Hovering a room must not resize its label height");
+    renderer.hoveredHit = null;
+
+    // 5. Regression (ee6f188): Fallback room geometry aligns Y to portalCenter[1] (not 0) and marks isFallback
     renderer.setLayout(spatial, summary, new Map());
     const fbItems = renderer.sceneItems.filter((it) => !it.isCap);
     assert.equal(fbItems.length, 4);
@@ -298,6 +332,41 @@ test("MapCanvasRenderer labelMode restricts Named to callouts/selection, caches 
     assert.equal(renderer.gpuMeshes.get("r:0")?.meanY, 12.5);
     assert.equal(renderer.gpuMeshes.get("r:1")?.meanY, -8.25);
     assert.equal(renderer.gpuMeshes.get("r:0")?.isFallback, true);
+
+    // 6. Regression: Camera zoom settle must decay monotonically with zero final-frame snap
+    renderer.width = 1440;
+    renderer.height = 900;
+    renderer.glDpr = 2;
+    renderer.cam = { tx: 0, ty: 0, tz: 0, yaw: 35, pitch: 44, zoom: 2.0 };
+    renderer.goal = { ...renderer.cam };
+    renderer.lastFrameMs = 0;
+    renderer._zoomAtScreen(180, 150, 1.35, false);
+
+    const dtMs = 1000 / 144;
+    let nowMs = 1000;
+    let prevStepPhysPx = Infinity;
+    let lastStepPhysPx = 0;
+    let steps = 0;
+    const maxPhysDim = Math.max(renderer.width, renderer.height) * renderer.glDpr;
+    while (steps < 500) {
+      const prevZoom = renderer.cam.zoom;
+      const needMore = renderer._stepCamera(nowMs);
+      const stepPhysPx = Math.abs(Math.log(renderer.cam.zoom) - Math.log(prevZoom)) * maxPhysDim;
+      if (steps > 20) {
+        assert.ok(
+          stepPhysPx <= prevStepPhysPx + 1e-6,
+          `Zoom deceleration spiked on frame ${steps}: ${stepPhysPx.toFixed(4)}px > prev ${prevStepPhysPx.toFixed(4)}px`
+        );
+      }
+      prevStepPhysPx = stepPhysPx;
+      lastStepPhysPx = stepPhysPx;
+      nowMs += dtMs;
+      steps++;
+      if (!needMore) break;
+    }
+    assert.ok(steps < 500, "Wheel zoom spring must settle cleanly within 500 frames");
+    assert.ok(lastStepPhysPx < 0.05, `Final settled frame moved ${lastStepPhysPx.toFixed(4)} physical px (expected < 0.05)`);
+    assert.equal(renderer.cam.zoom, renderer.goal.zoom, "Settled wheel zoom should align goal to cam without snapping");
   });
 });
 

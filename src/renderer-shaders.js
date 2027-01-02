@@ -219,21 +219,70 @@ void main() {
 
 export const LINE_VS = `#version 300 es
 precision highp float;
-layout(location = 0) in vec3 aPos;
+layout(location = 0) in vec3 aPos0;
 layout(location = 1) in float aItemId;
+layout(location = 2) in vec3 aPos1;
 uniform mat4 uMVP;
+uniform vec4 uViewport;   // x: widthPx, y: heightPx, z: lineWidthPx (physical px), w: depthBiasNdc
 uniform float uLineMode;  // 0 = primary/detail/corner ink, 2 = slab underside rims
 uniform float uLineAlpha; // Zoom-adaptive ink weight to prevent far-view ink collisions
 uniform sampler2D uItemTex;
 out vec4 vColor;
+out vec2 vLocalPx;        // x: along-segment px (0..segLen), y: signed perpendicular px
+out float vSegLenPx;
+out float vHalfW;
 void main() {
   int id = int(aItemId + 0.5);
   vec4 row2 = texelFetch(uItemTex, ivec2(id, 2), 0); // hi, floorAlpha, unused, visible
   if (row2.a < 0.5) {
     gl_Position = vec4(2.0, 2.0, 2.0, 1.0);
     vColor = vec4(0.0);
+    vLocalPx = vec2(0.0);
+    vSegLenPx = 0.0;
+    vHalfW = 0.0;
     return;
   }
+
+  vec4 c0 = uMVP * vec4(aPos0, 1.0);
+  vec4 c1 = uMVP * vec4(aPos1, 1.0);
+  vec2 vp = uViewport.xy;
+  vec2 p0 = (c0.xy * 0.5 + 0.5) * vp;
+  vec2 p1 = (c1.xy * 0.5 + 0.5) * vp;
+
+  vec2 d = p1 - p0;
+  float segLen = length(d);
+  if (segLen < 0.05) {
+    gl_Position = vec4(2.0, 2.0, 2.0, 1.0);
+    vColor = vec4(0.0);
+    vLocalPx = vec2(0.0);
+    vSegLenPx = 0.0;
+    vHalfW = 0.0;
+    return;
+  }
+
+  vec2 dir = d / segLen;
+  vec2 nrm = vec2(-dir.y, dir.x);
+
+  float halfW = uViewport.z * 0.5;
+  float aaPad = 0.85;
+  float extW = halfW + aaPad;
+  float capExt = 0.35 + aaPad;
+
+  // TRIANGLE_STRIP quad corners from gl_VertexID (0..3):
+  // 0: start,-  1: start,+  2: end,-  3: end,+
+  float endBit = float((gl_VertexID >> 1) & 1);
+  float side = (gl_VertexID & 1) == 0 ? -1.0 : 1.0;
+
+  float alongPx = mix(-capExt, segLen + capExt, endBit);
+  float perpPx = side * extW;
+
+  vec2 screenPx = p0 + dir * alongPx + nrm * perpPx;
+  vec2 ndcXY = (screenPx / vp) * 2.0 - 1.0;
+  float tAlong = clamp(alongPx / segLen, 0.0, 1.0);
+  // Subtle meter-calibrated forward Z bias prevents adjacent sloped ramps from clipping the AA
+  // feather while keeping lower-deck lines strictly hidden behind overhanging upper decks.
+  float ndcZ = mix(c0.z, c1.z, tAlong) - uViewport.w;
+
   if (uLineMode > 1.5) {
     // Crisp dark slab underside rim for ground separation
     vColor = vec4(0.145, 0.120, 0.100, uLineAlpha);
@@ -244,16 +293,32 @@ void main() {
     float a = hi > 0.7 ? max(uLineAlpha, 0.94) : uLineAlpha;
     vColor = vec4(inkRgb, a);
   }
-  gl_Position = uMVP * vec4(aPos, 1.0);
+
+  vLocalPx = vec2(alongPx, perpPx);
+  vSegLenPx = segLen;
+  vHalfW = halfW;
+  gl_Position = vec4(ndcXY, ndcZ, 1.0);
 }
 `;
 
 export const LINE_FS = `#version 300 es
 precision highp float;
 in vec4 vColor;
+in vec2 vLocalPx;
+in float vSegLenPx;
+in float vHalfW;
 out vec4 outColor;
 void main() {
-  outColor = vColor;
+  // Exact analytical anti-aliased distance field across width and beveled segment ends:
+  // completely eliminates binary 1px gl.LINES pixel-popping while zooming on D3D11/ANGLE.
+  float distPerp = abs(vLocalPx.y);
+  float distEnd = max(-vLocalPx.x, vLocalPx.x - vSegLenPx);
+  float aaPerp = 1.0 - smoothstep(vHalfW - 0.55, vHalfW + 0.55, distPerp);
+  float aaEnd = 1.0 - smoothstep(-0.10, 0.75, distEnd);
+  float cov = aaPerp * aaEnd;
+  float alpha = vColor.a * cov;
+  if (alpha < 0.004) discard;
+  outColor = vec4(vColor.rgb, alpha);
 }
 `;
 

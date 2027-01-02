@@ -75,7 +75,7 @@ export {
 const TOP_PITCH = 90;
 const MIN_PITCH = -90;
 const GROUND_PAN_MIN_PITCH = 20;
-const ZOOM_SPRING_OMEGA = 19;       // Critically damped log-zoom frequency (rad/s): C1 silky, zero overshoot
+const ZOOM_SPRING_OMEGA = 24;       // Critically damped log-zoom frequency (rad/s): C1 silky, zero overshoot, crisp stop
 const ZOOM_ANCHOR_DEADZONE_PX = 32; // Absorbs human hand micro-shakes while rolling the scroll wheel
 const ZOOM_GESTURE_HOLD_MS = 450;   // Keeps the same anchor across brief pauses when scrolling in & out
 const ZOOM_HOVER_SUPPRESS_MS = 160; // Prevents 1000Hz micro-shake hover raycasts & tooltip flicker mid-scroll
@@ -207,6 +207,16 @@ export class MapCanvasRenderer {
     this._initGL();
     this._bindEvents();
     this.resize();
+
+    // Invalidate label sprite cache once web fonts (Inter / IBM Plex Mono) finish loading
+    if (typeof document !== "undefined" && document.fonts && typeof document.fonts.ready?.then === "function") {
+      document.fonts.ready.then(() => {
+        if (this._overlayRenderer) {
+          this._overlayRenderer.clearCache();
+          if (this.spatial) this.scheduleRender();
+        }
+      });
+    }
   }
 
   _initGL() {
@@ -268,6 +278,7 @@ export class MapCanvasRenderer {
     this.lineProg = createProgram(gl, LINE_VS, LINE_FS);
     this.lineLoc = {
       uMVP: gl.getUniformLocation(this.lineProg, "uMVP"),
+      uViewport: gl.getUniformLocation(this.lineProg, "uViewport"),
       uLineMode: gl.getUniformLocation(this.lineProg, "uLineMode"),
       uLineAlpha: gl.getUniformLocation(this.lineProg, "uLineAlpha"),
       uItemTex: gl.getUniformLocation(this.lineProg, "uItemTex"),
@@ -314,7 +325,10 @@ export class MapCanvasRenderer {
     if (b.slabVao) gl.deleteVertexArray(b.slabVao);
     if (b.slabBuf) gl.deleteBuffer(b.slabBuf);
     if (b.slabIbo) gl.deleteBuffer(b.slabIbo);
-    if (b.lineVao) gl.deleteVertexArray(b.lineVao);
+    if (b.rimVao) gl.deleteVertexArray(b.rimVao);
+    if (b.detailLineVao) gl.deleteVertexArray(b.detailLineVao);
+    if (b.cornerLineVao) gl.deleteVertexArray(b.cornerLineVao);
+    if (b.majorLineVao) gl.deleteVertexArray(b.majorLineVao);
     if (b.lineBuf) gl.deleteBuffer(b.lineBuf);
   }
 
@@ -550,25 +564,38 @@ export class MapCanvasRenderer {
       return { vao, buf, ibo };
     };
 
-    const makeLineVao = (arr) => {
-      if (arr.length === 0) return { vao: null, buf: null };
+    const makeInstancedLineSliceVao = (buf, startVert, vertCount) => {
+      const segCount = (vertCount / 2) | 0;
+      if (!buf || segCount <= 0) return null;
+      const baseByteOffset = startVert * 16;
       const vao = gl.createVertexArray();
       gl.bindVertexArray(vao);
-      const buf = gl.createBuffer();
       gl.bindBuffer(gl.ARRAY_BUFFER, buf);
-      gl.bufferData(gl.ARRAY_BUFFER, arr, gl.STATIC_DRAW);
+      // Each instance reads one segment [p0(12B), id0(4B), p1(12B), id1(4B)] = 32 bytes
       gl.enableVertexAttribArray(0);
-      gl.vertexAttribPointer(0, 3, gl.FLOAT, false, 16, 0);
+      gl.vertexAttribPointer(0, 3, gl.FLOAT, false, 32, baseByteOffset);
+      gl.vertexAttribDivisor(0, 1);
       gl.enableVertexAttribArray(1);
-      gl.vertexAttribPointer(1, 1, gl.FLOAT, false, 16, 12);
+      gl.vertexAttribPointer(1, 1, gl.FLOAT, false, 32, baseByteOffset + 12);
+      gl.vertexAttribDivisor(1, 1);
+      gl.enableVertexAttribArray(2);
+      gl.vertexAttribPointer(2, 3, gl.FLOAT, false, 32, baseByteOffset + 16);
+      gl.vertexAttribDivisor(2, 1);
       gl.bindVertexArray(null);
-      return { vao, buf };
+      return vao;
     };
 
     const triG = makeFloorVao(triRaw, triVertTotal);
     const fbTriG = makeFloorVao(fbRaw, fbTriVertTotal);
     const slabG = makeSlabVao(slabRaw, slabIndices);
-    const lineG = makeLineVao(lineData);
+
+    let lineBuf = null;
+    if (lineData.length > 0) {
+      lineBuf = gl.createBuffer();
+      gl.bindBuffer(gl.ARRAY_BUFFER, lineBuf);
+      gl.bufferData(gl.ARRAY_BUFFER, lineData, gl.STATIC_DRAW);
+      gl.bindBuffer(gl.ARRAY_BUFFER, null);
+    }
 
     return {
       triVao: triG.vao,
@@ -582,16 +609,15 @@ export class MapCanvasRenderer {
       slabIbo: slabG.ibo,
       slabIndexCount,
       slabIndexType: slabUseU32 ? gl.UNSIGNED_INT : gl.UNSIGNED_SHORT,
-      lineVao: lineG.vao,
-      lineBuf: lineG.buf,
-      rimStart,
-      rimCount: rimVertTotal,
-      detailStart,
-      detailLineCount: detailLineVertTotal,
-      cornerStart,
-      cornerLineCount: cornerLineVertTotal,
-      majorStart,
-      lineCount: majorLineVertTotal,
+      lineBuf,
+      rimVao: makeInstancedLineSliceVao(lineBuf, rimStart, rimVertTotal),
+      rimSegCount: (rimVertTotal / 2) | 0,
+      detailLineVao: makeInstancedLineSliceVao(lineBuf, detailStart, detailLineVertTotal),
+      detailLineSegCount: (detailLineVertTotal / 2) | 0,
+      cornerLineVao: makeInstancedLineSliceVao(lineBuf, cornerStart, cornerLineVertTotal),
+      cornerLineSegCount: (cornerLineVertTotal / 2) | 0,
+      majorLineVao: makeInstancedLineSliceVao(lineBuf, majorStart, majorLineVertTotal),
+      majorLineSegCount: (majorLineVertTotal / 2) | 0,
     };
   }
 
@@ -1902,30 +1928,40 @@ export class MapCanvasRenderer {
       c.tz = lerp(c.tz, g.tz, alpha);
     }
 
-    const epsPos = Math.max(0.004, 0.05 / Math.max(0.2, c.zoom));
-    const zoomSettled = Math.abs(x1) < 0.0004 && Math.abs(v1) < 0.004;
+    const glDpr = this.glDpr || 1;
+    const maxPhysDim = Math.max(1000, this.width, this.height) * glDpr;
+    const epsPos = 0.015 / Math.max(0.2, c.zoom * glDpr);
+    const epsAngle = (0.02 / maxPhysDim) / DEG_TO_RAD;
+    const epsZoom = 0.025 / maxPhysDim;
+    const epsZoomVel = epsZoom * ZOOM_SPRING_OMEGA;
+    const zoomSettled = Math.abs(x1) < epsZoom && Math.abs(v1) < epsZoomVel;
     const settled =
       zoomSettled &&
       Math.abs(c.tx - g.tx) < epsPos &&
       Math.abs(c.ty - g.ty) < epsPos &&
       Math.abs(c.tz - g.tz) < epsPos &&
-      Math.abs(c.yaw - g.yaw) < 0.012 &&
-      Math.abs(c.pitch - g.pitch) < 0.012;
+      Math.abs(c.yaw - g.yaw) < epsAngle &&
+      Math.abs(c.pitch - g.pitch) < epsAngle;
 
     if (settled) {
       this._autoTransition = false;
-      c.zoom = g.zoom;
       this.zoomLogVel = 0;
-      c.yaw = g.yaw;
-      c.pitch = g.pitch;
       if (this.zoomAnchor) {
-        this._alignTargetToAnchor(this.zoomAnchor);
+        // Freehand wheel zoom: absorb sub-pixel residual into goal instead of snapping cam
+        // so 1px ink lines and MSAA coverage never subtly twitch when zooming stops.
+        g.zoom = c.zoom;
+        g.tx = c.tx;
+        g.ty = c.ty;
+        g.tz = c.tz;
         this.zoomAnchor = null;
       } else {
+        c.zoom = g.zoom;
         c.tx = g.tx;
         c.ty = g.ty;
         c.tz = g.tz;
       }
+      c.yaw = g.yaw;
+      c.pitch = g.pitch;
     }
 
     this._syncTargetArray();
@@ -2283,8 +2319,8 @@ export class MapCanvasRenderer {
       gl.drawArrays(gl.TRIANGLES, 0, 6);
     }
 
-    // 4. Zoom-Adaptive Architectural Ink Linework (1 single unified VAO bind for all 4 tiers!)
-    if (batch && batch.lineVao) {
+    // 4. Zoom-Adaptive Anti-Aliased Architectural Ink Linework (instanced screen-space quads)
+    if (batch && batch.lineBuf) {
       gl.useProgram(this.lineProg);
       gl.uniformMatrix4fv(this.lineLoc.uMVP, false, mvp);
       gl.activeTexture(gl.TEXTURE1);
@@ -2292,7 +2328,13 @@ export class MapCanvasRenderer {
       gl.uniform1i(this.lineLoc.uItemTex, 1);
       gl.depthMask(false);
       gl.depthFunc(gl.LEQUAL);
-      gl.bindVertexArray(batch.lineVao);
+
+      const glW = this.canvas.width;
+      const glH = this.canvas.height;
+      const dprScale = this.glDpr || 1;
+      const majorWidthPx = lerp(0.95, 1.15, closeT) * dprScale;
+      const secondaryWidthPx = lerp(0.82, 0.96, closeT) * dprScale;
+      const depthBiasNdc = 0.28 / Math.max(Z_HALF, vp.zHalf || Z_HALF);
 
       const detailAlpha = smooth01(clamp((zoom - 1.7) / 1.6, 0, 1)) * 0.92;
       const cornerAlpha = smooth01(clamp((zoom - 2.0) / 1.6, 0, 1)) * 0.90;
@@ -2300,31 +2342,39 @@ export class MapCanvasRenderer {
       const majorAlpha = lerp(0.76, 0.96, closeT);
 
       // 4a. Major slab underside rim lines (soft at overview zoom so 2px slabs never double-ink)
-      if (batch.rimCount > 0) {
+      if (batch.rimVao && batch.rimSegCount > 0) {
+        gl.uniform4f(this.lineLoc.uViewport, glW, glH, secondaryWidthPx, depthBiasNdc);
         gl.uniform1f(this.lineLoc.uLineMode, 2.0);
         gl.uniform1f(this.lineLoc.uLineAlpha, rimAlpha);
-        gl.drawArrays(gl.LINES, batch.rimStart, batch.rimCount);
+        gl.bindVertexArray(batch.rimVao);
+        gl.drawArraysInstanced(gl.TRIANGLE_STRIP, 0, 4, batch.rimSegCount);
       }
 
       // 4b. Small interior pillar/prop cutout outlines (fade out completely at far overview zoom)
-      if (detailAlpha > 0.01 && batch.detailLineCount > 0) {
+      if (detailAlpha > 0.01 && batch.detailLineVao && batch.detailLineSegCount > 0) {
+        gl.uniform4f(this.lineLoc.uViewport, glW, glH, secondaryWidthPx, depthBiasNdc);
         gl.uniform1f(this.lineLoc.uLineMode, 0.0);
         gl.uniform1f(this.lineLoc.uLineAlpha, detailAlpha);
-        gl.drawArrays(gl.LINES, batch.detailStart, batch.detailLineCount);
+        gl.bindVertexArray(batch.detailLineVao);
+        gl.drawArraysInstanced(gl.TRIANGLE_STRIP, 0, 4, batch.detailLineSegCount);
       }
 
       // 4c. Real vertical slab corner ink lines (fade in cleanly as slabs grow taller on screen)
-      if (cornerAlpha > 0.01 && batch.cornerLineCount > 0) {
+      if (cornerAlpha > 0.01 && batch.cornerLineVao && batch.cornerLineSegCount > 0) {
+        gl.uniform4f(this.lineLoc.uViewport, glW, glH, secondaryWidthPx, depthBiasNdc);
         gl.uniform1f(this.lineLoc.uLineMode, 0.0);
         gl.uniform1f(this.lineLoc.uLineAlpha, cornerAlpha);
-        gl.drawArrays(gl.LINES, batch.cornerStart, batch.cornerLineCount);
+        gl.bindVertexArray(batch.cornerLineVao);
+        gl.drawArraysInstanced(gl.TRIANGLE_STRIP, 0, 4, batch.cornerLineSegCount);
       }
 
       // 4d. Primary outer silhouettes & major architectural openings
-      if (batch.lineCount > 0) {
+      if (batch.majorLineVao && batch.majorLineSegCount > 0) {
+        gl.uniform4f(this.lineLoc.uViewport, glW, glH, majorWidthPx, depthBiasNdc);
         gl.uniform1f(this.lineLoc.uLineMode, 0.0);
         gl.uniform1f(this.lineLoc.uLineAlpha, majorAlpha);
-        gl.drawArrays(gl.LINES, batch.majorStart, batch.lineCount);
+        gl.bindVertexArray(batch.majorLineVao);
+        gl.drawArraysInstanced(gl.TRIANGLE_STRIP, 0, 4, batch.majorLineSegCount);
       }
     }
 
