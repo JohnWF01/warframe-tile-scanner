@@ -1466,10 +1466,10 @@ test("encodeShareHash, parseShareHash, and parseDirectLpInput round-trip compact
   assert.equal(parseDirectLpInput(""), null);
 });
 
-test("buildWorldMesh locks outlines to slabs, protects flat floor normals, and emits corners, creases & edge distances", () => {
+test("buildWorldMesh locks outlines to slabs, protects flat floor normals, and emits corners & edge distances", () => {
   const idMat = [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1];
   // 10m x 4m flat deck (y=0) joined seamlessly to a ~26.6 deg sloped ramp rising to y=2m
-  // Includes a close vertex notch (0.3m apart) that previously triggered simplifyLoop corner shortcuts.
+  // Includes a tight 0.2m notch vertex along the SW edge to confirm exact topological boundary tracing.
   const nav = {
     v: [
       0, 0,   // 0: flat SW

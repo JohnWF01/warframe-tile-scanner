@@ -5,7 +5,7 @@
  *
  * Modular architecture:
  * - ./renderer-palette.js  : color palette, room tints, and default camera/visual settings
- * - ./renderer-geometry.js : 3D math, picking, and topological navmesh/slab/outline/crease builder
+ * - ./renderer-geometry.js : 3D math, picking, and topological navmesh/slab/outline builder
  * - ./renderer-shaders.js  : GLSL ES 3.00 shaders & WebGL2 program helpers
  * - ./renderer-overlay.js  : HiDPI 2D canvas overlay for doors, Exolizers, and room callouts
  */
@@ -399,7 +399,7 @@ export class MapCanvasRenderer {
     const slabUseU32 = slabVertTotal > 65535;
     const slabIndices = slabUseU32 ? new Uint32Array(slabIndexCount) : new Uint16Array(slabIndexCount);
 
-    // Unified Line VBO: [rim | detail | corner | major] in a single VAO (eliminates 3 VAO binds/frame)
+    // Unified Line VBO: [rim | detail | corner | major] shared across instanced line VAOs
     const rimStart = 0;
     const detailStart = rimStart + rimVertTotal;
     const cornerStart = detailStart + detailLineVertTotal;

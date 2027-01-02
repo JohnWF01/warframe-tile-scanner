@@ -7,7 +7,6 @@
  *   are all derived from the exact same topological open boundary edges (zero shortcut lines).
  * - Flat horizontal floors stay strictly flat-normal (zero Gouraud "dent" shading), while
  *   sloped ramps smooth cleanly across curved faces.
- * - Interior dihedral creases highlight ramp/step transitions automatically.
  * - Per-triangle barycentric boundary altitudes supply exact meter-scale edge distances
  *   for razor-sharp architectural gouache edge pooling at any zoom level.
  */
@@ -762,7 +761,7 @@ function computeUsedVertexMetrics(triIdx, wx, wy, wz, nv) {
 
 /**
  * Builds world-space 3D triangle meshes (clean vs raw), exact topological 3D border & corner lines,
- * interior dihedral ramp creases, floor slab skirts, 3D AABB, and compact picking arrays.
+ * floor slab skirts, 3D AABB, and compact picking arrays.
  *
  * "Clean" removes small disconnected prop/crate floor islands (< min(8 m², 25% of largest island))
  * while keeping outlines and slabs 100% geometrically synchronized.

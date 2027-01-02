@@ -92,17 +92,6 @@ export function applyCategoryColors(customColors = {}) {
   CATEGORY_COLORS.DOOR = { stroke: doorHex, fill: hexToRgba(doorHex, 0.85), badge: doorHex };
 }
 
-export function hexToRgb01(hex) {
-  const clean = String(hex || "").replace("#", "");
-  if (clean.length !== 6) return [0.58, 0.64, 0.72];
-  const r = parseInt(clean.slice(0, 2), 16) / 255;
-  const g = parseInt(clean.slice(2, 4), 16) / 255;
-  const b = parseInt(clean.slice(4, 6), 16) / 255;
-  return Number.isFinite(r) && Number.isFinite(g) && Number.isFinite(b)
-    ? [r, g, b]
-    : [0.58, 0.64, 0.72];
-}
-
 function hexNib(code) {
   if (code >= 48 && code <= 57) return code - 48;
   if (code >= 65 && code <= 70) return code - 55;

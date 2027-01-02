@@ -289,7 +289,7 @@ test("MapCanvasRenderer labelMode restricts Named to callouts/selection, caches 
     assert.equal(renderer._labelSpriteScale, 3);
     assert.ok(drawLog.texts.length > textsBefore, "DPR scale change must invalidate and re-rasterize sprites");
 
-    // 4. Regression (a12c897 / b1c02b3): labels preserve exact sub-pixel coordinates during camera motion
+    // 4. Regression: labels preserve exact sub-pixel coordinates during camera motion
     //    (never integer-snapped via Math.round, which causes 1px stair-step jitter while zooming/orbiting)
     //    and hover state never changes label sprite dimensions.
     renderer.options.labelMode = "named";
@@ -321,7 +321,7 @@ test("MapCanvasRenderer labelMode restricts Named to callouts/selection, caches 
     assert.equal(drawLog.images[0].h, idleH, "Hovering a room must not resize its label height");
     renderer.hoveredHit = null;
 
-    // 5. Regression (ee6f188): Fallback room geometry aligns Y to portalCenter[1] (not 0) and marks isFallback
+    // 5. Regression: Fallback room geometry aligns Y to portalCenter[1] (not 0) and marks isFallback
     renderer.setLayout(spatial, summary, new Map());
     const fbItems = renderer.sceneItems.filter((it) => !it.isCap);
     assert.equal(fbItems.length, 4);

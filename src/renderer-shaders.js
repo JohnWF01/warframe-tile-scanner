@@ -4,7 +4,7 @@
  * - Hardware-bilinear cel-stepped overhead cast shadows (sampler2DShadow, 0ms while orbiting)
  * - Pure gouache floors with exact per-triangle boundary edge pooling & multi-deck height hierarchy
  * - Clean 2-band cutaway slabs (zero fake gradient halo, zero vertical self-shadow acne)
- * - 3-tier architectural ink linework: outer/corner ink, interior ramp creases, & slab underside rims
+ * - Multi-tier architectural ink linework: outer silhouettes, detail/corner ink, & slab underside rims
  * - Continuous 4x geometric log-LOD drafting grid with Moire attenuation & pitch fade
  */
 
@@ -159,7 +159,7 @@ void main() {
 
   if (uIsSlab > 0.5) {
     // Crisp 2-band architectural cutaway side wall:
-    // - Zero fake gradient topInk/topBevel halo (real GL_LINES ink borders & corner creases sit cleanly on top)
+    // - Crisp instanced ink borders & vertical corner lines sit cleanly on top
     // - Zero grazing-angle shadow map acne on vertical walls
     float bottomFrac = clamp(vNormal.y, 0.0, 1.0);
     vec2 horizN = vNormal.xz;
