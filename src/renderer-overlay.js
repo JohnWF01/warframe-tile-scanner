@@ -44,7 +44,7 @@ export class MapOverlayRenderer {
     const ctx = this.ctx;
     if (!ctx) return;
 
-    const { dpr, width, height, spatial, summary, options, worldExoSpawns, gpuMeshes, selectedRoomIdx, hoveredHit } = state;
+    const { dpr, width, height, spatial, summary, options, worldExoSpawns, worldDoors, gpuMeshes, selectedRoomIdx, hoveredHit } = state;
     const scaleX = (this.canvas && width > 0 && this.canvas.width > 0) ? (this.canvas.width / width) : dpr;
     const scaleY = (this.canvas && height > 0 && this.canvas.height > 0) ? (this.canvas.height / height) : dpr;
     ctx.setTransform(scaleX, 0, 0, scaleY, 0, 0);
@@ -55,7 +55,7 @@ export class MapOverlayRenderer {
     const doorScale = clamp(zoom / 3.2, 0.7, 1.45);
 
     if (options.doors) {
-      this._drawDoors(ctx, spatial.doors, selectedRoomIdx, mvp, width, height, doorScale);
+      this._drawDoors(ctx, worldDoors || spatial.doors, selectedRoomIdx, mvp, width, height, doorScale);
     }
 
     if (options.exos && worldExoSpawns.length > 0) {

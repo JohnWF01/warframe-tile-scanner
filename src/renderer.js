@@ -177,6 +177,7 @@ export class MapCanvasRenderer {
     this.navMap = new Map();
     this.gpuMeshes = new Map();
     this.worldExoSpawns = [];
+    this.worldDoors = [];
 
     // Interactive state
     this.selectedRoomIdx = null;
@@ -794,6 +795,7 @@ export class MapCanvasRenderer {
       it._rawSrc = null;
     }
     this._builtModes[modeKey] = true;
+    this._rebuildWorldDoors();
   }
 
   setCameraSettings(patch) {
@@ -1541,6 +1543,7 @@ export class MapCanvasRenderer {
     this.summary = null;
     this.navMap = new Map();
     this.worldExoSpawns = [];
+    this.worldDoors = [];
     this.selectedRoomIdx = null;
     this.selectedCapIdx = null;
     this.hoveredHit = null;
@@ -1559,6 +1562,66 @@ export class MapCanvasRenderer {
     this._itemTexDirty = true;
     this._rebuildWorldExoSpawns();
     this.scheduleRender();
+  }
+
+  _snapDoorY(door) {
+    const px = door.pos[0], py = door.pos[1], pz = door.pos[2];
+    const mA = this.gpuMeshes.get(`r:${door.from}`);
+    const mB = this.gpuMeshes.get(`r:${door.to}`);
+    const useClean = Boolean(this.options.clean);
+    const getTris = (gm) => {
+      if (!gm || gm.isFallback) return null;
+      const tris = useClean ? (gm.cleanPickTris || gm.pickTris) : (gm.pickTris || gm.cleanPickTris);
+      const count = useClean
+        ? (gm.cleanPickTris ? gm.cleanTriCount : gm.triCount)
+        : (gm.pickTris ? gm.triCount : gm.cleanTriCount);
+      return tris && count > 0 ? { tris, count } : null;
+    };
+    const pairs = [getTris(mA), getTris(mB)].filter(Boolean);
+    if (pairs.length === 0) return py;
+
+    // 1. Direct downward raycast from py + 1.5 hits the highest floor directly beneath the portal center
+    const startY = py + 1.5;
+    let bestT = Infinity;
+    for (let k = 0; k < pairs.length; k++) {
+      const t = rayIntersectsMesh(px, startY, pz, 0, -1, 0, pairs[k].tris, pairs[k].count, 30);
+      if (Number.isFinite(t) && t < bestT) bestT = t;
+    }
+    if (bestT < 30) return startY - bestT;
+
+    // 2. Fallback for small navmesh threshold gaps between rooms: nearest seam vertex within 8m XZ below py + 1.5
+    let bestY = null;
+    let bestScore = Infinity;
+    for (let k = 0; k < pairs.length; k++) {
+      const tris = pairs[k].tris;
+      for (let i = 0; i < tris.length; i += 3) {
+        const vx = tris[i], vy = tris[i + 1], vz = tris[i + 2];
+        if (vy > py + 1.5 || py - vy > 30) continue;
+        const dx = vx - px, dz = vz - pz;
+        const xz2 = dx * dx + dz * dz;
+        if (xz2 > 64) continue;
+        const score = Math.sqrt(xz2) + Math.max(0, py - vy) * 0.25;
+        if (score < bestScore) {
+          bestScore = score;
+          bestY = vy;
+        }
+      }
+    }
+    return bestY !== null ? bestY : py;
+  }
+
+  _rebuildWorldDoors() {
+    const doors = this.spatial?.doors;
+    if (!doors || doors.length === 0) {
+      this.worldDoors = [];
+      return;
+    }
+    this.worldDoors = doors.map((d) => {
+      const snappedY = this._snapDoorY(d);
+      return snappedY === d.pos[1]
+        ? d
+        : { ...d, pos: [d.pos[0], snappedY, d.pos[2]] };
+    });
   }
 
   _rebuildWorldExoSpawns() {
@@ -1645,6 +1708,7 @@ export class MapCanvasRenderer {
     if (patch && "clean" in patch && patch.clean !== prevClean && this.spatial) {
       this._ensureModeBuilt(Boolean(this.options.clean));
       this._syncModeBounds(Boolean(this.options.clean));
+      this._rebuildWorldDoors();
       const nextMeanY = this._recomputeLayoutBounds();
       if (nextMeanY !== null) this.layoutMeanY = nextMeanY;
     }

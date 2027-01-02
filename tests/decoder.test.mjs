@@ -1756,6 +1756,33 @@ test("MapCanvasRenderer guards 3-finger touch pinch and clears wheel zoom veloci
     assert.equal(r.goal.zoom, r.cam.zoom, "Pressing '-' must sync goal.zoom to current zoom");
     r._stepCamera(1200);
     assert.ok(r.cam.zoom < preZoom, `Keyboard '-' must zoom out immediately (pre=${preZoom}, after=${r.cam.zoom})`);
+
+    // 3. Elevated outdoor portal doors snap down onto the connected rooms' walkable floor surface
+    const grnPack = readGzJson("data/levels/Grineer.json.gz");
+    const navBounds = readGzJson("data/nav-bounds.json.gz");
+    const manifest = JSON.parse(fs.readFileSync(path.join(DATA_DIR, "manifest.json"), "utf8"));
+    const levelPath = "/Lotus/Levels/Proc/Grineer/GrineerForestExcavation";
+    const levelDef = grnPack[levelPath];
+    const dec = decodeLpCode("MsItWoNEbMClANVK9a7bcHCEAQgAAAAA", levelPath, levelDef);
+    const sp = solveSpatialLayout(dec.layout, levelDef, (pf) => navBounds[manifest.navAliases?.[pf] || pf] || null).spatial;
+    const navMap = new Map();
+    const packCache = new Map();
+    for (const rm of sp.rooms) {
+      const target = manifest.navAliases?.[rm.prefab] || rm.prefab;
+      const prefix = target.replace(/^\/+/, "").split("/").slice(0, 3).join("/");
+      const packKey = manifest.navPrefixes[prefix];
+      const fname = packKey && manifest.navPacks[packKey];
+      if (!fname) continue;
+      if (!packCache.has(fname)) packCache.set(fname, readGzJson(path.join(DATA_DIR, "nav", fname)));
+      const pack = packCache.get(fname);
+      if (pack[target]) navMap.set(rm.prefab, pack[target]);
+    }
+    r.setLayout(sp, null, navMap);
+    assert.equal(r.worldDoors.length, sp.doors.length);
+    const d0RawY = sp.doors[0].pos[1];
+    const d0SnapY = r.worldDoors[0].pos[1];
+    assert.ok(d0RawY - d0SnapY > 10, `Outdoor canyon portal door should snap down onto floor (raw=${d0RawY}, snapped=${d0SnapY})`);
+    assert.ok(Math.abs(d0SnapY - 24.35) < 1.5, `Snapped door Y should sit on walkable floor (~24.35m, got ${d0SnapY})`);
   } finally {
     globalThis.window = prevWin;
     globalThis.document = prevDoc;
