@@ -1782,7 +1782,7 @@ test("MapCanvasRenderer guards 3-finger touch pinch and clears wheel zoom veloci
     const d0RawY = sp.doors[0].pos[1];
     const d0SnapY = r.worldDoors[0].pos[1];
     assert.ok(d0RawY - d0SnapY > 10, `Outdoor canyon portal door should snap down onto floor (raw=${d0RawY}, snapped=${d0SnapY})`);
-    assert.ok(Math.abs(d0SnapY - 24.35) < 1.5, `Snapped door Y should sit on walkable floor (~24.35m, got ${d0SnapY})`);
+    assert.ok(Math.abs(d0SnapY - 25.6) < 1.0, `Snapped door Y should hover ~1.25m above walkable floor (~25.6m, got ${d0SnapY})`);
   } finally {
     globalThis.window = prevWin;
     globalThis.document = prevDoc;

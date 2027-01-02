@@ -1580,6 +1580,10 @@ export class MapCanvasRenderer {
     const pairs = [getTris(mA), getTris(mB)].filter(Boolean);
     if (pairs.length === 0) return py;
 
+    // Place door markers cleanly at doorway chest height (~1.25m) above the seam floor
+    // so they never sit buried inside the slab gap nor float 15m up on tall outdoor portals.
+    const DOOR_HOVER_Y = 1.25;
+
     // 1. Direct downward raycast from py + 1.5 hits the highest floor directly beneath the portal center
     const startY = py + 1.5;
     let bestT = Infinity;
@@ -1587,27 +1591,38 @@ export class MapCanvasRenderer {
       const t = rayIntersectsMesh(px, startY, pz, 0, -1, 0, pairs[k].tris, pairs[k].count, 30);
       if (Number.isFinite(t) && t < bestT) bestT = t;
     }
-    if (bestT < 30) return startY - bestT;
+    if (bestT < 30) return (startY - bestT) + DOOR_HOVER_Y;
 
-    // 2. Fallback for small navmesh threshold gaps between rooms: nearest seam vertex within 8m XZ below py + 1.5
-    let bestY = null;
-    let bestScore = Infinity;
+    // 2. Prefer near-doorway floor vertices (<= 6m XZ, within 4.5m below portal) so multi-deck
+    //    lower floors underneath a doorway never pull the marker down; fall back to <= 8m XZ / 30m
+    //    drop for tall outdoor canyon portals.
+    let nearY = null;
+    let nearDist2 = Infinity;
+    let farY = null;
+    let farScore = Infinity;
     for (let k = 0; k < pairs.length; k++) {
       const tris = pairs[k].tris;
       for (let i = 0; i < tris.length; i += 3) {
         const vx = tris[i], vy = tris[i + 1], vz = tris[i + 2];
-        if (vy > py + 1.5 || py - vy > 30) continue;
+        const dy = py - vy;
+        if (dy < -1.5 || dy > 30) continue;
         const dx = vx - px, dz = vz - pz;
         const xz2 = dx * dx + dz * dz;
-        if (xz2 > 64) continue;
-        const score = Math.sqrt(xz2) + Math.max(0, py - vy) * 0.25;
-        if (score < bestScore) {
-          bestScore = score;
-          bestY = vy;
+        if (dy <= 4.5 && xz2 <= 36 && xz2 < nearDist2) {
+          nearDist2 = xz2;
+          nearY = vy;
+        }
+        if (xz2 <= 64) {
+          const score = Math.sqrt(xz2) + Math.max(0, dy) * 0.25;
+          if (score < farScore) {
+            farScore = score;
+            farY = vy;
+          }
         }
       }
     }
-    return bestY !== null ? bestY : py;
+    const floorY = nearY !== null ? nearY : farY;
+    return floorY !== null ? floorY + DOOR_HOVER_Y : py;
   }
 
   _rebuildWorldDoors() {
