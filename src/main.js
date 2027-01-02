@@ -889,10 +889,7 @@ async function bootstrap() {
     const parsedInput = parseDirectLpInput(rawInput);
     if (!parsedInput) {
       const onLanding = !landingView.classList.contains("hidden");
-      if (onLanding) {
-        cancelActiveScan();
-        resolveSeq++;
-        clearPendingRun();
+      if (onLanding && !activeScanAbort && !pendingRunKey) {
         landingProgress.classList.add("hidden");
         landingStatus.textContent = "Paste a valid /Lotus/Levels/Proc/<Region>/<Mission>/<code>.lp line.";
         landingStatus.className = "landing-status error";
@@ -1649,6 +1646,7 @@ async function bootstrap() {
     const a = document.createElement("a");
     a.href = url;
     a.download = "room-names.json";
+    a.addEventListener("click", (ev) => ev.stopPropagation());
     document.body.appendChild(a);
     a.click();
     setTimeout(() => {
@@ -1657,6 +1655,7 @@ async function bootstrap() {
     }, 1000);
     showToast("Exported room-names.json");
   });
+  importRoomNamesInput.addEventListener("click", (ev) => ev.stopPropagation());
   btnImportRoomNames.addEventListener("click", () => {
     setRoomNamesError("");
     disarmResetConfirm();

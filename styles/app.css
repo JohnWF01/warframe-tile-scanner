@@ -3582,7 +3582,8 @@ button.active {
 }
 
 @media (max-height: 540px) and (min-width: 641px) {
-  .stage.has-room-editor .breakdown-hud {
+  .stage.has-room-editor .breakdown-hud,
+  .stage.has-room-editor .breakdown-hud.is-expanded {
     max-height: calc(100% - 28px);
   }
   .room-editor-pop {
