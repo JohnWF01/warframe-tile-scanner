@@ -1416,16 +1416,17 @@ button.active {
 
 .tm-header {
   position: relative;
-  display: grid;
-  grid-template-columns: minmax(0, 1fr) auto;
+  display: flex;
   align-items: center;
+  justify-content: space-between;
   gap: 12px;
-  padding: 10px 10px 10px 13px;
+  padding: 10px 12px 10px 13px;
   background: var(--ink);
   color: #ffffff;
 }
 
 .tm-head-main {
+  flex: 1;
   min-width: 0;
   display: flex;
   flex-direction: column;
@@ -1452,9 +1453,8 @@ button.active {
   text-transform: uppercase;
   color: #ffffff;
   line-height: 1.15;
-  white-space: nowrap;
-  overflow: hidden;
-  text-overflow: ellipsis;
+  overflow-wrap: break-word;
+  text-wrap: balance;
 }
 
 .tm-head-right {
