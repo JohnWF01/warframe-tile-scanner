@@ -289,7 +289,28 @@ test("renderBreakdownHud orders rooms along S->E path, formats Cascade Exos, and
   assert.equal(rows.length, 3);
   assert.equal(rows[0].querySelectorAll(".tm-pip").length, 7);
   assert.equal(rows[2].classList.contains("active"), true);
-  // Non-Cascade mission with no custom rooms renders empty prompt without Exo hero
+  // Mobile HUD toggle reflects mobileExpanded state and omits room-count badge when Exos badge is present
+  assert.equal(hud.classList.contains("is-expanded"), false);
+  assert.equal(hud.querySelector(".tm-toggle-btn")?.getAttribute("aria-expanded"), "false");
+  assert.equal(hud.querySelector(".tm-room-count"), null);
+
+  renderBreakdownHud(hud, { region: "Zariman" }, spatial, summary, nodeInfo, { selectedRoomIdx: 1, mobileExpanded: true });
+  assert.equal(hud.classList.contains("is-expanded"), true);
+  assert.equal(hud.querySelector(".tm-toggle-btn")?.getAttribute("aria-expanded"), "true");
+
+  // Non-Cascade mission with named rooms renders compact mobile room-count badge
+  renderBreakdownHud(
+    hud,
+    { region: "Zariman" },
+    { levelPath: "/Lotus/Levels/Proc/Zariman/ZarimanMobileDefense", region: "Zariman", mission: "ZarimanMobileDefense", rooms: [{ idx: 0, cat: "I", name: "Habitat" }, { idx: 1, cat: "I", name: "Hall" }], mainPathOrder: [0, 1] },
+    { isCascadeLevel: false, hasExoSpawns: false, totalExos: null, roomInfos: [{ callout: "Habitat", exos: null, color: null }, { callout: "Hall", exos: null, color: null }] },
+    null
+  );
+  assert.equal(hud.innerHTML.includes("tm-hero-exo"), false);
+  assert.ok(hud.innerHTML.includes(`class="tm-room-count mono"`));
+  assert.equal(hud.querySelector(".tm-room-count")?.getAttribute("aria-label"), "2 rooms");
+
+  // Non-Cascade mission with no custom rooms renders empty prompt without Exo hero or room-count badge
   renderBreakdownHud(
     hud,
     { region: "Grineer" },
@@ -298,6 +319,7 @@ test("renderBreakdownHud orders rooms along S->E path, formats Cascade Exos, and
     null
   );
   assert.equal(hud.innerHTML.includes("tm-hero-exo"), false);
+  assert.equal(hud.querySelector(".tm-room-count"), null);
   assert.ok(hud.innerHTML.includes("Click any room to label or color."));
 });
 

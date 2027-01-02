@@ -833,3 +833,58 @@ test("LiveBridge pivots on watcher restart during connecting/401, retry() prefer
   assert.equal(retryBridge.port, freshCreds.port);
   retryBridge.disconnect();
 });
+
+test("LiveBridge suppresses redundant onStatus and sessionStorage writes on unchanged idle long-polls", async () => {
+  const storage = createFakeStorage();
+  let tabWrites = 0;
+  const tabStorage = {
+    map: new Map(),
+    getItem(k) { return this.map.has(k) ? this.map.get(k) : null; },
+    setItem(k, v) { tabWrites++; this.map.set(k, String(v)); },
+    removeItem(k) { this.map.delete(k); },
+  };
+  const statuses = [];
+  let pollCount = 0;
+  let resolvePoll4;
+  const poll4Reached = new Promise((r) => { resolvePoll4 = r; });
+  const bridge = new LiveBridge({
+    onStatus: (s) => statuses.push({ status: s.status, detail: s.detail }),
+    fetchImpl: async (_url, { signal }) => {
+      pollCount++;
+      if (pollCount <= 2) {
+        return { ok: true, status: 200, json: async () => ({ v: LATEST_WATCHER_VERSION, seq: 0, lp: null, node: null }) };
+      }
+      if (pollCount === 3) {
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            v: LATEST_WATCHER_VERSION,
+            seq: 1,
+            lp: "/Lotus/Levels/Proc/Zariman/ZarimanDirectionalSurvival/LHIY24AVdiCs6FQZsHnMRFgZUAyIQABAAAQBAA.lp",
+            node: "SolNode232",
+          }),
+        };
+      }
+      resolvePoll4();
+      return new Promise((_, reject) => {
+        signal.addEventListener("abort", () => reject(Object.assign(new Error("aborted"), { name: "AbortError" })), { once: true });
+      });
+    },
+    storage,
+    tabStorage,
+  });
+
+  bridge.connect({ port: 51234, token: "abcdefghijklmnop" }, { persist: false });
+  await poll4Reached;
+
+  // Poll 1: connecting -> connected (waiting); Poll 2: unchanged -> suppressed; Poll 3: lp arrived -> Watching EE.log
+  assert.equal(pollCount, 4);
+  assert.deepEqual(statuses, [
+    { status: "connecting", detail: "Connecting to local watcher…" },
+    { status: "connected", detail: "Watching EE.log (waiting for mission…)" },
+    { status: "connected", detail: "Watching EE.log" },
+  ]);
+  assert.equal(tabWrites, 1, "tabStorage should be written once on initial connected transition, not every idle poll");
+  bridge.disconnect();
+});

@@ -17,7 +17,7 @@ import {
 import { decodeCustomBase64, decodeLpCode, solveSpatialLayout, computeMainPath } from "../src/lp-decoder.js";
 import { predictGuaranteedNavPack, StaticMapStore } from "../src/data-store.js";
 import { hexToRgba, RoomLabelStore } from "../src/room-labels.js";
-import { buildOrthoViewProjectionMatrix, buildWorldMesh, computeCameraBasis, projectPoint3D, wrapAngleDelta } from "../src/renderer.js";
+import { buildOrthoViewProjectionMatrix, buildWorldMesh, computeCameraBasis, MapCanvasRenderer, projectPoint3D, wrapAngleDelta } from "../src/renderer.js";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const ROOT = path.resolve(__dirname, "..");
@@ -1380,7 +1380,7 @@ test("renderer resizes on devicePixelRatio matchMedia change", async () => {
     globalThis.window.devicePixelRatio = 2;
     for (const fn of [...queries[0].listeners]) fn();
 
-    assert.equal(fakeCanvas.width, 1500); // capped at 1.5x glDpr
+    assert.equal(fakeCanvas.width, 2000); // sharp native 2.0x glDpr (zero CSS upscaling)
     assert.equal(renderer.overlay.width, 2000); // sharp 2.0x overlay dpr
     assert.equal(queries.length, 2);
     assert.equal(queries[1].query, "(resolution: 2dppx)");
@@ -1464,4 +1464,330 @@ test("encodeShareHash, parseShareHash, and parseDirectLpInput round-trip compact
   assert.equal(parseDirectLpInput("hello world"), null);
   assert.equal(parseDirectLpInput("https://example.com/#foo=bar"), null);
   assert.equal(parseDirectLpInput(""), null);
+});
+
+test("buildWorldMesh locks outlines to slabs, protects flat floor normals, and emits corners & edge distances", () => {
+  const idMat = [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1];
+  // 10m x 4m flat deck (y=0) joined seamlessly to a ~26.6 deg sloped ramp rising to y=2m
+  // Includes a tight 0.2m notch vertex along the SW edge to confirm exact topological boundary tracing.
+  const nav = {
+    v: [
+      0, 0,   // 0: flat SW
+      10, 0,  // 1: flat SE
+      10, 4,  // 2: flat/ramp hinge E
+      0, 4,   // 3: flat/ramp hinge W
+      0, 8,   // 4: ramp NW (y=2)
+      10, 8,  // 5: ramp NE (y=2)
+      0.2, 0, // 6: tight 0.2m notch vertex along SW edge
+    ],
+    vy: [0, 0, 0, 0, 2, 2, 0],
+    t: [
+      0, 6, 3,   // flat left sliver
+      6, 1, 2,   // flat main tri A
+      6, 2, 3,   // flat main tri B
+      3, 2, 5,   // sloped ramp tri A
+      3, 5, 4,   // sloped ramp tri B
+    ],
+    b: [[0, 1, 2, 5, 4, 3, 0]], // Intentionally coarser than mesh to confirm topology wins
+  };
+
+  const mesh = buildWorldMesh(nav, idMat, "clean");
+  const c = mesh.clean;
+  assert.ok(c.triVertCount === 15);
+  assert.equal(c.triEdgeDist.length, c.triVertCount * 3);
+
+  // 1. Flat deck triangles (first 3 triangles = 9 verts) must keep strictly upright [0, 1, 0] normals
+  //    despite sharing the hinge vertices (2, 3) with the 26.6 deg sloped ramp
+  for (let i = 0; i < 9; i++) {
+    const off = i * 6 + 3;
+    assert.equal(c.triVerts[off], 0, `Flat floor vertex ${i} nx should be 0`);
+    assert.equal(c.triVerts[off + 1], 1, `Flat floor vertex ${i} ny should be 1`);
+    assert.equal(c.triVerts[off + 2], 0, `Flat floor vertex ${i} nz should be 0`);
+  }
+
+  // 2. Open floors must emit zero interior wireframe diagonal crease lines
+  assert.equal(c.creaseLines, undefined, "Interior wireframe creaseLines should not be emitted");
+
+  // 3. Top borders in c.lines must match slab top edges 1:1 (including the 0.2m notch),
+  //    and vertical slab corners should appear only on real >= 55 deg corners (>= 0.35m edges), not micro-notches
+  const quant = (x, y, z) => `${Math.round(x * 100)},${Math.round(y * 100)},${Math.round(z * 100)}`;
+  const segKey = (x0, y0, z0, x1, y1, z1) => {
+    const a = quant(x0, y0, z0);
+    const b = quant(x1, y1, z1);
+    return a < b ? `${a}|${b}` : `${b}|${a}`;
+  };
+  const slabTopEdges = new Set();
+  for (let i = 0; i < c.slabVerts.length; i += 36) {
+    // Each slab quad starts with Tri 1: top0 (0..2), top1 (6..8)
+    slabTopEdges.add(segKey(
+      c.slabVerts[i], c.slabVerts[i + 1], c.slabVerts[i + 2],
+      c.slabVerts[i + 6], c.slabVerts[i + 7], c.slabVerts[i + 8]
+    ));
+  }
+  let topLineMatches = 0;
+  for (let i = 0; i < c.lines.length; i += 6) {
+    const x0 = c.lines[i], y0 = c.lines[i + 1], z0 = c.lines[i + 2];
+    const x1 = c.lines[i + 3], y1 = c.lines[i + 4], z1 = c.lines[i + 5];
+    assert.ok(slabTopEdges.has(segKey(x0, y0, z0, x1, y1, z1)), "Top outline segment must match an exact slab top edge");
+    topLineMatches++;
+  }
+  assert.equal(topLineMatches, slabTopEdges.size, "Every slab top edge must have a matching top ink outline");
+  // The 0.2m notch on SW skips corner-tagging; the other 3 major 90-deg corners emit vertical corner ink lines in cornerLines
+  let verticalCorners = 0;
+  for (let i = 0; i < c.cornerLines.length; i += 6) {
+    const x0 = c.cornerLines[i], y0 = c.cornerLines[i + 1], z0 = c.cornerLines[i + 2];
+    const x1 = c.cornerLines[i + 3], y1 = c.cornerLines[i + 4], z1 = c.cornerLines[i + 5];
+    assert.ok(Math.hypot(x1 - x0, z1 - z0) < 1e-4 && Math.abs(y1 - y0) > 1.0, "cornerLines must be vertical slab corners");
+    verticalCorners++;
+  }
+  assert.equal(verticalCorners, 3, `Expected 3 real >= 0.35m rectangular vertical corners (excluding 0.2m notch), got ${verticalCorners}`);
+
+  // 4. Exact per-triangle boundary distances must be finite, non-negative, and never all-zero on opposite vertices
+  for (let i = 0; i < c.triEdgeDist.length; i++) {
+    assert.ok(Number.isFinite(c.triEdgeDist[i]) && c.triEdgeDist[i] >= 0);
+  }
+  // Check that at least one opposite vertex has altitude ~4m (deck width) rather than 0
+  let maxFiniteAlt = 0;
+  for (let i = 0; i < c.triEdgeDist.length; i++) {
+    if (c.triEdgeDist[i] < 50 && c.triEdgeDist[i] > maxFiniteAlt) maxFiniteAlt = c.triEdgeDist[i];
+  }
+  assert.ok(maxFiniteAlt >= 3.5, `Expected exact perpendicular deck altitude >= 3.5m, got ${maxFiniteAlt}`);
+});
+
+test("buildMeshBVH / rayIntersectsBVH matches brute-force rayIntersectsMesh across oblique & axis-aligned rays", async () => {
+  const { buildMeshBVH, rayIntersectsBVH, rayIntersectsMesh, projectPoint3DInto } = await import("../src/renderer-geometry.js");
+  const { applyCategoryColors, getCategoryColorsVersion, writeHexRgbBytes } = await import("../src/renderer-palette.js");
+
+  // Multi-deck 8x8 grid (2 stacked layers = 256 triangles > 32 BVH threshold)
+  const tris = [];
+  for (const yBase of [0, 6.5]) {
+    for (let gx = 0; gx < 8; gx++) {
+      for (let gz = 0; gz < 8; gz++) {
+        const x0 = gx * 4, z0 = gz * 4;
+        const x1 = x0 + 4, z1 = z0 + 4;
+        const yTilt = yBase + (gx === 3 ? 1.2 : 0);
+        tris.push(x0, yBase, z0, x1, yTilt, z0, x1, yTilt, z1);
+        tris.push(x0, yBase, z0, x1, yTilt, z1, x0, yBase, z1);
+      }
+    }
+  }
+  const triCount = tris.length / 9;
+  const bruteTris = new Float32Array(tris);
+  const bvhTris = new Float32Array(tris);
+  const bvh = buildMeshBVH(bvhTris, triCount);
+  assert.ok(bvh && bvh.bounds.length > 0 && bvh.meta.length > 0, "BVH should be constructed for 256-tri mesh");
+
+  // Test oblique rays, strict vertical top-down rays (dx=dz=0), and misses
+  const testRays = [
+    [16, 50, 16, 0, -1, 0],
+    [14, 50, 18, 0, -1, 0],
+    [-20, 40, -20, 0.5, -0.7, 0.51],
+    [50, 40, 50, -0.45, -0.8, -0.39],
+    [100, 50, 100, 0, -1, 0], // miss
+    [16, 3.2, -10, 0, 0, 1],  // horizontal between decks (miss)
+  ];
+  for (let gx = -1; gx <= 9; gx++) {
+    for (let gz = -1; gz <= 9; gz++) {
+      const len = Math.hypot(0.32, -0.88, 0.35);
+      testRays.push([gx * 3.7 - 12, 42, gz * 3.7 - 12, 0.32 / len, -0.88 / len, 0.35 / len]);
+    }
+  }
+
+  for (const [ox, oy, oz, dx, dy, dz] of testRays) {
+    const tBrute = rayIntersectsMesh(ox, oy, oz, dx, dy, dz, bruteTris, triCount, 5000);
+    const tBvh = rayIntersectsBVH(ox, oy, oz, dx, dy, dz, bvhTris, bvh, 5000);
+    assert.ok(
+      Math.abs(tBrute - tBvh) < 1e-4,
+      `BVH mismatch for ray (${ox},${oy},${oz})->(${dx},${dy},${dz}): brute=${tBrute}, bvh=${tBvh}`
+    );
+  }
+
+  // Zero-alloc projection parity
+  const vp = buildOrthoViewProjectionMatrix([10, 2, -5], 35, 44, 2.5, 1280, 720);
+  const pArr = projectPoint3D(14, 6, -2, vp.mvp, 1280, 720);
+  const pBuf = new Float64Array(4);
+  projectPoint3DInto(14, 6, -2, vp.mvp, 1280, 720, pBuf);
+  for (let i = 0; i < 4; i++) assert.ok(Math.abs(pArr[i] - pBuf[i]) < 1e-9);
+
+  // Zero-alloc hex byte parser & palette version counter
+  const out = new Uint8Array(6);
+  writeHexRgbBytes("#7ea3b8", out, 0);
+  assert.deepEqual([...out.slice(0, 3)], [0x7e, 0xa3, 0xb8]);
+  writeHexRgbBytes("bad", out, 3);
+  assert.deepEqual([...out.slice(3, 6)], [148, 163, 184]);
+  const vBefore = getCategoryColorsVersion();
+  applyCategoryColors({});
+  assert.equal(getCategoryColorsVersion(), vBefore + 1);
+});
+
+test("log-parser preserves host Sanctuary Onslaught DarkSectorSpawn node across zones without leaking to non-DarkSector", async () => {
+  const log = [
+    "10.000 Sys [Info]: launching level for SolNode802 (/Lotus/Levels/DarkSectors/DarkSectorSpawn.level)",
+    "15.000 Sys [Info]: /Lotus/Levels/Proc/Grineer/GrineerAsteroidDarkSector/G0QA1111.lp",
+    "45.000 Sys [Info]: /Lotus/Levels/Proc/Corpus/CorpusShipDarkSector/C0QA2222.lp",
+    "75.000 Sys [Info]: /Lotus/Levels/Proc/Orokin/OrokinTowerDarkSector/O0QA3333.lp",
+    "95.000 Sys [Info]: /Lotus/Levels/Proc/Hub/RelayStationHubTwoB/R0QA4444.lp",
+  ].join("\n");
+
+  const full = parseLogText(log);
+  assert.equal(full.runs.length, 4);
+  assert.equal(full.runs[0].nodeId, "SolNode802");
+  assert.equal(full.runs[1].nodeId, "SolNode802");
+  assert.equal(full.runs[2].nodeId, "SolNode802");
+  assert.equal(full.runs[3].nodeId, "", "DarkSectorSpawn node must not leak onto non-DarkSector Relay/mission");
+
+  // Reverse latestOnly scan must agree on multi-zone DarkSector runs
+  const zone3Log = log.split("\n").slice(0, 4).join("\n");
+  const blob = new Blob([zone3Log]);
+  const rev = await parseLogFile(blob, null, { latestOnly: true, chunkBytes: 128 });
+  assert.equal(rev.runs.length, 1);
+  assert.equal(rev.runs[0].fullPath, "/Lotus/Levels/Proc/Orokin/OrokinTowerDarkSector/O0QA3333.lp");
+  assert.equal(rev.runs[0].nodeId, "SolNode802");
+});
+
+test("log-parser falls back to client JSON hubMission and never binds pending node onto *Hub", async () => {
+  const log = [
+    '10.000 Script [Info]: ThemedSquadOverlay.lua: LoadLevelMsg received. Client joining mission in-progress: {"name":"FornaxCasinoHub_HUB","hubMission":"TauNode104_Hard"}',
+    "12.000 Sys [Info]: /Lotus/Levels/Proc/TauFornax/CasinoToDocksCascade/BByoX4eiETMJ.lp: 2, prio: 1, layer: 255, (0, 0, 0, 1)",
+    '14.000 Sys [Info]: Client loaded {"name":"FornaxCasinoHub_HUB","hubMission":"TauNode104_Hard"} with MissionInfo:',
+    '50.000 Script [Info]: ThemedSquadOverlay.lua: LoadLevelMsg received. Client joining mission in-progress: {"name":"FornaxJunkyardHub2_HUB","hubMission":"TauNode123"}',
+    "90.000 Sys [Info]: /Lotus/Levels/Proc/TauFornax/CasinoHub/AT82gAA.lp",
+  ].join("\n");
+
+  const full = parseLogText(log);
+  assert.equal(full.runs.length, 2);
+  assert.equal(full.runs[0].nodeId, "TauNode104");
+  assert.equal(full.runs[1].nodeId, "", "Stale hubMission pendingNode must not bind onto *Hub");
+
+  const missionOnly = log.split("\n").slice(0, 3).join("\n");
+  const rev = await parseLogFile(new Blob([missionOnly]), null, { latestOnly: true, chunkBytes: 128 });
+  assert.equal(rev.runs.length, 1);
+  assert.equal(rev.runs[0].nodeId, "TauNode104");
+});
+
+test("decodeLpCode retries custom-fitting bitstream when undefined cl leaves >= 8 trailing bits", () => {
+  const grineerPack = readGzJson("data/levels/Grineer.json.gz");
+  const levelPath = "/Lotus/Levels/Proc/Grineer/GrineerForestExcavation";
+  const levelDef = grineerPack[levelPath];
+  assert.ok(levelDef, "GrineerForestExcavation definition must exist");
+
+  const r1 = decodeLpCode("MsItWoNEbMClANVK9a7bcHCEAQgAAAAA", levelPath, levelDef);
+  assert.ok(r1.layout, r1.error);
+  assert.equal(r1.layout.remainingBits, 0);
+  assert.equal(r1.layout.cinematic, "EarthRegion");
+  assert.ok(r1.layout.doors.every((d) => d.fitting !== "NONE"), "Custom-fitting doors must not decode as NONE");
+
+  const r2 = decodeLpCode("IlAcaoSgYUUJCDNkL3EWv262WEAQAAAAAAAA", levelPath, levelDef);
+  assert.ok(r2.layout, r2.error);
+  assert.equal(r2.layout.remainingBits, 2);
+  assert.equal(r2.layout.cinematic, "EarthRegion");
+  assert.ok(r2.layout.doors.every((d) => d.fitting !== "NONE"));
+});
+
+test("buildWorldMesh computes per-mode bounds from kept triangles only (excluding clean-dropped islands)", () => {
+  const railjackNav = readGzJson("data/nav/Railjack.json.gz");
+  const nav = railjackNav["/Lotus/Levels/Railjack/GrineerRadarShip/AsteroidRadarInteriorBridge"];
+  assert.ok(nav, "AsteroidRadarInteriorBridge navmesh must exist");
+  const idMat = [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1];
+
+  const cleanMesh = buildWorldMesh(nav, idMat, "clean");
+  const rawMesh = buildWorldMesh(nav, idMat, "raw");
+  assert.ok(cleanMesh.bounds3d[4] < 4.0, `Clean maxY should exclude 28.6m floating junk (got ${cleanMesh.bounds3d[4]})`);
+  assert.ok(rawMesh.bounds3d[4] > 28.0, `Raw maxY should retain raw vertices (got ${rawMesh.bounds3d[4]})`);
+});
+
+test("MapCanvasRenderer guards 3-finger touch pinch and clears wheel zoom velocity on keyboard zoom", () => {
+  const listeners = new Map();
+  const fakeCanvas = {
+    width: 1000,
+    height: 600,
+    style: {},
+    parentElement: { getBoundingClientRect: () => ({ width: 1000, height: 600, left: 0, top: 0 }), appendChild() {}, insertBefore() {} },
+    getBoundingClientRect: () => ({ width: 1000, height: 600, left: 0, top: 0 }),
+    getContext: () => null,
+    focus() {},
+    setPointerCapture() {},
+    addEventListener(type, fn) { listeners.set(type, fn); },
+    removeEventListener() {},
+  };
+  const prevWin = globalThis.window;
+  const prevDoc = globalThis.document;
+  const prevRO = globalThis.ResizeObserver;
+  const prevRAF = globalThis.requestAnimationFrame;
+  const prevCAF = globalThis.cancelAnimationFrame;
+  globalThis.window = { devicePixelRatio: 1, matchMedia: () => ({ addEventListener() {}, removeEventListener() {} }), addEventListener() {}, removeEventListener() {}, requestAnimationFrame: () => 0, cancelAnimationFrame() {} };
+  globalThis.document = { createElement: () => ({ width: 1000, height: 600, style: {}, className: "", setAttribute() {}, getContext: () => null }) };
+  globalThis.ResizeObserver = class { observe() {} disconnect() {} };
+  globalThis.requestAnimationFrame = () => 0;
+  globalThis.cancelAnimationFrame = () => {};
+  let selectedCalls = 0;
+  try {
+    const r = new MapCanvasRenderer(fakeCanvas, { onSelectRoom: () => { selectedCalls++; } });
+    r.width = 1000; r.height = 600;
+    r._pick3D = () => ({ kind: "room", idx: 0 });
+    r.cam = { tx: 0, ty: 0, tz: 0, yaw: 45, pitch: 44, zoom: 2 };
+    r.goal = { ...r.cam };
+    r.layoutBounds = [-200, -50, -200, 200, 50, 200];
+
+    // 1. 3-finger touch during pinch must not create drag, fire phantom click, or jump zoom
+    const down = listeners.get("pointerdown");
+    const move = listeners.get("pointermove");
+    const up = listeners.get("pointerup");
+    down({ button: 0, pointerId: 1, clientX: 100, clientY: 100 });
+    down({ button: 0, pointerId: 2, clientX: 200, clientY: 100 });
+    down({ button: 0, pointerId: 3, clientX: 500, clientY: 300 });
+    assert.equal(r.drag, null, "3rd finger must not start single-finger drag");
+    move({ pointerId: 1, clientX: 150, clientY: 100 });
+    up({ type: "pointerup", pointerId: 3, clientX: 500, clientY: 300 });
+    assert.equal(selectedCalls, 0, "Lifting 3rd finger must not fire phantom room click");
+    const zoomBefore = r.cam.zoom;
+    move({ pointerId: 1, clientX: 151, clientY: 100 });
+    assert.ok(Math.abs(r.cam.zoom - zoomBefore) < 0.05, `Pinch re-baseline must avoid zoom jump (before=${zoomBefore}, after=${r.cam.zoom})`);
+
+    // 2. Keyboard '-' zoom immediately after wheel zoom-in must decrease zoom on first step
+    r.cam.zoom = 2; r.goal.zoom = 2; r.zoomLogVel = 0;
+    for (let i = 0; i < 6; i++) {
+      r._zoomAtScreen(500, 300, Math.exp(180 * 0.0005075), false);
+      r._stepCamera(1000 + i * 16);
+    }
+    const preZoom = r.cam.zoom;
+    r.setHeldKey("-", true, {});
+    assert.equal(r.zoomLogVel, 0, "Pressing '-' must clear leftover wheel zoomLogVel");
+    assert.equal(r.goal.zoom, r.cam.zoom, "Pressing '-' must sync goal.zoom to current zoom");
+    r._stepCamera(1200);
+    assert.ok(r.cam.zoom < preZoom, `Keyboard '-' must zoom out immediately (pre=${preZoom}, after=${r.cam.zoom})`);
+
+    // 3. Elevated outdoor portal doors snap down onto the connected rooms' walkable floor surface
+    const grnPack = readGzJson("data/levels/Grineer.json.gz");
+    const navBounds = readGzJson("data/nav-bounds.json.gz");
+    const manifest = JSON.parse(fs.readFileSync(path.join(DATA_DIR, "manifest.json"), "utf8"));
+    const levelPath = "/Lotus/Levels/Proc/Grineer/GrineerForestExcavation";
+    const levelDef = grnPack[levelPath];
+    const dec = decodeLpCode("MsItWoNEbMClANVK9a7bcHCEAQgAAAAA", levelPath, levelDef);
+    const sp = solveSpatialLayout(dec.layout, levelDef, (pf) => navBounds[manifest.navAliases?.[pf] || pf] || null).spatial;
+    const navMap = new Map();
+    const packCache = new Map();
+    for (const rm of sp.rooms) {
+      const target = manifest.navAliases?.[rm.prefab] || rm.prefab;
+      const prefix = target.replace(/^\/+/, "").split("/").slice(0, 3).join("/");
+      const packKey = manifest.navPrefixes[prefix];
+      const fname = packKey && manifest.navPacks[packKey];
+      if (!fname) continue;
+      if (!packCache.has(fname)) packCache.set(fname, readGzJson(path.join(DATA_DIR, "nav", fname)));
+      const pack = packCache.get(fname);
+      if (pack[target]) navMap.set(rm.prefab, pack[target]);
+    }
+    r.setLayout(sp, null, navMap);
+    assert.equal(r.worldDoors.length, sp.doors.length);
+    const d0RawY = sp.doors[0].pos[1];
+    const d0SnapY = r.worldDoors[0].pos[1];
+    assert.ok(d0RawY - d0SnapY > 10, `Outdoor canyon portal door should snap down onto floor (raw=${d0RawY}, snapped=${d0SnapY})`);
+    assert.ok(Math.abs(d0SnapY - 25.6) < 1.0, `Snapped door Y should hover ~1.25m above walkable floor (~25.6m, got ${d0SnapY})`);
+  } finally {
+    globalThis.window = prevWin;
+    globalThis.document = prevDoc;
+    globalThis.ResizeObserver = prevRO;
+    globalThis.requestAnimationFrame = prevRAF;
+    globalThis.cancelAnimationFrame = prevCAF;
+  }
 });

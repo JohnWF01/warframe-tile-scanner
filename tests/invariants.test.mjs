@@ -151,6 +151,18 @@ test("CSS custom properties in styles/app.css are all defined or explicitly JS-m
   const used = [...new Set([...APP_CSS.matchAll(/var\(\s*(--[a-zA-Z0-9_-]+)/g)].map((m) => m[1]))];
   const undefinedVars = used.filter((v) => !defined.has(v) && !JS_MANAGED_VARS.has(v));
   assert.deepEqual(undefinedVars, [], `Undefined CSS custom properties in styles/app.css: ${undefinedVars.join(", ")}`);
+
+  // Guard against ResizeObserver feedback loops: .topbar must never size itself using
+  // --topbar-h, which src/main.js writes inline from .topbar's measured height.
+  const topbarRules = [...APP_CSS.matchAll(/(?:^|[}\s])\.topbar\s*\{([^}]*)\}/g)].map((m) => m[1]);
+  assert.ok(topbarRules.length > 0, "Expected at least one .topbar rule in styles/app.css");
+  for (const body of topbarRules) {
+    assert.equal(
+      /\b(?:min-|max-)?height\s*:[^;]*var\(\s*--topbar-h\b/.test(body),
+      false,
+      ".topbar height must not reference --topbar-h (ResizeObserver feedback loop on narrow->desktop resize)"
+    );
+  }
 });
 
 test("Static data/ packs are internally consistent (manifest, levels, navPacks, navBounds, aliases, nodes, defaults, cascade-spawns)", () => {
@@ -238,5 +250,31 @@ test("Watcher version parity: watcher.pyw WATCHER_VERSION matches src/live-bridg
     pyVersion,
     LATEST_WATCHER_VERSION,
     `watcher.pyw WATCHER_VERSION (${pyVersion}) != src/live-bridge.js LATEST_WATCHER_VERSION (${LATEST_WATCHER_VERSION})`
+  );
+});
+
+test("Renderer overlay invariant: cached label sprites draw at exact sub-pixel coordinates without integer rounding", () => {
+  const overlaySrc = readSrc("renderer-overlay.js");
+  const drawCalls = [...overlaySrc.matchAll(/ctx\.drawImage\s*\(([^)]*)\)/g)].map((m) => m[1]);
+  assert.ok(drawCalls.length > 0, "Expected at least one ctx.drawImage(...) call in src/renderer-overlay.js");
+  for (const args of drawCalls) {
+    assert.equal(
+      /\bMath\.(?:round|floor|ceil|trunc)\s*\(/.test(args) || /\|\s*0\b/.test(args),
+      false,
+      `ctx.drawImage(${args}) must not snap label coordinates to integer pixels (causes 1px stair-step jitter during zoom/orbit)`
+    );
+  }
+});
+
+test("Renderer ink invariant: architectural outlines use anti-aliased instanced quads instead of aliased gl.LINES", () => {
+  const rendererSrc = readSrc("renderer.js");
+  assert.equal(
+    /\bgl\.LINES\b/.test(rendererSrc),
+    false,
+    "src/renderer.js must not draw raw gl.LINES (causes binary aliased pixel-popping on ANGLE/D3D11 during zoom)"
+  );
+  assert.ok(
+    /drawArraysInstanced\s*\(\s*gl\.TRIANGLE_STRIP/.test(rendererSrc),
+    "src/renderer.js should render architectural ink lines via instanced anti-aliased TRIANGLE_STRIP quads"
   );
 });

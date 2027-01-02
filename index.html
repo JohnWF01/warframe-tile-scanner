@@ -6,7 +6,7 @@
   <title>Warframe Tile Scanner</title>
   <meta name="description" content="Interactive 3D procedural Warframe mission layout viewer from EE.log with customizable room callouts and Void Cascade Exolizer overlays." />
   <meta name="application-name" content="Warframe Tile Scanner" />
-  <meta name="theme-color" content="#11100f" />
+  <meta name="theme-color" content="#f5f0e3" />
   <meta property="og:site_name" content="Warframe Tile Scanner" />
   <meta property="og:title" content="Warframe Tile Scanner" />
   <meta property="og:description" content="Drop your EE.log or paste a .lp layout path to inspect interactive 3D Warframe mission maps in your browser." />
@@ -31,7 +31,7 @@
   <link rel="preconnect" href="https://fonts.googleapis.com" />
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
   <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Anton&family=IBM+Plex+Mono:wght@400;500;600;700&family=Inter:wght@400;500;600;700&display=swap" />
-  <link rel="stylesheet" href="./styles/app.css?v=9" />
+  <link rel="stylesheet" href="./styles/app.css?v=27" />
   <link rel="modulepreload" href="./src/main.js" />
   <link rel="modulepreload" href="./src/data-store.js" />
   <link rel="modulepreload" href="./src/lp-decoder.js" />
@@ -39,6 +39,10 @@
   <link rel="modulepreload" href="./src/live-bridge.js" />
   <link rel="modulepreload" href="./src/session-controller.js" />
   <link rel="modulepreload" href="./src/room-labels.js" />
+  <link rel="modulepreload" href="./src/renderer-palette.js" />
+  <link rel="modulepreload" href="./src/renderer-geometry.js" />
+  <link rel="modulepreload" href="./src/renderer-shaders.js" />
+  <link rel="modulepreload" href="./src/renderer-overlay.js" />
   <link rel="modulepreload" href="./src/renderer.js" />
   <link rel="modulepreload" href="./src/ui.js" />
 </head>
@@ -49,10 +53,13 @@
   <!-- Landing Screen -->
   <section id="landingView" class="landing">
     <div class="landing-card">
-      <h1 class="landing-title">Warframe <span class="title-accent">Tile Scanner</span></h1>
-      <p class="landing-desc">
-        Inspect Warframe mission layouts directly from <strong>EE.log</strong>.
-      </p>
+      <div class="landing-header">
+        <h1 class="landing-title">Warframe <span class="title-accent">Tile Scanner</span></h1>
+        <p class="landing-desc">
+          Inspect Warframe mission layouts directly from <strong>EE.log</strong>.
+        </p>
+      </div>
+      <div class="landing-body">
 
       <div id="landingDrop" class="dropzone" tabindex="0" role="button" aria-label="Drop or select EE.log file">
         <svg class="drop-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
@@ -101,6 +108,7 @@
       </div>
 
       <p class="landing-contact">Feedback? Contact <span class="contact-handle">memati212121</span> on Discord · <a class="contact-link" href="https://github.com/JohnWF01/warframe-tile-scanner" target="_blank" rel="noopener noreferrer"><svg class="contact-link-icon" width="13" height="13" viewBox="0 0 16 16" fill="currentColor" aria-hidden="true"><path d="M8 0C3.58 0 0 3.58 0 8c0 3.54 2.29 6.53 5.47 7.59.4.07.55-.17.55-.38 0-.19-.01-.82-.01-1.49-2.01.37-2.53-.49-2.69-.94-.09-.23-.48-.94-.82-1.13-.28-.15-.68-.52-.01-.53.63-.01 1.08.58 1.23.82.72 1.21 1.87.87 2.33.66.07-.52.28-.87.51-1.07-1.78-.2-3.64-.89-3.64-3.95 0-.87.31-1.59.82-2.15-.08-.2-.36-1.02.08-2.12 0 0 .67-.21 2.2.82.64-.18 1.32-.27 2-.27s1.36.09 2 .27c1.53-1.04 2.2-.82 2.2-.82.44 1.1.16 1.92.08 2.12.51.56.82 1.27.82 2.15 0 3.07-1.87 3.75-3.65 3.95.29.25.54.73.54 1.48 0 1.07-.01 1.93-.01 2.2 0 .21.15.46.55.38A8.01 8.01 0 0 0 16 8c0-4.42-3.58-8-8-8z"/></svg><span class="contact-link-label">GitHub</span></a></p>
+      </div>
     </div>
   </section>
 
@@ -108,98 +116,133 @@
   <div id="appShell" class="app-shell hidden">
     <!-- Docked Desktop Application Toolbar -->
     <header class="topbar" aria-label="Workspace toolbar">
-      <!-- Zone 1: Identity & File Actions -->
-      <div class="topbar-group topbar-left">
-        <button type="button" id="btnHome" class="brand-mark" title="Back to home" aria-label="Tile Scanner — Back to home">
-          <span class="brand-title">TILE <span class="brand-accent">SCANNER</span></span>
-        </button>
-        <span class="toolbar-sep" aria-hidden="true"></span>
-        <div class="tb-split" role="group" aria-label="Open layout">
-          <button type="button" id="btnOpenLog" class="tb-btn tb-split-main" title="Open EE.log (or drop file anywhere)">
-            <svg class="ui-icon" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-              <path d="M2.2 4.8A1.3 1.3 0 0 1 3.5 3.5h2.6l1.3 1.3h5.1A1.3 1.3 0 0 1 13.8 6.1v5.6A1.3 1.3 0 0 1 12.5 13h-9a1.3 1.3 0 0 1-1.3-1.3V4.8z" />
+      <button type="button" id="btnHome" class="brand-mark" title="Back to home" aria-label="Tile Scanner — Back to home">
+        <span class="brand-title">TILE <span class="brand-accent">SCANNER</span></span>
+      </button>
+
+      <button type="button" id="btnShareLink" class="tb-btn btn-share" title="Copy shareable URL for the current layout">
+        <svg class="ui-icon share-icon-default" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <path d="M6.5 9.5l3-3" />
+          <path d="M8.4 4.6l1.1-1.1a2.2 2.2 0 1 1 3.1 3.1l-1.1 1.1" />
+          <path d="M7.6 11.4l-1.1 1.1a2.2 2.2 0 1 1-3.1-3.1l1.1-1.1" />
+        </svg>
+        <svg class="ui-icon share-icon-check" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <polyline points="3.5 8.5 6.8 11.8 12.8 4.8" />
+        </svg>
+        <span class="btn-text" id="shareLinkLabel">Share</span>
+      </button>
+
+      <button type="button" id="btnMobileMenu" class="tb-btn btn-mobile-menu" title="Open controls &amp; layers menu" aria-haspopup="dialog" aria-expanded="false" aria-controls="topbarDrawer">
+        <svg class="ui-icon" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <line x1="2.5" y1="4.5" x2="13.5" y2="4.5" />
+          <line x1="2.5" y1="8" x2="13.5" y2="8" />
+          <line x1="2.5" y1="11.5" x2="13.5" y2="11.5" />
+        </svg>
+        <span class="btn-text">Menu</span>
+        <span class="mobile-menu-live-dot" id="mobileMenuLiveDot" aria-hidden="true"></span>
+      </button>
+
+      <!-- Desktop inline toolbar groups; compact anchored Controls popover on mobile (<= 768px) -->
+      <div id="topbarDrawer" class="topbar-drawer" aria-label="Workspace controls">
+        <div class="popover-head drawer-head">
+          <span class="popover-title">Controls</span>
+          <button type="button" id="btnCloseMobileMenu" class="close-icon-btn" title="Close (Esc)" aria-label="Close Controls">
+            <svg viewBox="0 0 14 14" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" aria-hidden="true">
+              <line x1="3.5" y1="3.5" x2="10.5" y2="10.5" />
+              <line x1="10.5" y1="3.5" x2="3.5" y2="10.5" />
             </svg>
-            <span class="btn-text">Open Log</span>
-          </button>
-          <button type="button" id="btnOpenLp" class="tb-btn tb-split-sub" title="Load a .lp string (or press Ctrl+V anywhere)" aria-haspopup="dialog" aria-expanded="false" aria-controls="lpPop">
-            <span class="btn-text">.lp</span>
           </button>
         </div>
-        <button type="button" id="btnLive" class="tb-btn btn-live" title="Live EE.log auto-update mode">
-          <span class="live-dot" id="topbarLiveDot" aria-hidden="true"></span>
-          <span class="btn-text">Live</span>
-          <span class="live-update-dot" aria-hidden="true"></span>
-        </button>
-        <button type="button" id="btnShareLink" class="tb-btn btn-share" title="Copy shareable URL for the current layout">
-          <svg class="ui-icon share-icon-default" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-            <path d="M6.5 9.5l3-3" />
-            <path d="M8.4 4.6l1.1-1.1a2.2 2.2 0 1 1 3.1 3.1l-1.1 1.1" />
-            <path d="M7.6 11.4l-1.1 1.1a2.2 2.2 0 1 1-3.1-3.1l1.1-1.1" />
-          </svg>
-          <svg class="ui-icon share-icon-check" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-            <polyline points="3.5 8.5 6.8 11.8 12.8 4.8" />
-          </svg>
-          <span class="btn-text" id="shareLinkLabel">Share</span>
-        </button>
-      </div>
 
-      <!-- Zone 2: Map Layers & Room Labels -->
-      <div class="topbar-group topbar-center" role="group" aria-label="Map layers">
-        <div class="layer-seg" role="group" aria-label="Layer visibility">
-          <label class="layer-btn" title="Hide tiny floating navmesh islands and simplify borders (C)">
-            <input type="checkbox" id="chkClean" checked />
-            <span class="layer-label">Clean</span>
-          </label>
-          <label class="layer-btn" title="Show doorway connectors between rooms">
-            <input type="checkbox" id="chkDoors" checked />
-            <span class="layer-label">Doors</span>
-          </label>
-          <label class="layer-btn" title="Show accessible dead-end cap rooms">
-            <input type="checkbox" id="chkCaps" />
-            <span class="layer-label">Caps</span>
-          </label>
-          <label class="layer-btn layer-btn-exo" title="Show Void Cascade Exolizer spawn locations (E)">
-            <input type="checkbox" id="chkExos" checked />
-            <span class="exo-dot" aria-hidden="true"></span>
-            <span class="layer-label">Exos</span>
-          </label>
+        <div class="drawer-body">
+          <!-- Zone 1: File & Live Actions -->
+          <div class="topbar-group topbar-file">
+            <span class="drawer-section-label">Layout</span>
+            <span class="toolbar-sep" aria-hidden="true"></span>
+            <div class="drawer-row">
+              <div class="tb-split" role="group" aria-label="Open layout">
+                <button type="button" id="btnOpenLog" class="tb-btn tb-split-main" title="Open EE.log (or drop file anywhere)">
+                  <svg class="ui-icon" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                    <path d="M2.2 4.8A1.3 1.3 0 0 1 3.5 3.5h2.6l1.3 1.3h5.1A1.3 1.3 0 0 1 13.8 6.1v5.6A1.3 1.3 0 0 1 12.5 13h-9a1.3 1.3 0 0 1-1.3-1.3V4.8z" />
+                  </svg>
+                  <span class="btn-text">Open Log</span>
+                </button>
+                <button type="button" id="btnOpenLp" class="tb-btn tb-split-sub" title="Load a .lp string (or press Ctrl+V anywhere)" aria-haspopup="dialog" aria-expanded="false" aria-controls="lpPop">
+                  <span class="btn-text">.lp</span>
+                </button>
+              </div>
+              <button type="button" id="btnLive" class="tb-btn btn-live" title="Live EE.log auto-update mode">
+                <span class="live-dot" id="topbarLiveDot" aria-hidden="true"></span>
+                <span class="btn-text">Live</span>
+                <span class="live-update-dot" aria-hidden="true"></span>
+              </button>
+            </div>
+          </div>
+
+          <!-- Zone 2: Map Layers & Room Labels -->
+          <div class="topbar-group topbar-center" role="group" aria-label="Map layers">
+            <span class="drawer-section-label">Map Layers</span>
+            <div class="layer-seg" role="group" aria-label="Layer visibility">
+              <label class="layer-btn" title="Hide tiny floating navmesh islands (C)">
+                <input type="checkbox" id="chkClean" checked />
+                <span class="layer-label">Clean</span>
+              </label>
+              <label class="layer-btn" title="Show doorway connectors between rooms">
+                <input type="checkbox" id="chkDoors" checked />
+                <span class="layer-label">Doors</span>
+              </label>
+              <label class="layer-btn" title="Show accessible dead-end cap rooms">
+                <input type="checkbox" id="chkCaps" />
+                <span class="layer-label">Caps</span>
+              </label>
+              <label class="layer-btn layer-btn-exo" title="Show Void Cascade Exolizer spawn locations (E)">
+                <input type="checkbox" id="chkExos" checked />
+                <span class="exo-dot" aria-hidden="true"></span>
+                <span class="layer-label">Exos</span>
+              </label>
+            </div>
+            <span class="toolbar-sep" aria-hidden="true"></span>
+            <button type="button" id="btnLabels" class="tb-btn btn-labels active" title="Cycle room labels: Named → All → Off (L)">
+              <span class="btn-text">Labels</span>
+              <span class="label-mode-sep" aria-hidden="true"></span>
+              <span class="label-mode-badge mono" id="labelModeBadge">Named</span>
+            </button>
+          </div>
+
+          <!-- Zone 3: Workspace Tools & Help -->
+          <div class="topbar-group topbar-right">
+            <span class="drawer-section-label">Tools</span>
+            <div class="drawer-tools-row">
+              <button type="button" id="btnRoomNames" class="tb-btn" title="Import or export custom room names and colors">
+                <svg class="ui-icon" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                  <path d="M4.2 2.4h5.1l3 3v8.2a1 1 0 0 1-1 1H4.2a1 1 0 0 1-1-1V3.4a1 1 0 0 1 1-1z" />
+                  <polyline points="9.2 2.4 9.2 5.5 12.3 5.5" />
+                  <line x1="5.6" y1="8.4" x2="10.4" y2="8.4" />
+                  <line x1="5.6" y1="11" x2="8.8" y2="11" />
+                </svg>
+                <span class="btn-text btn-rooms-full">Import / Export</span>
+                <span class="btn-text btn-rooms-short">Data</span>
+              </button>
+              <button type="button" id="btnSettings" class="tb-btn" title="Display, room legend, &amp; camera settings">
+                <svg class="ui-icon" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                  <line x1="2.8" y1="5" x2="13.2" y2="5" />
+                  <circle cx="6.2" cy="5" r="1.5" fill="var(--ds-surface)" />
+                  <line x1="2.8" y1="11" x2="13.2" y2="11" />
+                  <circle cx="10.2" cy="11" r="1.5" fill="var(--ds-surface)" />
+                </svg>
+                <span class="btn-text">Settings</span>
+              </button>
+              <span class="toolbar-sep" aria-hidden="true"></span>
+              <button type="button" id="btnHelp" class="tb-btn tb-btn-icon" title="Controls &amp; keyboard shortcuts" aria-label="Controls and keyboard shortcuts">
+                <svg class="ui-icon" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                  <path d="M6 6.1a2 2 0 0 1 3.9.7c0 1.2-1.9 1.6-1.9 2.7" />
+                  <circle cx="8" cy="12.2" r="0.8" fill="currentColor" stroke="none" />
+                </svg>
+                <span class="btn-text mobile-only-label">Help</span>
+              </button>
+            </div>
+          </div>
         </div>
-        <span class="toolbar-sep" aria-hidden="true"></span>
-        <button type="button" id="btnLabels" class="tb-btn btn-labels active" title="Cycle room labels: Named → All → Off (L)">
-          <span class="btn-text">Labels</span>
-          <span class="label-mode-sep" aria-hidden="true"></span>
-          <span class="label-mode-badge mono" id="labelModeBadge">Named</span>
-        </button>
-      </div>
-
-      <!-- Zone 3: Workspace Tools & Help -->
-      <div class="topbar-group topbar-right">
-        <button type="button" id="btnRoomNames" class="tb-btn" title="Import or export custom room names and colors">
-          <svg class="ui-icon" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-            <path d="M4.2 2.4h5.1l3 3v8.2a1 1 0 0 1-1 1H4.2a1 1 0 0 1-1-1V3.4a1 1 0 0 1 1-1z" />
-            <polyline points="9.2 2.4 9.2 5.5 12.3 5.5" />
-            <line x1="5.6" y1="8.4" x2="10.4" y2="8.4" />
-            <line x1="5.6" y1="11" x2="8.8" y2="11" />
-          </svg>
-          <span class="btn-text btn-rooms-full">Import / Export</span>
-          <span class="btn-text btn-rooms-short">Data</span>
-        </button>
-        <button type="button" id="btnSettings" class="tb-btn" title="Display, room legend, &amp; camera settings">
-          <svg class="ui-icon" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-            <line x1="2.8" y1="5" x2="13.2" y2="5" />
-            <circle cx="6.2" cy="5" r="1.5" fill="var(--ds-surface)" />
-            <line x1="2.8" y1="11" x2="13.2" y2="11" />
-            <circle cx="10.2" cy="11" r="1.5" fill="var(--ds-surface)" />
-          </svg>
-          <span class="btn-text">Settings</span>
-        </button>
-        <span class="toolbar-sep" aria-hidden="true"></span>
-        <button type="button" id="btnHelp" class="tb-btn tb-btn-icon" title="Controls &amp; keyboard shortcuts" aria-label="Controls and keyboard shortcuts">
-          <svg class="ui-icon" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-            <path d="M6 6.1a2 2 0 0 1 3.9.7c0 1.2-1.9 1.6-1.9 2.7" />
-            <circle cx="8" cy="12.2" r="0.8" fill="currentColor" stroke="none" />
-          </svg>
-        </button>
       </div>
     </header>
 

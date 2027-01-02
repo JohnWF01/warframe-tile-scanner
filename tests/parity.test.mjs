@@ -50,6 +50,7 @@ const REGIONS_MISSIONS = [
   ["Orokin", "OrokinTowerDarkSector"],
   ["Infestation", "InfestedCorpusShipDarkSector"],
   ["TauFornax", "CasinoToDocksCascade"],
+  ["TauFornax", "CasinoHub"],
   ["TauHighMoon", "HMFloraDefense"],
   ["TheNewWar/PartOne", "PostWarEidolonLandscape"],
 ];
@@ -160,13 +161,23 @@ function generateSyntheticLog(seed, caseIndex) {
       const prefetch = rng() < 0.7 ? 0 : 1;
       lines.push(`${ts} Sys [Info]: ClientImpl::StreamRegion: /Lotus/Levels/Proc/${curLevel[0]}/${curLevel[1]}/${curCode}.lp, layer=512, autonomous=0, prefetch=${prefetch}, priority=high, 9 root types to stream`);
     } else if (r < 0.72) {
-      // Client joining in-progress JSON
-      const node = rng() < 0.8 ? randomPrefixedNode(rng) : "HubBountyNoPrefix";
-      lines.push(`${ts} Script [Info]: ThemedSquadOverlay.lua: LoadLevelMsg received. Client joining mission in-progress: {"name":"${node}","quest":""}`);
+      // Client joining in-progress JSON (standard node or hub + hubMission)
+      const roll = rng();
+      if (roll < 0.2) {
+        lines.push(`${ts} Script [Info]: ThemedSquadOverlay.lua: LoadLevelMsg received. Client joining mission in-progress: {"name":"FornaxCasinoHub_HUB","hubMission":"${randomPrefixedNode(rng)}","quest":""}`);
+      } else {
+        const node = roll < 0.8 ? randomPrefixedNode(rng) : "HubBountyNoPrefix";
+        lines.push(`${ts} Script [Info]: ThemedSquadOverlay.lua: LoadLevelMsg received. Client joining mission in-progress: {"name":"${node}","quest":""}`);
+      }
     } else if (r < 0.80) {
       // Client loaded with MissionInfo (retroactive backfill or pre-stream pending node)
-      const node = rng() < 0.85 ? randomPrefixedNode(rng) : "UnknownZone";
-      lines.push(`${ts} Sys [Info]: Client loaded {"difficulty":"","name":"${node}","quest":""} with MissionInfo:`);
+      const roll = rng();
+      if (roll < 0.2) {
+        lines.push(`${ts} Sys [Info]: Client loaded {"difficulty":"","name":"FornaxJunkyardHub2_HUB","hubMission":"${randomPrefixedNode(rng)}","quest":""} with MissionInfo:`);
+      } else {
+        const node = roll < 0.85 ? randomPrefixedNode(rng) : "UnknownZone";
+        lines.push(`${ts} Sys [Info]: Client loaded {"difficulty":"","name":"${node}","quest":""} with MissionInfo:`);
+      }
     } else if (r < 0.86) {
       // EidolonMP.lua Hub mission (prefixed node vs unprefixed bounty)
       const node = rng() < 0.65 ? randomPrefixedNode(rng) : "JunkyardQuestBountyA";

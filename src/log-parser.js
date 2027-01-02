@@ -6,6 +6,7 @@
 const NODE_MARKER = "launching level for ";
 const NODE_PREFIXES = ["SolNode", "ClanNode", "SettlementNode", "TauNode"];
 const LP_MARKER = "/Lotus/Levels/Proc/";
+const DARK_SECTOR_LAUNCH_PATH = "/Lotus/Levels/DarkSectors/DarkSectorSpawn.level";
 const PLAYERSHIP_MARKER = "/Lotus/Levels/Proc/PlayerShip/";
 const SPACE_MARKER = "/Lotus/Levels/Proc/Space/";
 const INFO_PROC_MARKER = "Sys [Info]: /Lotus/Levels/Proc/";
@@ -328,6 +329,25 @@ function parsePrefixedNodeAt(text, start) {
   return { nodeId: detachStr(text.slice(start, baseEnd)), cur };
 }
 
+function parseExactPrefixedNode(raw) {
+  if (typeof raw !== "string" || !raw) return null;
+  const parsed = parsePrefixedNodeAt(raw, 0);
+  return parsed && parsed.cur === raw.length ? parsed.nodeId : null;
+}
+
+function isDarkSectorLevelPath(levelPath) {
+  return typeof levelPath === "string" && levelPath.endsWith("DarkSector");
+}
+
+function isHubLevelPath(levelPath) {
+  return typeof levelPath === "string" && levelPath.endsWith("Hub");
+}
+
+function matchesActiveNodeLevel(activeLevel, levelPath) {
+  return activeLevel === levelPath
+    || (activeLevel === DARK_SECTOR_LAUNCH_PATH && isDarkSectorLevelPath(levelPath));
+}
+
 function extractClientMissionJsonNode(line, afterIdx, requireLoadedSuffix) {
   const b0 = line.indexOf("{", afterIdx);
   if (b0 === -1) return null;
@@ -346,9 +366,8 @@ function extractClientMissionJsonNode(line, afterIdx, requireLoadedSuffix) {
   } catch {
     return null;
   }
-  if (!obj || typeof obj.name !== "string") return null;
-  const parsed = parsePrefixedNodeAt(obj.name, 0);
-  return parsed && parsed.cur === obj.name.length ? parsed.nodeId : null;
+  if (!obj || typeof obj !== "object") return null;
+  return parseExactPrefixedNode(obj.name) || parseExactPrefixedNode(obj.hubMission);
 }
 
 function extractHubMissionNode(line) {
@@ -378,6 +397,9 @@ export function extractNodeLaunch(line) {
   if (!parsed) return null;
   const { nodeId, cur } = parsed;
 
+  if (line.startsWith(` (${DARK_SECTOR_LAUNCH_PATH})`, cur)) {
+    return { nodeId, levelPath: DARK_SECTOR_LAUNCH_PATH };
+  }
   if (!line.startsWith(" (/Lotus/Levels/Proc/", cur)) return null;
   const pathStart = cur + 2; // skip " ("
   const pathEnd = line.indexOf(")", pathStart);
@@ -479,6 +501,7 @@ export function createLogScanner() {
   let activeNodeLevelPath = "";
   let pendingNode = "";
   let lastLayoutFullPath = "";
+  let lastLayoutLevelPath = "";
   let lastLayoutNode = "";
   let lineCount = 0;
   /** @type {Array<{ id: number, nodeId: string, fullPath: string, levelPath: string, region: string, mission: string, code: string, logTimeSec: number | null }>} */
@@ -490,6 +513,7 @@ export function createLogScanner() {
       if (rawLine.length > MAX_LINE_CHARS) return;
       if (rawLine.includes(NODE_MARKER)) {
         lastLayoutFullPath = "";
+        lastLayoutLevelPath = "";
         lastLayoutNode = "";
         pendingNode = "";
         const launch = extractNodeLaunch(rawLine);
@@ -497,7 +521,7 @@ export function createLogScanner() {
           activeNode = launch.nodeId;
           activeNodeLevelPath = launch.levelPath;
         } else {
-          // Non-Proc level launch (e.g. DarkSectorSpawn.level, relay, hub) invalidates previous node
+          // Non-Proc level launch (e.g. relay, hub, quest level) invalidates previous node
           activeNode = "";
           activeNodeLevelPath = "";
         }
@@ -507,6 +531,7 @@ export function createLogScanner() {
       if (rawLine.includes(CLIENT_JOIN_MARKER)) {
         const idx = rawLine.indexOf(CLIENT_JOIN_MARKER);
         lastLayoutFullPath = "";
+        lastLayoutLevelPath = "";
         lastLayoutNode = "";
         activeNode = "";
         activeNodeLevelPath = "";
@@ -516,6 +541,7 @@ export function createLogScanner() {
 
       if (rawLine.includes(HUB_MISSION_MARKER)) {
         lastLayoutFullPath = "";
+        lastLayoutLevelPath = "";
         lastLayoutNode = "";
         activeNode = "";
         activeNodeLevelPath = "";
@@ -527,7 +553,7 @@ export function createLogScanner() {
         const idx = rawLine.indexOf(CLIENT_LOADED_MARKER);
         const loadedNode = extractClientMissionJsonNode(rawLine, idx + CLIENT_LOADED_MARKER.length, true);
         if (!loadedNode) return;
-        if (lastLayoutFullPath && !lastLayoutNode && runs.length > 0) {
+        if (lastLayoutFullPath && !lastLayoutNode && !isHubLevelPath(lastLayoutLevelPath) && runs.length > 0) {
           lastLayoutNode = loadedNode;
           runs[runs.length - 1].nodeId = loadedNode;
         } else if (!lastLayoutFullPath && !activeNode) {
@@ -547,6 +573,7 @@ export function createLogScanner() {
         activeNodeLevelPath = "";
         pendingNode = "";
         lastLayoutFullPath = "";
+        lastLayoutLevelPath = "";
         lastLayoutNode = "";
         return;
       }
@@ -554,18 +581,21 @@ export function createLogScanner() {
       const parsed = extractLayoutEntry(rawLine);
       if (!parsed) return;
 
-      // Only bind activeNode when its launched levelPath matches this .lp's levelPath;
+      // Only bind activeNode when its launched levelPath matches this .lp's levelPath
+      // (or DarkSectorSpawn.level matching *DarkSector Onslaught zones);
       // otherwise consume one-shot pendingNode (from client join / hub elevator / pre-stream Client loaded).
       let matchedNode = "";
-      if (activeNode && activeNodeLevelPath === parsed.levelPath) {
+      if (activeNode && matchesActiveNodeLevel(activeNodeLevelPath, parsed.levelPath)) {
         matchedNode = activeNode;
       } else {
-        if (activeNode && activeNodeLevelPath !== parsed.levelPath) {
+        if (activeNode && !matchesActiveNodeLevel(activeNodeLevelPath, parsed.levelPath)) {
           activeNode = "";
           activeNodeLevelPath = "";
         }
         if (pendingNode) {
-          matchedNode = pendingNode;
+          if (!isHubLevelPath(parsed.levelPath)) {
+            matchedNode = pendingNode;
+          }
           pendingNode = "";
         }
       }
@@ -579,6 +609,7 @@ export function createLogScanner() {
         return;
       }
       lastLayoutFullPath = parsed.fullPath;
+      lastLayoutLevelPath = parsed.levelPath;
       lastLayoutNode = matchedNode;
 
       runs.push({
@@ -670,7 +701,8 @@ async function parseLogFileReverse(file, onProgress, signal, chunkBytes) {
       return false;
     }
 
-    if (parsed.levelPath === targetLevelPath) {
+    if (parsed.levelPath === targetLevelPath
+        || (isDarkSectorLevelPath(targetLevelPath) && isDarkSectorLevelPath(parsed.levelPath))) {
       collectedLines.push(rawLine);
       lastTargetIdx = collectedLines.length - 1;
       return false;

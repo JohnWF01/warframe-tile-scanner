@@ -10,6 +10,7 @@ import tempfile
 import threading
 import time
 import unittest
+import zlib
 from types import SimpleNamespace
 from unittest import mock
 
@@ -573,6 +574,19 @@ class TestWatcherTrayAndHeadless(unittest.TestCase):
         self.assertTrue(png.startswith(b"\x89PNG\r\n\x1a\n"))
         width, height, bit_depth, color_type = struct.unpack(">IIBB", png[16:26])
         self.assertEqual((width, height, bit_depth, color_type), (32, 32, 8, 6))
+        # Verify 4-bar drafting palette pixels match favicon.svg
+        idat_len = struct.unpack(">I", png[33:37])[0]
+        raw = zlib.decompress(png[41:41 + idat_len])
+        def px(x, y):
+            off = y * (1 + 32 * 4) + 1 + x * 4
+            return raw[off:off + 4]
+        self.assertEqual(px(0, 0), b"\x00\x00\x00\x00")      # rounded transparent corner
+        self.assertEqual(px(8, 12), b"\xef\xe7\xd0\xff")     # warm drafting paper background
+        self.assertEqual(px(5, 12), b"\x1f\x1e\x1a\xff")     # bar 1 (ink)
+        self.assertEqual(px(12, 12), b"\x1f\x1e\x1a\xff")    # bar 2 (ink)
+        self.assertEqual(px(19, 12), b"\xd6\x49\x3f\xff")    # bar 3 (red accent)
+        self.assertEqual(px(26, 26), b"\x1f\x1e\x1a\xff")    # bar 4 (ink, full height)
+        self.assertEqual(px(19, 26), b"\xef\xe7\xd0\xff")    # below shorter center bar 3
 
     def test_safe_print_handles_pythonw_none_streams(self):
         with mock.patch.object(watcher.sys, "stdout", None):
@@ -888,6 +902,47 @@ class TestWatcherTrayAndHeadless(unittest.TestCase):
         finally:
             new_shutdown.set()
             t_new.join(timeout=2.0)
+
+    def test_dark_sector_onslaught_and_hub_mission_parity(self):
+        lines = [
+            b"10.000 Sys [Info]: launching level for SolNode802 (/Lotus/Levels/DarkSectors/DarkSectorSpawn.level)\n",
+            b"15.000 Sys [Info]: /Lotus/Levels/Proc/Grineer/GrineerAsteroidDarkSector/G0QA1111.lp\n",
+            b"45.000 Sys [Info]: /Lotus/Levels/Proc/Corpus/CorpusShipDarkSector/C0QA2222.lp\n",
+            b"60.000 Sys [Info]: /Lotus/Levels/Proc/Corpus/CorpusShip/NonDarkSector.lp\n",
+        ]
+        sc = watcher.LogScanner()
+        out = [r for raw in lines if (r := sc.feed(watcher.parse_event(raw)))]
+        self.assertEqual(out, [
+            ("/Lotus/Levels/Proc/Grineer/GrineerAsteroidDarkSector/G0QA1111.lp", "SolNode802"),
+            ("/Lotus/Levels/Proc/Corpus/CorpusShipDarkSector/C0QA2222.lp", "SolNode802"),
+            ("/Lotus/Levels/Proc/Corpus/CorpusShip/NonDarkSector.lp", None),
+        ])
+
+        # Reverse scan_initial across multi-zone DarkSector must recover SolNode802
+        with tempfile.TemporaryDirectory() as td:
+            p = os.path.join(td, "EE.log")
+            with open(p, "wb") as f:
+                f.write(b"".join(lines[:3]))
+            ev = threading.Event()
+            st = watcher.LiveState(ev)
+            lw = watcher.LogWatcher(p, st, ev, quiet=True)
+            lw.scan_initial()
+            self.assertEqual(st.lp, "/Lotus/Levels/Proc/Corpus/CorpusShipDarkSector/C0QA2222.lp")
+            self.assertEqual(st.node, "SolNode802")
+
+        # Client JSON hubMission fallback + never bind onto *Hub
+        hub_lines = [
+            b'10.000 Script [Info]: ThemedSquadOverlay.lua: LoadLevelMsg received. Client joining mission in-progress: {"name":"FornaxCasinoHub_HUB","hubMission":"TauNode104_Hard"}\n',
+            b"12.000 Sys [Info]: /Lotus/Levels/Proc/TauFornax/CasinoToDocksCascade/BByoX4eiETMJ.lp: 2, prio: 1, layer: 255, (0, 0, 0, 1)\n",
+            b'50.000 Script [Info]: ThemedSquadOverlay.lua: LoadLevelMsg received. Client joining mission in-progress: {"name":"FornaxJunkyardHub2_HUB","hubMission":"TauNode123"}\n',
+            b"90.000 Sys [Info]: /Lotus/Levels/Proc/TauFornax/CasinoHub/AT82gAA.lp\n",
+        ]
+        sc2 = watcher.LogScanner()
+        out2 = [r for raw in hub_lines if (r := sc2.feed(watcher.parse_event(raw)))]
+        self.assertEqual(out2, [
+            ("/Lotus/Levels/Proc/TauFornax/CasinoToDocksCascade/BByoX4eiETMJ.lp", "TauNode104_Hard"),
+            ("/Lotus/Levels/Proc/TauFornax/CasinoHub/AT82gAA.lp", None),
+        ])
 
 
 if __name__ == "__main__":
