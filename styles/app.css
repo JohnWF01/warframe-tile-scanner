@@ -75,6 +75,7 @@
   --arch-shadow-lg: 4px 4px 0 rgba(24, 24, 24, 0.20), 0 18px 38px -14px rgba(24, 24, 24, 0.22);
   --ds-ease: cubic-bezier(0.22, 1, 0.36, 1);
 
+  --topbar-base-h: 40px;
   --topbar-h: 40px;
 }
 
@@ -135,7 +136,7 @@ button.active {
 }
 
 /* =========================================================================
-   Landing Dropzone Screen — Illustrated Warframe Architectural Drafting Sheet
+   Landing Dropzone Screen — Pure Vector Architectural Drafting Sheet
    ========================================================================= */
 .landing {
   min-height: 100vh;
@@ -144,12 +145,55 @@ button.active {
   align-items: center;
   justify-content: center;
   padding: 28px 20px;
-  background-color: #f1e9d7;
-  background-image: url("../assets/landing-bg.webp?v=3");
-  background-size: cover;
-  background-position: center;
-  background-repeat: no-repeat;
+  background-color: #f2ebd9;
+  background-image:
+    radial-gradient(ellipse 84% 78% at 50% 48%, rgba(255, 252, 244, 0.45) 0%, rgba(242, 235, 217, 0) 60%, rgba(196, 180, 146, 0.36) 100%),
+    linear-gradient(to right, rgba(24, 24, 24, 0.085) 1px, transparent 1px),
+    linear-gradient(to bottom, rgba(24, 24, 24, 0.085) 1px, transparent 1px),
+    linear-gradient(to right, rgba(24, 24, 24, 0.036) 1px, transparent 1px),
+    linear-gradient(to bottom, rgba(24, 24, 24, 0.036) 1px, transparent 1px);
+  background-size: 100% 100%, 120px 120px, 120px 120px, 24px 24px, 24px 24px;
+  background-position: center center, -1px -1px, -1px -1px, -1px -1px, -1px -1px;
   position: relative;
+  overflow: hidden;
+}
+
+.landing::before {
+  content: "";
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+  opacity: 0.032;
+  background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='180' height='180'%3E%3Cfilter id='n'%3E%3CfeTurbulence type='fractalNoise' baseFrequency='0.85' numOctaves='3' stitchTiles='stitch'/%3E%3C/filter%3E%3Crect width='100%25' height='100%25' filter='url(%23n)'/%3E%3C/svg%3E");
+}
+
+.landing::after {
+  content: "";
+  position: absolute;
+  inset: 14px;
+  border: 1px solid rgba(24, 24, 24, 0.14);
+  pointer-events: none;
+}
+
+.landing-draft-bg {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  pointer-events: none;
+  z-index: 0;
+}
+
+@media (max-width: 1180px) {
+  .landing-draft-bg .draft-flank {
+    opacity: 0.35;
+  }
+}
+
+@media (max-width: 960px) {
+  .landing-draft-bg .draft-flank {
+    display: none;
+  }
 }
 
 .landing-card {
@@ -700,7 +744,7 @@ button.active {
    ========================================================================= */
 .topbar {
   position: relative;
-  height: var(--topbar-h);
+  height: var(--topbar-base-h);
   flex-shrink: 0;
   z-index: 40;
   display: flex;
@@ -843,10 +887,15 @@ button.active {
 }
 
 .app-shell .tb-btn:focus-visible,
-.app-shell .dock-btn:focus-visible,
-.app-shell .layer-btn:has(input:focus-visible) {
+.app-shell .dock-btn:focus-visible {
   outline: 2px solid var(--teal);
   outline-offset: 1px;
+}
+
+.app-shell .layer-btn:has(input:focus-visible) {
+  outline: 2px solid var(--teal);
+  outline-offset: -2px;
+  z-index: 1;
 }
 
 .app-shell .tb-btn.active,
@@ -1049,30 +1098,35 @@ button.active {
 }
 
 /* =========================================================================
-   Layer Toggle Segmented Bar (Clean | Doors | Caps | ● Exos) & Labels Badge
+   Layer Toggle Segmented Bar (Clean | Doors | Caps | ● Exos) & Labels Stamp
+   Single-Border Segmented Strip Matching .tb-btn — Unified Teal Active State
    ========================================================================= */
 .layer-seg {
   display: inline-flex;
-  align-items: center;
-  background: #fbf9f3;
+  align-items: stretch;
+  height: 26px;
+  padding: 0;
+  gap: 0;
+  background: #ebe4d3;
   border: 1px solid var(--ds-border-control);
   border-radius: var(--ds-radius-sm);
   box-shadow: var(--arch-shadow-xs);
   overflow: hidden;
-  gap: 0;
 }
 
 .layer-btn {
   position: relative;
-  height: 24px;
-  padding: 0 9px;
+  height: 100%;
+  padding: 0 10px;
   border: none;
-  border-right: 1px solid rgba(24, 24, 24, 0.24);
-  background: transparent;
-  color: var(--ds-text-muted);
+  border-right: 1px solid rgba(24, 24, 24, 0.22);
+  border-radius: 0;
+  background: #ebe4d3;
+  color: #857d6f;
   font-family: var(--ds-font-ui);
   font-size: 11.5px;
-  font-weight: 500;
+  font-weight: 600;
+  letter-spacing: 0.005em;
   display: inline-flex;
   align-items: center;
   justify-content: center;
@@ -1096,33 +1150,55 @@ button.active {
 }
 
 .layer-btn:hover {
-  background: #efe9da;
-  color: var(--ink);
+  background: #f3ede0;
+  color: var(--ink-soft);
 }
 
 .layer-btn:has(input:checked) {
-  background: #eae3d2;
+  background: linear-gradient(to bottom, #fbf9f3 0%, #f1f6f4 100%);
   color: var(--ink);
-  font-weight: 600;
 }
 
 .layer-btn:has(input:checked):hover {
-  background: #e2dac6;
+  background: linear-gradient(to bottom, #ffffff 0%, #eaf4f2 100%);
+  color: var(--ink);
+}
+
+/* Unified crisp cyan-teal active bar across all 4 layer toggles */
+.layer-btn::after {
+  content: "";
+  position: absolute;
+  left: 0;
+  right: 0;
+  bottom: 0;
+  height: 2.5px;
+  background: var(--teal);
+  opacity: 0;
+  pointer-events: none;
+  transition: opacity 90ms ease;
+}
+
+.layer-btn:has(input:checked)::after {
+  opacity: 1;
 }
 
 .layer-label {
   pointer-events: none;
 }
 
-/* Circular Exo Marker Dot on Exos Button */
+/* Exo Marker Dot on Exos Button */
 .exo-dot {
   width: 7px;
   height: 7px;
   border-radius: 50%;
-  border: 1.5px solid var(--ds-text-muted);
+  border: 1.4px solid #857d6f;
   background: transparent;
   flex-shrink: 0;
   transition: background 90ms ease, border-color 90ms ease;
+}
+
+.layer-btn-exo:hover .exo-dot {
+  border-color: var(--ink-soft);
 }
 
 .layer-btn-exo:has(input:checked) .exo-dot {
@@ -1130,22 +1206,32 @@ button.active {
   border-color: var(--ink);
 }
 
-/* Labels Cycling Button with Solid Crimson NAMED Badge */
+/* Labels Cycling Button — Matches .tb-btn Single Border & 26px Height */
 .app-shell .btn-labels {
-  padding: 0 4px 0 9px;
+  height: 26px;
+  padding: 0 3px 0 9px;
   gap: 6px;
-  background: #fbf9f3;
-  border-color: var(--ds-border-control);
-  color: var(--ink);
+  background: #ebe4d3;
+  border: 1px solid var(--ds-border-control);
+  box-shadow: var(--arch-shadow-xs);
+  color: #857d6f;
 }
 
 .app-shell .btn-labels:hover {
-  background: #efe9da;
+  background: #f3ede0;
   border-color: var(--ink);
+  color: var(--ink-soft);
 }
 
 .app-shell .btn-labels.active {
   background: #fbf9f3;
+  border-color: var(--ds-border-control);
+  box-shadow: var(--arch-shadow-xs);
+  color: var(--ink);
+}
+
+.app-shell .btn-labels.active:hover {
+  background: #efe9da;
   border-color: var(--ink);
   color: var(--ink);
 }
@@ -1155,22 +1241,34 @@ button.active {
 }
 
 .label-mode-badge {
-  min-width: 44px;
-  padding: 2px 6px;
+  min-width: 46px;
+  padding: 1.5px 6px;
   border-radius: 2px;
+  border: 1px dashed rgba(24, 24, 24, 0.34);
   text-align: center;
   font-size: 10px;
   font-weight: 700;
+  line-height: 1.25;
   text-transform: uppercase;
-  letter-spacing: 0.05em;
-  background: #e6dfd0;
-  color: var(--ds-text-muted);
+  letter-spacing: 0.06em;
+  background: rgba(24, 24, 24, 0.035);
+  color: #8b8273;
   pointer-events: none;
+  transition: background 90ms ease, color 90ms ease, border-color 90ms ease, box-shadow 90ms ease;
 }
 
 .btn-labels.active .label-mode-badge {
-  background: var(--crimson);
-  color: #ffffff;
+  background: #b9332a;
+  border: 1px solid #6e1a14;
+  box-shadow: 1px 1px 0 rgba(24, 24, 24, 0.24);
+  color: #fffdf8;
+}
+
+.btn-labels[data-label-mode="all"] .label-mode-badge {
+  background: #14786e;
+  border: 1px solid #0b4a44;
+  box-shadow: 1px 1px 0 rgba(24, 24, 24, 0.24);
+  color: #fffdf8;
 }
 
 /* =========================================================================
