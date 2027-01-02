@@ -26,7 +26,7 @@ import urllib.parse
 import webbrowser
 import zlib
 
-WATCHER_VERSION = 5  # Monotonic release number — increment whenever watcher.pyw changes
+WATCHER_VERSION = 6  # Monotonic release number — increment whenever watcher.pyw changes
 
 PROD_ORIGIN = "https://johnwf01.github.io"
 PROD_URL = "https://johnwf01.github.io/warframe-tile-scanner/"
