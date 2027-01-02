@@ -310,7 +310,14 @@ async function bootstrap() {
   function syncTopbarHeight() {
     if (!topbarEl) return;
     const h = Math.ceil(topbarEl.getBoundingClientRect().height);
-    if (h > 0 && h !== lastTopbarH) {
+    if (h <= 0) {
+      if (lastTopbarH !== 0) {
+        lastTopbarH = 0;
+        document.documentElement.style.removeProperty("--topbar-h");
+      }
+      return;
+    }
+    if (h !== lastTopbarH) {
       lastTopbarH = h;
       document.documentElement.style.setProperty("--topbar-h", `${h}px`);
     }
@@ -467,6 +474,7 @@ async function bootstrap() {
   const syncLabelBtn = () => {
     labelModeBadge.textContent = LABEL_BADGE[labelMode];
     btnLabels.classList.toggle("active", labelMode !== "off");
+    btnLabels.dataset.labelMode = labelMode;
   };
   syncLabelBtn();
 

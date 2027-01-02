@@ -151,6 +151,18 @@ test("CSS custom properties in styles/app.css are all defined or explicitly JS-m
   const used = [...new Set([...APP_CSS.matchAll(/var\(\s*(--[a-zA-Z0-9_-]+)/g)].map((m) => m[1]))];
   const undefinedVars = used.filter((v) => !defined.has(v) && !JS_MANAGED_VARS.has(v));
   assert.deepEqual(undefinedVars, [], `Undefined CSS custom properties in styles/app.css: ${undefinedVars.join(", ")}`);
+
+  // Guard against ResizeObserver feedback loops: .topbar must never size itself using
+  // --topbar-h, which src/main.js writes inline from .topbar's measured height.
+  const topbarRules = [...APP_CSS.matchAll(/(?:^|[}\s])\.topbar\s*\{([^}]*)\}/g)].map((m) => m[1]);
+  assert.ok(topbarRules.length > 0, "Expected at least one .topbar rule in styles/app.css");
+  for (const body of topbarRules) {
+    assert.equal(
+      /\b(?:min-|max-)?height\s*:[^;]*var\(\s*--topbar-h\b/.test(body),
+      false,
+      ".topbar height must not reference --topbar-h (ResizeObserver feedback loop on narrow->desktop resize)"
+    );
+  }
 });
 
 test("Static data/ packs are internally consistent (manifest, levels, navPacks, navBounds, aliases, nodes, defaults, cascade-spawns)", () => {
