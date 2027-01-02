@@ -731,6 +731,35 @@ function buildTopologicalArchitecture(triIndices, wx, wy, wz, nv, depth = SLAB_D
   };
 }
 
+function computeUsedVertexMetrics(triIdx, wx, wy, wz, nv) {
+  if (!triIdx || triIdx.length === 0 || nv <= 0) return null;
+  const seen = new Uint8Array(nv);
+  let count = 0;
+  let sumX = 0, sumY = 0, sumZ = 0;
+  let minX = Infinity, minY = Infinity, minZ = Infinity;
+  let maxX = -Infinity, maxY = -Infinity, maxZ = -Infinity;
+  for (let i = 0; i < triIdx.length; i++) {
+    const idx = triIdx[i];
+    if (idx >= nv || seen[idx]) continue;
+    seen[idx] = 1;
+    count++;
+    const x = wx[idx], y = wy[idx], z = wz[idx];
+    sumX += x; sumY += y; sumZ += z;
+    if (x < minX) minX = x;
+    if (x > maxX) maxX = x;
+    if (y < minY) minY = y;
+    if (y > maxY) maxY = y;
+    if (z < minZ) minZ = z;
+    if (z > maxZ) maxZ = z;
+  }
+  if (count === 0) return null;
+  return {
+    bounds3d: [minX, minY, minZ, maxX, maxY, maxZ],
+    meanCenter: [sumX / count, sumY / count, sumZ / count],
+    meanY: sumY / count,
+  };
+}
+
 /**
  * Builds world-space 3D triangle meshes (clean vs raw), exact topological 3D border & corner lines,
  * interior dihedral ramp creases, floor slab skirts, 3D AABB, and compact picking arrays.
@@ -987,6 +1016,8 @@ export function buildWorldMesh(nav, xform3d, mode = "both") {
   let cleanPickTris = null;
   let cleanTriCount = 0;
   let cleanArch = null;
+  let cleanMetrics = null;
+  let rawMetrics = null;
   let hasCleanDiff = false;
 
   if (wantClean) {
@@ -1009,6 +1040,7 @@ export function buildWorldMesh(nav, xform3d, mode = "both") {
     // Extract topology from kept triangles before slope normal smoothing
     cleanArch = buildTopologicalArchitecture(cleanTriIdx, wx, wy, wz, nv, SLAB_DEPTH, cleanTriCentroidsXZ);
     smoothMeshNormals(cleanTriVerts, cleanTriIdx, nv);
+    cleanMetrics = computeUsedVertexMetrics(cleanTriIdx, wx, wy, wz, nv);
 
     cleanRes = {
       triVerts: cleanTriVerts,
@@ -1020,6 +1052,9 @@ export function buildWorldMesh(nav, xform3d, mode = "both") {
       lines: cleanArch.lines,
       detailLines: cleanArch.detailLines,
       cornerLines: cleanArch.cornerLines,
+      bounds3d: cleanMetrics?.bounds3d || null,
+      meanCenter: cleanMetrics?.meanCenter || null,
+      meanY: cleanMetrics?.meanY ?? null,
     };
   }
 
@@ -1027,9 +1062,11 @@ export function buildWorldMesh(nav, xform3d, mode = "both") {
     let rawArch;
     if (wantClean && !hasCleanDiff && cleanArch) {
       rawArch = cleanArch;
+      rawMetrics = cleanMetrics;
     } else {
       rawArch = buildTopologicalArchitecture(rawTriIdx, wx, wy, wz, nv, SLAB_DEPTH, rawTriCentroidsXZ);
       smoothMeshNormals(rawTriVerts, rawTriIdx, nv);
+      rawMetrics = computeUsedVertexMetrics(rawTriIdx, wx, wy, wz, nv);
     }
     rawRes = {
       triVerts: rawTriVerts,
@@ -1041,8 +1078,13 @@ export function buildWorldMesh(nav, xform3d, mode = "both") {
       lines: rawArch.lines,
       detailLines: rawArch.detailLines,
       cornerLines: rawArch.cornerLines,
+      bounds3d: rawMetrics?.bounds3d || null,
+      meanCenter: rawMetrics?.meanCenter || null,
+      meanY: rawMetrics?.meanY ?? null,
     };
   }
+
+  const activeMetrics = (wantClean ? cleanMetrics : rawMetrics) || cleanMetrics || rawMetrics;
 
   return {
     clean: cleanRes,
@@ -1051,9 +1093,9 @@ export function buildWorldMesh(nav, xform3d, mode = "both") {
     triCount: wantRaw ? triCount : 0,
     cleanPickTris,
     cleanTriCount,
-    meanCenter: nv > 0 ? [sumX / nv, sumY / nv, sumZ / nv] : [0, 0, 0],
-    meanY: nv > 0 ? sumY / nv : 0,
-    bounds3d: nv > 0 ? [minX, minY, minZ, maxX, maxY, maxZ] : null,
+    meanCenter: activeMetrics ? activeMetrics.meanCenter : (nv > 0 ? [sumX / nv, sumY / nv, sumZ / nv] : [0, 0, 0]),
+    meanY: activeMetrics ? activeMetrics.meanY : (nv > 0 ? sumY / nv : 0),
+    bounds3d: activeMetrics ? activeMetrics.bounds3d : (nv > 0 ? [minX, minY, minZ, maxX, maxY, maxZ] : null),
   };
 }
 

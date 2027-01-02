@@ -621,6 +621,17 @@ export class MapCanvasRenderer {
     };
   }
 
+  _syncModeBounds(useClean) {
+    for (const gm of this.gpuMeshes.values()) {
+      const b = useClean ? (gm.cleanBounds3d || gm.rawBounds3d) : (gm.rawBounds3d || gm.cleanBounds3d);
+      const mc = useClean ? (gm.cleanMeanCenter || gm.rawMeanCenter) : (gm.rawMeanCenter || gm.cleanMeanCenter);
+      const my = useClean ? (gm.cleanMeanY ?? gm.rawMeanY) : (gm.rawMeanY ?? gm.cleanMeanY);
+      if (b) gm.bounds3d = b;
+      if (mc) gm.meanCenter = mc;
+      if (my !== null && my !== undefined) gm.meanY = my;
+    }
+  }
+
   _ensureModeBuilt(useClean) {
     const modeKey = useClean ? "clean" : "raw";
     if (this._builtModes?.[modeKey] || this.sceneItems.length === 0) return;
@@ -637,10 +648,16 @@ export class MapCanvasRenderer {
             gm.cleanPickTris = mesh.cleanPickTris;
             gm.cleanTriCount = mesh.cleanTriCount;
             gm.cleanBvh = null;
+            gm.cleanBounds3d = mesh.clean?.bounds3d || mesh.bounds3d;
+            gm.cleanMeanCenter = mesh.clean?.meanCenter || mesh.meanCenter;
+            gm.cleanMeanY = mesh.clean?.meanY ?? mesh.meanY;
           } else {
             gm.pickTris = mesh.pickTris;
             gm.triCount = mesh.triCount;
             gm.rawBvh = null;
+            gm.rawBounds3d = mesh.raw?.bounds3d || mesh.bounds3d;
+            gm.rawMeanCenter = mesh.raw?.meanCenter || mesh.meanCenter;
+            gm.rawMeanY = mesh.raw?.meanY ?? mesh.meanY;
           }
         }
       } else if (it._fbRect) {
@@ -652,10 +669,16 @@ export class MapCanvasRenderer {
               gm.cleanPickTris = mesh.cleanPickTris;
               gm.cleanTriCount = mesh.cleanTriCount;
               gm.cleanBvh = null;
+              gm.cleanBounds3d = mesh.bounds3d;
+              gm.cleanMeanCenter = mesh.meanCenter;
+              gm.cleanMeanY = mesh.meanY;
             } else {
               gm.pickTris = mesh.pickTris;
               gm.triCount = mesh.triCount;
               gm.rawBvh = null;
+              gm.rawBounds3d = mesh.bounds3d;
+              gm.rawMeanCenter = mesh.meanCenter;
+              gm.rawMeanY = mesh.meanY;
             }
           }
         }
@@ -668,6 +691,7 @@ export class MapCanvasRenderer {
     for (const it of this.sceneItems) it[srcField] = null;
     if (!this._builtModes) this._builtModes = { clean: false, raw: false };
     this._builtModes[modeKey] = true;
+    this._syncModeBounds(Boolean(this.options.clean));
   }
 
   _getActiveBatch(useClean) {
@@ -703,6 +727,12 @@ export class MapCanvasRenderer {
         cleanTriCount: mesh.cleanTriCount,
         cleanBvh: null,
         rawBvh: null,
+        cleanBounds3d: useClean ? (mesh.clean?.bounds3d || mesh.bounds3d) : null,
+        cleanMeanCenter: useClean ? (mesh.clean?.meanCenter || mesh.meanCenter) : null,
+        cleanMeanY: useClean ? (mesh.clean?.meanY ?? mesh.meanY) : null,
+        rawBounds3d: useClean ? null : (mesh.raw?.bounds3d || mesh.bounds3d),
+        rawMeanCenter: useClean ? null : (mesh.raw?.meanCenter || mesh.meanCenter),
+        rawMeanY: useClean ? null : (mesh.raw?.meanY ?? mesh.meanY),
         bounds3d: mesh.bounds3d,
         meanCenter: mesh.meanCenter,
         meanY: mesh.meanY,
@@ -796,7 +826,11 @@ export class MapCanvasRenderer {
     if (isDown) {
       if (this.heldKeys.has(key)) return;
       this._userMovedSinceLayout = true;
-      this._clearZoomGesture(false);
+      const isZoomKey = key === "+" || key === "=" || key === "-" || key === "_";
+      this._clearZoomGesture(isZoomKey);
+      if (isZoomKey) {
+        this.goal.zoom = this.cam.zoom;
+      }
       this.heldKeys.add(key);
       this.scheduleRender();
     } else {
@@ -1041,14 +1075,18 @@ export class MapCanvasRenderer {
       this.canvas.setPointerCapture(e.pointerId);
       this.activePointers.set(e.pointerId, { x: e.clientX, y: e.clientY });
 
-      if (this.activePointers.size === 2) {
-        const pts = Array.from(this.activePointers.values());
+      if (this.activePointers.size >= 2) {
         this.drag = null;
-        this.pinchState = {
-          dist: Math.hypot(pts[1].x - pts[0].x, pts[1].y - pts[0].y),
-          cx: (pts[0].x + pts[1].x) * 0.5,
-          cy: (pts[0].y + pts[1].y) * 0.5,
-        };
+        if (this.activePointers.size === 2) {
+          const pts = Array.from(this.activePointers.values());
+          this.pinchState = {
+            dist: Math.hypot(pts[1].x - pts[0].x, pts[1].y - pts[0].y),
+            cx: (pts[0].x + pts[1].x) * 0.5,
+            cy: (pts[0].y + pts[1].y) * 0.5,
+          };
+        } else {
+          this.pinchState = null;
+        }
         return;
       }
 
@@ -1153,9 +1191,22 @@ export class MapCanvasRenderer {
       }
     });
 
+    const rebaselinePinch = () => {
+      if (this.activePointers.size === 2) {
+        const pts = Array.from(this.activePointers.values());
+        this.pinchState = {
+          dist: Math.hypot(pts[1].x - pts[0].x, pts[1].y - pts[0].y),
+          cx: (pts[0].x + pts[1].x) * 0.5,
+          cy: (pts[0].y + pts[1].y) * 0.5,
+        };
+      } else {
+        this.pinchState = null;
+      }
+    };
+
     const endDrag = (e) => {
       this.activePointers.delete(e.pointerId);
-      if (this.activePointers.size < 2) this.pinchState = null;
+      rebaselinePinch();
 
       if (!this.drag || this.drag.pointerId !== e.pointerId) return;
       const dragInfo = this.drag;
@@ -1193,7 +1244,7 @@ export class MapCanvasRenderer {
         this.drag = null;
         this._setCursor("");
       }
-      if (this.activePointers.size < 2) this.pinchState = null;
+      rebaselinePinch();
     });
     this.canvas.addEventListener("webglcontextlost", (e) => {
       e.preventDefault();
@@ -1585,11 +1636,18 @@ export class MapCanvasRenderer {
 
   setOptions(patch) {
     const prevCaps = this.options.caps;
+    const prevClean = this.options.clean;
     if (patch && ("clean" in patch || "caps" in patch)) {
       this._shadowDirty = true;
       this._itemTexDirty = true;
     }
     Object.assign(this.options, patch);
+    if (patch && "clean" in patch && patch.clean !== prevClean && this.spatial) {
+      this._ensureModeBuilt(Boolean(this.options.clean));
+      this._syncModeBounds(Boolean(this.options.clean));
+      const nextMeanY = this._recomputeLayoutBounds();
+      if (nextMeanY !== null) this.layoutMeanY = nextMeanY;
+    }
     if (patch && "caps" in patch && patch.caps !== prevCaps) {
       if (this.options.caps && !this._capsBuilt && this.spatial) {
         this._rebuildGpuScene();
@@ -2162,7 +2220,7 @@ export class MapCanvasRenderer {
 
     this._shadowSpanM = spanF;
     // 1.45m vertical overhang threshold prevents all slope/navmesh self-shadowing while keeping upper-deck shadows sharp
-    this._shadowBias = clamp(1.45 / spanF, 0.004, 0.055);
+    this._shadowBias = clamp(1.45 / spanF, 0.0005, 0.055);
 
     gl.bindFramebuffer(gl.FRAMEBUFFER, this.shadowFbo);
     gl.viewport(0, 0, shadowSize, shadowSize);

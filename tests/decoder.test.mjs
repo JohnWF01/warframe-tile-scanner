@@ -17,7 +17,7 @@ import {
 import { decodeCustomBase64, decodeLpCode, solveSpatialLayout, computeMainPath } from "../src/lp-decoder.js";
 import { predictGuaranteedNavPack, StaticMapStore } from "../src/data-store.js";
 import { hexToRgba, RoomLabelStore } from "../src/room-labels.js";
-import { buildOrthoViewProjectionMatrix, buildWorldMesh, computeCameraBasis, projectPoint3D, wrapAngleDelta } from "../src/renderer.js";
+import { buildOrthoViewProjectionMatrix, buildWorldMesh, computeCameraBasis, MapCanvasRenderer, projectPoint3D, wrapAngleDelta } from "../src/renderer.js";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const ROOT = path.resolve(__dirname, "..");
@@ -1682,4 +1682,85 @@ test("decodeLpCode retries custom-fitting bitstream when undefined cl leaves >= 
   assert.equal(r2.layout.remainingBits, 2);
   assert.equal(r2.layout.cinematic, "EarthRegion");
   assert.ok(r2.layout.doors.every((d) => d.fitting !== "NONE"));
+});
+
+test("buildWorldMesh computes per-mode bounds from kept triangles only (excluding clean-dropped islands)", () => {
+  const railjackNav = readGzJson("data/nav/Railjack.json.gz");
+  const nav = railjackNav["/Lotus/Levels/Railjack/GrineerRadarShip/AsteroidRadarInteriorBridge"];
+  assert.ok(nav, "AsteroidRadarInteriorBridge navmesh must exist");
+  const idMat = [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1];
+
+  const cleanMesh = buildWorldMesh(nav, idMat, "clean");
+  const rawMesh = buildWorldMesh(nav, idMat, "raw");
+  assert.ok(cleanMesh.bounds3d[4] < 4.0, `Clean maxY should exclude 28.6m floating junk (got ${cleanMesh.bounds3d[4]})`);
+  assert.ok(rawMesh.bounds3d[4] > 28.0, `Raw maxY should retain raw vertices (got ${rawMesh.bounds3d[4]})`);
+});
+
+test("MapCanvasRenderer guards 3-finger touch pinch and clears wheel zoom velocity on keyboard zoom", () => {
+  const listeners = new Map();
+  const fakeCanvas = {
+    width: 1000,
+    height: 600,
+    style: {},
+    parentElement: { getBoundingClientRect: () => ({ width: 1000, height: 600, left: 0, top: 0 }), appendChild() {}, insertBefore() {} },
+    getBoundingClientRect: () => ({ width: 1000, height: 600, left: 0, top: 0 }),
+    getContext: () => null,
+    focus() {},
+    setPointerCapture() {},
+    addEventListener(type, fn) { listeners.set(type, fn); },
+    removeEventListener() {},
+  };
+  const prevWin = globalThis.window;
+  const prevDoc = globalThis.document;
+  const prevRO = globalThis.ResizeObserver;
+  const prevRAF = globalThis.requestAnimationFrame;
+  const prevCAF = globalThis.cancelAnimationFrame;
+  globalThis.window = { devicePixelRatio: 1, matchMedia: () => ({ addEventListener() {}, removeEventListener() {} }), addEventListener() {}, removeEventListener() {}, requestAnimationFrame: () => 0, cancelAnimationFrame() {} };
+  globalThis.document = { createElement: () => ({ width: 1000, height: 600, style: {}, className: "", setAttribute() {}, getContext: () => null }) };
+  globalThis.ResizeObserver = class { observe() {} disconnect() {} };
+  globalThis.requestAnimationFrame = () => 0;
+  globalThis.cancelAnimationFrame = () => {};
+  let selectedCalls = 0;
+  try {
+    const r = new MapCanvasRenderer(fakeCanvas, { onSelectRoom: () => { selectedCalls++; } });
+    r.width = 1000; r.height = 600;
+    r._pick3D = () => ({ kind: "room", idx: 0 });
+    r.cam = { tx: 0, ty: 0, tz: 0, yaw: 45, pitch: 44, zoom: 2 };
+    r.goal = { ...r.cam };
+    r.layoutBounds = [-200, -50, -200, 200, 50, 200];
+
+    // 1. 3-finger touch during pinch must not create drag, fire phantom click, or jump zoom
+    const down = listeners.get("pointerdown");
+    const move = listeners.get("pointermove");
+    const up = listeners.get("pointerup");
+    down({ button: 0, pointerId: 1, clientX: 100, clientY: 100 });
+    down({ button: 0, pointerId: 2, clientX: 200, clientY: 100 });
+    down({ button: 0, pointerId: 3, clientX: 500, clientY: 300 });
+    assert.equal(r.drag, null, "3rd finger must not start single-finger drag");
+    move({ pointerId: 1, clientX: 150, clientY: 100 });
+    up({ type: "pointerup", pointerId: 3, clientX: 500, clientY: 300 });
+    assert.equal(selectedCalls, 0, "Lifting 3rd finger must not fire phantom room click");
+    const zoomBefore = r.cam.zoom;
+    move({ pointerId: 1, clientX: 151, clientY: 100 });
+    assert.ok(Math.abs(r.cam.zoom - zoomBefore) < 0.05, `Pinch re-baseline must avoid zoom jump (before=${zoomBefore}, after=${r.cam.zoom})`);
+
+    // 2. Keyboard '-' zoom immediately after wheel zoom-in must decrease zoom on first step
+    r.cam.zoom = 2; r.goal.zoom = 2; r.zoomLogVel = 0;
+    for (let i = 0; i < 6; i++) {
+      r._zoomAtScreen(500, 300, Math.exp(180 * 0.0005075), false);
+      r._stepCamera(1000 + i * 16);
+    }
+    const preZoom = r.cam.zoom;
+    r.setHeldKey("-", true, {});
+    assert.equal(r.zoomLogVel, 0, "Pressing '-' must clear leftover wheel zoomLogVel");
+    assert.equal(r.goal.zoom, r.cam.zoom, "Pressing '-' must sync goal.zoom to current zoom");
+    r._stepCamera(1200);
+    assert.ok(r.cam.zoom < preZoom, `Keyboard '-' must zoom out immediately (pre=${preZoom}, after=${r.cam.zoom})`);
+  } finally {
+    globalThis.window = prevWin;
+    globalThis.document = prevDoc;
+    globalThis.ResizeObserver = prevRO;
+    globalThis.requestAnimationFrame = prevRAF;
+    globalThis.cancelAnimationFrame = prevCAF;
+  }
 });
