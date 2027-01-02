@@ -1664,3 +1664,22 @@ test("log-parser falls back to client JSON hubMission and never binds pending no
   assert.equal(rev.runs.length, 1);
   assert.equal(rev.runs[0].nodeId, "TauNode104");
 });
+
+test("decodeLpCode retries custom-fitting bitstream when undefined cl leaves >= 8 trailing bits", () => {
+  const grineerPack = readGzJson("data/levels/Grineer.json.gz");
+  const levelPath = "/Lotus/Levels/Proc/Grineer/GrineerForestExcavation";
+  const levelDef = grineerPack[levelPath];
+  assert.ok(levelDef, "GrineerForestExcavation definition must exist");
+
+  const r1 = decodeLpCode("MsItWoNEbMClANVK9a7bcHCEAQgAAAAA", levelPath, levelDef);
+  assert.ok(r1.layout, r1.error);
+  assert.equal(r1.layout.remainingBits, 0);
+  assert.equal(r1.layout.cinematic, "EarthRegion");
+  assert.ok(r1.layout.doors.every((d) => d.fitting !== "NONE"), "Custom-fitting doors must not decode as NONE");
+
+  const r2 = decodeLpCode("IlAcaoSgYUUJCDNkL3EWv262WEAQAAAAAAAA", levelPath, levelDef);
+  assert.ok(r2.layout, r2.error);
+  assert.equal(r2.layout.remainingBits, 2);
+  assert.equal(r2.layout.cinematic, "EarthRegion");
+  assert.ok(r2.layout.doors.every((d) => d.fitting !== "NONE"));
+});

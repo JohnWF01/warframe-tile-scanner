@@ -435,8 +435,12 @@ export function decodeLpCode(code, levelPath, levelDef) {
   }
 
   const attemptA = decodeBitStream(code, levelPath, bytes, levelDef, gidLookup, false);
-  if (attemptA.layout) return attemptA;
-  return decodeBitStream(code, levelPath, bytes, levelDef, gidLookup, true);
+  if (attemptA.layout && attemptA.layout.remainingBits < 8) return attemptA;
+  const attemptB = decodeBitStream(code, levelPath, bytes, levelDef, gidLookup, true);
+  if (attemptB.layout && (!attemptA.layout || attemptB.layout.remainingBits < 8)) {
+    return attemptB;
+  }
+  return attemptA.layout ? attemptA : attemptB;
 }
 
 function buildRectFromBounds(x0, z0, x1, z1, ym, worldMat, y0 = ym, y1 = ym) {
