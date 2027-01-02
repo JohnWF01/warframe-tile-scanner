@@ -14,7 +14,8 @@ layout(location = 0) in vec2 aQuad;
 out vec2 vUv;
 void main() {
   vUv = aQuad * 0.5 + 0.5;
-  gl_Position = vec4(aQuad, 0.9999, 1.0);
+  // Rendered at far depth after opaque rooms so hardware early-Z skips 100% of covered room pixels
+  gl_Position = vec4(aQuad, 0.99999, 1.0);
 }
 `;
 
@@ -60,16 +61,17 @@ precision highp float;
 layout(location = 0) in vec3 aPos;
 layout(location = 1) in vec3 aNormal;
 layout(location = 2) in float aItemId;
-layout(location = 3) in vec3 aEdgeDist; // Exact perpendicular distance (m) to open boundary edges
+layout(location = 3) in vec3 aEdgeDistMm; // Quantized perpendicular distance (mm) to open boundary edges
 uniform mat4 uMVP;
+uniform mat4 uLightMVP;
+uniform vec2 uLayoutY; // x: minY, y: maxY for multi-deck elevation hierarchy
 uniform float uIsSlab;
 uniform sampler2D uItemTex;
-out vec3 vWorldPos;
 out vec3 vNormal;
-out vec3 vColor;
-out vec3 vStyle;    // x: tint, y: highlight, z: alpha
+out vec3 vAlbedo;
+out vec3 vShadowUv;
+out vec2 vHiAlpha;  // x: highlight, y: alpha
 out vec3 vEdgeDist;
-out vec2 vRoomYNorm;
 void main() {
   int id = int(aItemId + 0.5);
   vec4 row0 = texelFetch(uItemTex, ivec2(id, 0), 0); // rgb, tint
@@ -77,48 +79,60 @@ void main() {
   vec4 row2 = texelFetch(uItemTex, ivec2(id, 2), 0); // hi, floorAlpha, unused, visible
   if (row2.a < 0.5) {
     gl_Position = vec4(2.0, 2.0, 2.0, 1.0);
-    vWorldPos = aPos;
     vNormal = aNormal;
-    vColor = row0.rgb;
-    vStyle = vec3(0.0);
-    vEdgeDist = vec3(99.0);
-    vRoomYNorm = vec2(0.0, 1.0);
+    vAlbedo = row0.rgb;
+    vShadowUv = vec3(2.0);
+    vHiAlpha = vec2(0.0);
+    vEdgeDist = vec3(65.535);
     return;
   }
-  float rMinN = (row1.r * 255.0 * 256.0 + row1.g * 255.0) / 65535.0;
-  float rMaxN = (row1.b * 255.0 * 256.0 + row1.a * 255.0) / 65535.0;
-  vWorldPos = aPos;
+
+  // Compute global height harmony + per-room downward pit tint once per vertex (linear in Y)
+  float ySpan = max(5.0, uLayoutY.y - uLayoutY.x);
+  float globalElev = clamp((aPos.y - uLayoutY.x) / ySpan, 0.0, 1.0);
+  float rMinN = (row1.r * 65280.0 + row1.g * 255.0) * (1.0 / 65535.0);
+  float rMaxN = (row1.b * 65280.0 + row1.a * 255.0) * (1.0 / 65535.0);
+  float roomMinY = mix(uLayoutY.x, uLayoutY.y, rMinN);
+  float roomMaxY = mix(uLayoutY.x, uLayoutY.y, rMaxN);
+  float roomSpan = max(0.0, roomMaxY - roomMinY);
+  float localElev = clamp((aPos.y - roomMinY) / max(4.0, roomSpan), 0.0, 1.0);
+  float multiDeck = smoothstep(2.5, 7.0, roomSpan);
+
+  vec3 globalTint = mix(vec3(0.92, 0.94, 0.97), vec3(1.03, 1.02, 1.00), globalElev);
+  vec3 depthTint = mix(vec3(1.0), vec3(0.75, 0.80, 0.89), (1.0 - localElev) * multiDeck * 0.88);
+  vec3 basePaper = vec3(0.910, 0.882, 0.826);
+
   vNormal = aNormal;
-  vColor = row0.rgb;
-  vStyle = vec3(row0.a, row2.r, uIsSlab > 0.5 ? 1.0 : row2.g);
-  vEdgeDist = aEdgeDist;
-  vRoomYNorm = vec2(rMinN, rMaxN);
+  vAlbedo = mix(basePaper, row0.rgb, clamp(row0.a, 0.0, 0.88)) * (globalTint * depthTint);
+  // Orthographic light projection is strictly affine (w == 1): project once per vertex instead of per fragment
+  vShadowUv = uIsSlab > 0.5 ? vec3(2.0) : ((uLightMVP * vec4(aPos, 1.0)).xyz * 0.5 + 0.5);
+  vHiAlpha = vec2(row2.r, uIsSlab > 0.5 ? 1.0 : row2.g);
+  vEdgeDist = aEdgeDistMm * 0.001;
   gl_Position = uMVP * vec4(aPos, 1.0);
 }
 `;
 
 export const FLOOR_FS = `#version 300 es
 precision highp float;
-in vec3 vWorldPos;
 in vec3 vNormal;
-in vec3 vColor;
-in vec3 vStyle;    // x: tintStrength, y: highlight, z: alpha
+in vec3 vAlbedo;
+in vec3 vShadowUv;
+in vec2 vHiAlpha;  // x: highlight, y: alpha
 in vec3 vEdgeDist; // Exact perpendicular distances (m) to open boundary edges of this triangle
-in vec2 vRoomYNorm;
 uniform vec3 uViewDir;
 uniform float uIsSlab;      // 0 = floor, 1 = topological extruded cutaway slab
-uniform vec2 uLayoutY;      // x: minY, y: maxY for multi-deck elevation hierarchy
-uniform mat4 uLightMVP;
 uniform vec4 uShadowParams; // x: enabled (0 or 1), y: depthBias, z: invShadowSize, w: lightSpanMeters
 uniform highp sampler2DShadow uShadowMap;
 out vec4 outColor;
 
+// Pre-normalized architectural key light directions
+const vec3 KEY_DIR = vec3(0.3204966, 0.8813657, 0.3505432);
+const vec3 SIDE_KEY = vec3(0.6224732, 0.3011967, 0.7228721);
+
 // Silky anti-aliased architectural cast shadow using 8-tap rotated Poisson hardware-bilinear PCF
 // on a single static high-res shadow map (zero zoom popping, zero blocky staircase teeth, zero muddy blur).
-float computeCastShadow(vec3 worldPos) {
+float computeCastShadow(vec3 uv) {
   if (uShadowParams.x < 0.5) return 1.0;
-  vec4 lc = uLightMVP * vec4(worldPos, 1.0);
-  vec3 uv = lc.xyz * 0.5 + 0.5;
   if (uv.x < 0.002 || uv.x > 0.998 || uv.y < 0.002 || uv.y > 0.998 || uv.z > 0.999) {
     return 1.0;
   }
@@ -139,41 +153,20 @@ float computeCastShadow(vec3 worldPos) {
 }
 
 void main() {
-  vec3 tealHi = vec3(0.14, 0.68, 0.63);
-  vec3 V = normalize(uViewDir);
-  vec3 keyDir = normalize(vec3(0.32, 0.88, 0.35));
-
-  // Subtle global height harmony (keeps flat rooms & connectors true to palette)
-  // paired with per-room downward depth darkening inside multi-deck rooms (Park, Amphi, Brig)
-  float ySpan = max(5.0, uLayoutY.y - uLayoutY.x);
-  float globalElev = clamp((vWorldPos.y - uLayoutY.x) / ySpan, 0.0, 1.0);
-  float roomMinY = mix(uLayoutY.x, uLayoutY.y, vRoomYNorm.x);
-  float roomMaxY = mix(uLayoutY.x, uLayoutY.y, vRoomYNorm.y);
-  float roomSpan = max(0.0, roomMaxY - roomMinY);
-  float localElev = clamp((vWorldPos.y - roomMinY) / max(4.0, roomSpan), 0.0, 1.0);
-  float multiDeck = smoothstep(2.5, 7.0, roomSpan);
-
-  vec3 globalTint = mix(vec3(0.92, 0.94, 0.97), vec3(1.03, 1.02, 1.00), globalElev);
-  float pitDepth = (1.0 - localElev) * multiDeck;
-  vec3 depthTint = mix(vec3(1.0), vec3(0.75, 0.80, 0.89), pitDepth * 0.88);
-  vec3 elevTint = globalTint * depthTint;
-
-  // Pure clean architectural gouache albedo
-  vec3 basePaper = vec3(0.910, 0.882, 0.826);
-  vec3 albedo = mix(basePaper, vColor, clamp(vStyle.x, 0.0, 0.88)) * elevTint;
-
+  const vec3 tealHi = vec3(0.14, 0.68, 0.63);
+  vec3 albedo = vAlbedo;
   vec3 col;
+
   if (uIsSlab > 0.5) {
     // Crisp 2-band architectural cutaway side wall:
     // - Zero fake gradient topInk/topBevel halo (real GL_LINES ink borders & corner creases sit cleanly on top)
     // - Zero grazing-angle shadow map acne on vertical walls
     float bottomFrac = clamp(vNormal.y, 0.0, 1.0);
-    vec3 horizN = vec3(vNormal.x, 0.0, vNormal.z);
+    vec2 horizN = vNormal.xz;
     float hLen = length(horizN);
-    vec3 N = hLen > 1e-4 ? (horizN / hLen) : vec3(0.0, 0.0, 1.0);
+    vec3 N = hLen > 1e-4 ? vec3(horizN.x / hLen, 0.0, horizN.y / hLen) : vec3(0.0, 0.0, 1.0);
 
-    vec3 sideKey = normalize(vec3(0.62, 0.30, 0.72));
-    float sideNdl = max(dot(N, sideKey), 0.0);
+    float sideNdl = max(dot(N, SIDE_KEY), 0.0);
     float sideBand = smoothstep(0.26, 0.36, sideNdl);
 
     vec3 shadowSide = albedo * vec3(0.56, 0.60, 0.69);
@@ -182,12 +175,13 @@ void main() {
     // Clean, subtle top-to-bottom architectural cutaway shading
     slabCol *= mix(1.02, 0.84, bottomFrac);
 
-    col = mix(slabCol, tealHi, vStyle.y * 0.24);
+    col = mix(slabCol, tealHi, vHiAlpha.x * 0.24);
   } else {
+    vec3 V = uViewDir;
     vec3 N = normalize(vNormal);
     if (dot(N, V) < 0.0) N = -N;
     float slopeContrast = 1.0 - abs(N.y);
-    float NdotL = max(dot(N, keyDir), 0.0);
+    float NdotL = max(dot(N, KEY_DIR), 0.0);
 
     // Clean directional ramp/slope shading (flat floors stay 100% uniform, zero Gouraud dents)
     float slopeLit = smoothstep(0.26, 0.88, NdotL);
@@ -196,31 +190,30 @@ void main() {
     // Handcrafted architectural Copic/gouache edge pooling + crisp sunlit paper rim along outer ledges
     float edgeM = min(vEdgeDist.x, min(vEdgeDist.y, vEdgeDist.z));
     float edgeFw = max(fwidth(edgeM), 0.004);
-    // Fade smoothly when zoomed far out so distant miniature rooms never alias
     float rimVis = 1.0 - smoothstep(0.18, 0.65, edgeFw);
-    // Subtle richer pigment pooling right inside the ink outline (0..0.52m)
     float poolBand = (1.0 - smoothstep(0.08, 0.52, edgeM)) * rimVis;
     baseCol *= mix(vec3(1.0), vec3(0.925, 0.935, 0.960), poolBand * 0.72);
-    // Crisp razor-thin sunlit paper bevel catchlight right next to the ink line (0.04..0.18m)
     float lipBand = (1.0 - smoothstep(0.04, 0.19, edgeM)) * smoothstep(0.0, 0.05, edgeM) * rimVis;
     baseCol += vec3(0.048, 0.046, 0.040) * lipBand;
 
     // Crisp graphic cel cast shadow from overhanging upper decks
-    float shadowLit = computeCastShadow(vWorldPos);
+    float shadowLit = computeCastShadow(vShadowUv);
     vec3 shadowTint = mix(vec3(0.74, 0.78, 0.87), vec3(1.0), shadowLit);
     col = baseCol * shadowTint;
 
-    // Subtle crisp sheen on sloped ramps while orbiting
-    vec3 H = normalize(keyDir + V);
-    float NdotH = max(dot(N, H), 0.0);
-    float celSpec = smoothstep(0.84, 0.95, NdotH) * NdotL * shadowLit * slopeContrast;
-    col += vec3(0.08, 0.076, 0.068) * celSpec;
+    // Subtle crisp sheen on sloped ramps while orbiting (skip H computation on flat floors)
+    if (slopeContrast > 0.005) {
+      vec3 H = normalize(KEY_DIR + V);
+      float NdotH = max(dot(N, H), 0.0);
+      float celSpec = smoothstep(0.84, 0.95, NdotH) * NdotL * shadowLit * slopeContrast;
+      col += vec3(0.08, 0.076, 0.068) * celSpec;
+    }
 
     // Clean highlight on hover/selection
-    col = mix(col, vec3(0.99, 0.99, 0.97), vStyle.y * 0.24);
+    col = mix(col, vec3(0.99, 0.99, 0.97), vHiAlpha.x * 0.24);
   }
 
-  outColor = vec4(clamp(col, 0.0, 1.0), vStyle.z);
+  outColor = vec4(clamp(col, 0.0, 1.0), vHiAlpha.y);
 }
 `;
 

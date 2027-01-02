@@ -1380,7 +1380,7 @@ test("renderer resizes on devicePixelRatio matchMedia change", async () => {
     globalThis.window.devicePixelRatio = 2;
     for (const fn of [...queries[0].listeners]) fn();
 
-    assert.equal(fakeCanvas.width, 1500); // capped at 1.5x glDpr
+    assert.equal(fakeCanvas.width, 2000); // sharp native 2.0x glDpr (zero CSS upscaling)
     assert.equal(renderer.overlay.width, 2000); // sharp 2.0x overlay dpr
     assert.equal(queries.length, 2);
     assert.equal(queries[1].query, "(resolution: 2dppx)");
@@ -1552,4 +1552,70 @@ test("buildWorldMesh locks outlines to slabs, protects flat floor normals, and e
     if (c.triEdgeDist[i] < 50 && c.triEdgeDist[i] > maxFiniteAlt) maxFiniteAlt = c.triEdgeDist[i];
   }
   assert.ok(maxFiniteAlt >= 3.5, `Expected exact perpendicular deck altitude >= 3.5m, got ${maxFiniteAlt}`);
+});
+
+test("buildMeshBVH / rayIntersectsBVH matches brute-force rayIntersectsMesh across oblique & axis-aligned rays", async () => {
+  const { buildMeshBVH, rayIntersectsBVH, rayIntersectsMesh, projectPoint3DInto } = await import("../src/renderer-geometry.js");
+  const { applyCategoryColors, getCategoryColorsVersion, writeHexRgbBytes } = await import("../src/renderer-palette.js");
+
+  // Multi-deck 8x8 grid (2 stacked layers = 256 triangles > 32 BVH threshold)
+  const tris = [];
+  for (const yBase of [0, 6.5]) {
+    for (let gx = 0; gx < 8; gx++) {
+      for (let gz = 0; gz < 8; gz++) {
+        const x0 = gx * 4, z0 = gz * 4;
+        const x1 = x0 + 4, z1 = z0 + 4;
+        const yTilt = yBase + (gx === 3 ? 1.2 : 0);
+        tris.push(x0, yBase, z0, x1, yTilt, z0, x1, yTilt, z1);
+        tris.push(x0, yBase, z0, x1, yTilt, z1, x0, yBase, z1);
+      }
+    }
+  }
+  const triCount = tris.length / 9;
+  const bruteTris = new Float32Array(tris);
+  const bvhTris = new Float32Array(tris);
+  const bvh = buildMeshBVH(bvhTris, triCount);
+  assert.ok(bvh && bvh.bounds.length > 0 && bvh.meta.length > 0, "BVH should be constructed for 256-tri mesh");
+
+  // Test oblique rays, strict vertical top-down rays (dx=dz=0), and misses
+  const testRays = [
+    [16, 50, 16, 0, -1, 0],
+    [14, 50, 18, 0, -1, 0],
+    [-20, 40, -20, 0.5, -0.7, 0.51],
+    [50, 40, 50, -0.45, -0.8, -0.39],
+    [100, 50, 100, 0, -1, 0], // miss
+    [16, 3.2, -10, 0, 0, 1],  // horizontal between decks (miss)
+  ];
+  for (let gx = -1; gx <= 9; gx++) {
+    for (let gz = -1; gz <= 9; gz++) {
+      const len = Math.hypot(0.32, -0.88, 0.35);
+      testRays.push([gx * 3.7 - 12, 42, gz * 3.7 - 12, 0.32 / len, -0.88 / len, 0.35 / len]);
+    }
+  }
+
+  for (const [ox, oy, oz, dx, dy, dz] of testRays) {
+    const tBrute = rayIntersectsMesh(ox, oy, oz, dx, dy, dz, bruteTris, triCount, 5000);
+    const tBvh = rayIntersectsBVH(ox, oy, oz, dx, dy, dz, bvhTris, bvh, 5000);
+    assert.ok(
+      Math.abs(tBrute - tBvh) < 1e-4,
+      `BVH mismatch for ray (${ox},${oy},${oz})->(${dx},${dy},${dz}): brute=${tBrute}, bvh=${tBvh}`
+    );
+  }
+
+  // Zero-alloc projection parity
+  const vp = buildOrthoViewProjectionMatrix([10, 2, -5], 35, 44, 2.5, 1280, 720);
+  const pArr = projectPoint3D(14, 6, -2, vp.mvp, 1280, 720);
+  const pBuf = new Float64Array(4);
+  projectPoint3DInto(14, 6, -2, vp.mvp, 1280, 720, pBuf);
+  for (let i = 0; i < 4; i++) assert.ok(Math.abs(pArr[i] - pBuf[i]) < 1e-9);
+
+  // Zero-alloc hex byte parser & palette version counter
+  const out = new Uint8Array(6);
+  writeHexRgbBytes("#7ea3b8", out, 0);
+  assert.deepEqual([...out.slice(0, 3)], [0x7e, 0xa3, 0xb8]);
+  writeHexRgbBytes("bad", out, 3);
+  assert.deepEqual([...out.slice(3, 6)], [148, 163, 184]);
+  const vBefore = getCategoryColorsVersion();
+  applyCategoryColors({});
+  assert.equal(getCategoryColorsVersion(), vBefore + 1);
 });

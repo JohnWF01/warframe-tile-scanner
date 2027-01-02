@@ -16,9 +16,10 @@ import {
   DEFAULT_VISUAL_SETTINGS,
   applyCategoryColors,
   getCategoryColor,
+  getCategoryColorsVersion,
   getRoomColorHex,
   getRoomIdleTint,
-  hexToRgb01,
+  writeHexRgbBytes,
 } from "./renderer-palette.js";
 import {
   DEG_TO_RAD,
@@ -27,6 +28,7 @@ import {
   SLAB_DEPTH,
   Z_HALF,
   buildFallbackQuadMesh,
+  buildMeshBVH,
   buildOrthoViewProjectionMatrix,
   buildWorldMesh,
   clamp,
@@ -35,6 +37,7 @@ import {
   lerp,
   projectPoint3D,
   rayIntersectsAABB,
+  rayIntersectsBVH,
   rayIntersectsMesh,
   transformNavVertex,
   wrapAngleDelta,
@@ -98,7 +101,7 @@ export class MapCanvasRenderer {
     this.callbacks = callbacks;
 
     this.dpr = Math.min(window.devicePixelRatio || 1, 2);
-    this.glDpr = Math.min(window.devicePixelRatio || 1, 1.5);
+    this.glDpr = Math.min(window.devicePixelRatio || 1, 2);
     this.width = 0;
     this.height = 0;
 
@@ -139,6 +142,11 @@ export class MapCanvasRenderer {
     this.batches = { clean: null, raw: null };
     this.sceneItems = [];
     this.itemTexData = new Uint8Array(MAX_BATCH_ITEMS * 3 * 4);
+    this._itemTexDirty = true;
+    this._itemBoundsDirty = true;
+    this._lastPaletteVersion = -1;
+    this._lastCursor = "";
+    this._canvasRect = null;
 
     // Hardware-accelerated 3D Orthographic camera:
     // target (tx, ty, tz) is dead-center; zoom is CSS pixels per world meter.
@@ -288,8 +296,8 @@ export class MapCanvasRenderer {
     gl.vertexAttribPointer(0, 2, gl.FLOAT, false, 0, 0);
     gl.bindVertexArray(null);
 
-    // Default generic value for location 3 (aEdgeDist) when slab VAO does not bind an edge-dist buffer
-    gl.vertexAttrib3f(3, 99.0, 99.0, 99.0);
+    // Default generic value for location 3 (aEdgeDistMm) when slab VAO does not bind an edge-dist buffer
+    gl.vertexAttrib3f(3, 65535.0, 65535.0, 65535.0);
 
     gl.enable(gl.DEPTH_TEST);
     gl.enable(gl.BLEND);
@@ -305,14 +313,9 @@ export class MapCanvasRenderer {
     if (b.fbTriBuf) gl.deleteBuffer(b.fbTriBuf);
     if (b.slabVao) gl.deleteVertexArray(b.slabVao);
     if (b.slabBuf) gl.deleteBuffer(b.slabBuf);
+    if (b.slabIbo) gl.deleteBuffer(b.slabIbo);
     if (b.lineVao) gl.deleteVertexArray(b.lineVao);
     if (b.lineBuf) gl.deleteBuffer(b.lineBuf);
-    if (b.detailLineVao) gl.deleteVertexArray(b.detailLineVao);
-    if (b.detailLineBuf) gl.deleteBuffer(b.detailLineBuf);
-    if (b.cornerLineVao) gl.deleteVertexArray(b.cornerLineVao);
-    if (b.cornerLineBuf) gl.deleteBuffer(b.cornerLineBuf);
-    if (b.rimVao) gl.deleteVertexArray(b.rimVao);
-    if (b.rimBuf) gl.deleteBuffer(b.rimBuf);
   }
 
   _disposeGpuMeshes() {
@@ -334,8 +337,8 @@ export class MapCanvasRenderer {
 
     let triVertTotal = 0;
     let fbTriVertTotal = 0;
-    let slabVertTotal = 0;
-    let lineVertTotal = 0;
+    let slabQuadTotal = 0;
+    let majorLineVertTotal = 0;
     let detailLineVertTotal = 0;
     let cornerLineVertTotal = 0;
     let rimVertTotal = 0;
@@ -346,24 +349,62 @@ export class MapCanvasRenderer {
       if (!src) continue;
       if (it.isFallback) fbTriVertTotal += src.triVertCount;
       else triVertTotal += src.triVertCount;
-      slabVertTotal += src.slabVertCount;
-      lineVertTotal += (src.lines?.length || 0) / 3;
+      slabQuadTotal += (src.slabVertCount / 6) | 0;
+      majorLineVertTotal += (src.lines?.length || 0) / 3;
       detailLineVertTotal += (src.detailLines?.length || 0) / 3;
       cornerLineVertTotal += (src.cornerLines?.length || 0) / 3;
       rimVertTotal += (src.rimLines?.length || 0) / 3;
     }
 
-    // Floor & fallback vertices: pos(3) + norm(3) + itemId(1) + edgeDist(3) = 10 floats (40 bytes)
-    const triData = new Float32Array(triVertTotal * 10);
-    const fbTriData = new Float32Array(fbTriVertTotal * 10);
-    // Slab vertices: pos(3) + norm(3) + itemId(1) = 7 floats (28 bytes)
-    const slabData = new Float32Array(slabVertTotal * 7);
-    const lineData = new Float32Array(lineVertTotal * 4);
-    const detailLineData = new Float32Array(detailLineVertTotal * 4);
-    const cornerLineData = new Float32Array(cornerLineVertTotal * 4);
-    const rimData = new Float32Array(rimVertTotal * 4);
+    // Compressed Floor & Fallback vertices (24 bytes/vert vs 40 bytes/vert — 40% less VRAM & bandwidth):
+    //   [0..11]  aPos        : 3 x float32
+    //   [12..15] aNormal     : 3 x int8 normalized + 1B pad
+    //   [16..17] aItemId     : 1 x uint16
+    //   [18..23] aEdgeDistMm : 3 x uint16 (millimeters, 0..65.535m)
+    const triRaw = new ArrayBuffer(triVertTotal * 24);
+    const triF32 = new Float32Array(triRaw);
+    const triI8 = new Int8Array(triRaw);
+    const triU16 = new Uint16Array(triRaw);
 
-    let tp = 0, ftp = 0, sp = 0, lp = 0, dlp = 0, clp = 0, rp = 0;
+    const fbRaw = new ArrayBuffer(fbTriVertTotal * 24);
+    const fbF32 = new Float32Array(fbRaw);
+    const fbI8 = new Int8Array(fbRaw);
+    const fbU16 = new Uint16Array(fbRaw);
+
+    // Indexed compressed Slab quads (4 verts x 20B + 6 indices vs 6 verts x 28B — ~45% smaller & 33% fewer VS calls):
+    //   [0..11]  aPos    : 3 x float32
+    //   [12..15] aNormal : 3 x int8 normalized (nx, bottomFrac, nz) + 1B pad
+    //   [16..19] aItemId : 1 x uint16 + 2B pad
+    const slabVertTotal = slabQuadTotal * 4;
+    const slabIndexCount = slabQuadTotal * 6;
+    const slabRaw = new ArrayBuffer(slabVertTotal * 20);
+    const slabF32 = new Float32Array(slabRaw);
+    const slabI8 = new Int8Array(slabRaw);
+    const slabU16 = new Uint16Array(slabRaw);
+    const slabUseU32 = slabVertTotal > 65535;
+    const slabIndices = slabUseU32 ? new Uint32Array(slabIndexCount) : new Uint16Array(slabIndexCount);
+
+    // Unified Line VBO: [rim | detail | corner | major] in a single VAO (eliminates 3 VAO binds/frame)
+    const rimStart = 0;
+    const detailStart = rimStart + rimVertTotal;
+    const cornerStart = detailStart + detailLineVertTotal;
+    const majorStart = cornerStart + cornerLineVertTotal;
+    const totalLineVerts = majorStart + majorLineVertTotal;
+    const lineData = new Float32Array(totalLineVerts * 4);
+
+    const packNorm = (v) => {
+      const n = Math.round(v * 127);
+      return n < -127 ? -127 : (n > 127 ? 127 : n);
+    };
+    const packMm = (d) => {
+      if (d <= 0) return 0;
+      const mm = Math.round(d * 1000);
+      return mm >= 65535 ? 65535 : mm;
+    };
+
+    let tvi = 0, ftvi = 0, svi = 0, si = 0;
+    let rp = rimStart * 4, dlp = detailStart * 4, clp = cornerStart * 4, lp = majorStart * 4;
+
     for (let i = 0; i < items.length; i++) {
       const it = items[i];
       const src = useClean ? it._cleanSrc : it._rawSrc;
@@ -374,29 +415,93 @@ export class MapCanvasRenderer {
       const ed = src.triEdgeDist;
       if (it.isFallback) {
         for (let k = 0, dk = 0; k < tv.length; k += 6, dk += 3) {
-          fbTriData[ftp++] = tv[k];     fbTriData[ftp++] = tv[k + 1]; fbTriData[ftp++] = tv[k + 2];
-          fbTriData[ftp++] = tv[k + 3]; fbTriData[ftp++] = tv[k + 4]; fbTriData[ftp++] = tv[k + 5];
-          fbTriData[ftp++] = id;
-          fbTriData[ftp++] = ed ? ed[dk] : 99;
-          fbTriData[ftp++] = ed ? ed[dk + 1] : 99;
-          fbTriData[ftp++] = ed ? ed[dk + 2] : 99;
+          const fOff = ftvi * 6;
+          const bOff = ftvi * 24 + 12;
+          const uOff = ftvi * 12 + 8;
+          fbF32[fOff]     = tv[k];
+          fbF32[fOff + 1] = tv[k + 1];
+          fbF32[fOff + 2] = tv[k + 2];
+          fbI8[bOff]      = packNorm(tv[k + 3]);
+          fbI8[bOff + 1]  = packNorm(tv[k + 4]);
+          fbI8[bOff + 2]  = packNorm(tv[k + 5]);
+          fbU16[uOff]     = id;
+          fbU16[uOff + 1] = ed ? packMm(ed[dk]) : 65535;
+          fbU16[uOff + 2] = ed ? packMm(ed[dk + 1]) : 65535;
+          fbU16[uOff + 3] = ed ? packMm(ed[dk + 2]) : 65535;
+          ftvi++;
         }
       } else {
         for (let k = 0, dk = 0; k < tv.length; k += 6, dk += 3) {
-          triData[tp++] = tv[k];     triData[tp++] = tv[k + 1]; triData[tp++] = tv[k + 2];
-          triData[tp++] = tv[k + 3]; triData[tp++] = tv[k + 4]; triData[tp++] = tv[k + 5];
-          triData[tp++] = id;
-          triData[tp++] = ed ? ed[dk] : 99;
-          triData[tp++] = ed ? ed[dk + 1] : 99;
-          triData[tp++] = ed ? ed[dk + 2] : 99;
+          const fOff = tvi * 6;
+          const bOff = tvi * 24 + 12;
+          const uOff = tvi * 12 + 8;
+          triF32[fOff]     = tv[k];
+          triF32[fOff + 1] = tv[k + 1];
+          triF32[fOff + 2] = tv[k + 2];
+          triI8[bOff]      = packNorm(tv[k + 3]);
+          triI8[bOff + 1]  = packNorm(tv[k + 4]);
+          triI8[bOff + 2]  = packNorm(tv[k + 5]);
+          triU16[uOff]     = id;
+          triU16[uOff + 1] = ed ? packMm(ed[dk]) : 65535;
+          triU16[uOff + 2] = ed ? packMm(ed[dk + 1]) : 65535;
+          triU16[uOff + 3] = ed ? packMm(ed[dk + 2]) : 65535;
+          tvi++;
         }
       }
 
+      // Deduplicate each 6-vertex slab quad [t0, t1, b1, t0, b1, b0] -> 4 indexed vertices
       const sv = src.slabVerts;
-      for (let k = 0; k < sv.length; k += 6) {
-        slabData[sp++] = sv[k];     slabData[sp++] = sv[k + 1]; slabData[sp++] = sv[k + 2];
-        slabData[sp++] = sv[k + 3]; slabData[sp++] = sv[k + 4]; slabData[sp++] = sv[k + 5];
-        slabData[sp++] = id;
+      for (let k = 0; k + 35 < sv.length; k += 36) {
+        const bv = svi;
+        const nx = packNorm(sv[k + 3]);
+        const nz = packNorm(sv[k + 5]);
+
+        // v0 = t0 (k + 0), v1 = t1 (k + 6), v2 = b1 (k + 12), v3 = b0 (k + 30)
+        const vOffs0 = k, vOffs1 = k + 6, vOffs2 = k + 12, vOffs3 = k + 30;
+        let fOff = svi * 5, bOff = svi * 20 + 12, uOff = svi * 10 + 8;
+        slabF32[fOff] = sv[vOffs0]; slabF32[fOff + 1] = sv[vOffs0 + 1]; slabF32[fOff + 2] = sv[vOffs0 + 2];
+        slabI8[bOff] = nx; slabI8[bOff + 1] = 0; slabI8[bOff + 2] = nz; slabU16[uOff] = id; svi++;
+
+        fOff = svi * 5; bOff = svi * 20 + 12; uOff = svi * 10 + 8;
+        slabF32[fOff] = sv[vOffs1]; slabF32[fOff + 1] = sv[vOffs1 + 1]; slabF32[fOff + 2] = sv[vOffs1 + 2];
+        slabI8[bOff] = nx; slabI8[bOff + 1] = 0; slabI8[bOff + 2] = nz; slabU16[uOff] = id; svi++;
+
+        fOff = svi * 5; bOff = svi * 20 + 12; uOff = svi * 10 + 8;
+        slabF32[fOff] = sv[vOffs2]; slabF32[fOff + 1] = sv[vOffs2 + 1]; slabF32[fOff + 2] = sv[vOffs2 + 2];
+        slabI8[bOff] = nx; slabI8[bOff + 1] = 127; slabI8[bOff + 2] = nz; slabU16[uOff] = id; svi++;
+
+        fOff = svi * 5; bOff = svi * 20 + 12; uOff = svi * 10 + 8;
+        slabF32[fOff] = sv[vOffs3]; slabF32[fOff + 1] = sv[vOffs3 + 1]; slabF32[fOff + 2] = sv[vOffs3 + 2];
+        slabI8[bOff] = nx; slabI8[bOff + 1] = 127; slabI8[bOff + 2] = nz; slabU16[uOff] = id; svi++;
+
+        slabIndices[si++] = bv;
+        slabIndices[si++] = bv + 1;
+        slabIndices[si++] = bv + 2;
+        slabIndices[si++] = bv;
+        slabIndices[si++] = bv + 2;
+        slabIndices[si++] = bv + 3;
+      }
+
+      const rv = src.rimLines;
+      for (let k = 0; k < rv.length; k += 3) {
+        lineData[rp++] = rv[k]; lineData[rp++] = rv[k + 1]; lineData[rp++] = rv[k + 2];
+        lineData[rp++] = id;
+      }
+
+      const dlv = src.detailLines;
+      if (dlv) {
+        for (let k = 0; k < dlv.length; k += 3) {
+          lineData[dlp++] = dlv[k]; lineData[dlp++] = dlv[k + 1]; lineData[dlp++] = dlv[k + 2];
+          lineData[dlp++] = id;
+        }
+      }
+
+      const clv = src.cornerLines;
+      if (clv) {
+        for (let k = 0; k < clv.length; k += 3) {
+          lineData[clp++] = clv[k]; lineData[clp++] = clv[k + 1]; lineData[clp++] = clv[k + 2];
+          lineData[clp++] = id;
+        }
       }
 
       const lv = src.lines;
@@ -404,67 +509,48 @@ export class MapCanvasRenderer {
         lineData[lp++] = lv[k]; lineData[lp++] = lv[k + 1]; lineData[lp++] = lv[k + 2];
         lineData[lp++] = id;
       }
-
-      const dlv = src.detailLines;
-      if (dlv) {
-        for (let k = 0; k < dlv.length; k += 3) {
-          detailLineData[dlp++] = dlv[k]; detailLineData[dlp++] = dlv[k + 1]; detailLineData[dlp++] = dlv[k + 2];
-          detailLineData[dlp++] = id;
-        }
-      }
-
-      const clv = src.cornerLines;
-      if (clv) {
-        for (let k = 0; k < clv.length; k += 3) {
-          cornerLineData[clp++] = clv[k]; cornerLineData[clp++] = clv[k + 1]; cornerLineData[clp++] = clv[k + 2];
-          cornerLineData[clp++] = id;
-        }
-      }
-
-      const rv = src.rimLines;
-      for (let k = 0; k < rv.length; k += 3) {
-        rimData[rp++] = rv[k]; rimData[rp++] = rv[k + 1]; rimData[rp++] = rv[k + 2];
-        rimData[rp++] = id;
-      }
     }
 
-    const makeFloorVao = (arr) => {
-      if (arr.length === 0) return { vao: null, buf: null };
+    const makeFloorVao = (bufBytes, count) => {
+      if (count === 0) return { vao: null, buf: null };
       const vao = gl.createVertexArray();
       gl.bindVertexArray(vao);
       const buf = gl.createBuffer();
       gl.bindBuffer(gl.ARRAY_BUFFER, buf);
-      gl.bufferData(gl.ARRAY_BUFFER, arr, gl.STATIC_DRAW);
+      gl.bufferData(gl.ARRAY_BUFFER, bufBytes, gl.STATIC_DRAW);
       gl.enableVertexAttribArray(0);
-      gl.vertexAttribPointer(0, 3, gl.FLOAT, false, 40, 0);
+      gl.vertexAttribPointer(0, 3, gl.FLOAT, false, 24, 0);
       gl.enableVertexAttribArray(1);
-      gl.vertexAttribPointer(1, 3, gl.FLOAT, false, 40, 12);
+      gl.vertexAttribPointer(1, 3, gl.BYTE, true, 24, 12);
       gl.enableVertexAttribArray(2);
-      gl.vertexAttribPointer(2, 1, gl.FLOAT, false, 40, 24);
+      gl.vertexAttribPointer(2, 1, gl.UNSIGNED_SHORT, false, 24, 16);
       gl.enableVertexAttribArray(3);
-      gl.vertexAttribPointer(3, 3, gl.FLOAT, false, 40, 28);
+      gl.vertexAttribPointer(3, 3, gl.UNSIGNED_SHORT, false, 24, 18);
       gl.bindVertexArray(null);
       return { vao, buf };
     };
 
-    const makeSlabVao = (arr) => {
-      if (arr.length === 0) return { vao: null, buf: null };
+    const makeSlabVao = (bufBytes, idxArr) => {
+      if (idxArr.length === 0) return { vao: null, buf: null, ibo: null };
       const vao = gl.createVertexArray();
       gl.bindVertexArray(vao);
       const buf = gl.createBuffer();
       gl.bindBuffer(gl.ARRAY_BUFFER, buf);
-      gl.bufferData(gl.ARRAY_BUFFER, arr, gl.STATIC_DRAW);
+      gl.bufferData(gl.ARRAY_BUFFER, bufBytes, gl.STATIC_DRAW);
       gl.enableVertexAttribArray(0);
-      gl.vertexAttribPointer(0, 3, gl.FLOAT, false, 28, 0);
+      gl.vertexAttribPointer(0, 3, gl.FLOAT, false, 20, 0);
       gl.enableVertexAttribArray(1);
-      gl.vertexAttribPointer(1, 3, gl.FLOAT, false, 28, 12);
+      gl.vertexAttribPointer(1, 3, gl.BYTE, true, 20, 12);
       gl.enableVertexAttribArray(2);
-      gl.vertexAttribPointer(2, 1, gl.FLOAT, false, 28, 24);
+      gl.vertexAttribPointer(2, 1, gl.UNSIGNED_SHORT, false, 20, 16);
+      const ibo = gl.createBuffer();
+      gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, ibo);
+      gl.bufferData(gl.ELEMENT_ARRAY_BUFFER, idxArr, gl.STATIC_DRAW);
       gl.bindVertexArray(null);
-      return { vao, buf };
+      return { vao, buf, ibo };
     };
 
-    const makePosIdVao = (arr) => {
+    const makeLineVao = (arr) => {
       if (arr.length === 0) return { vao: null, buf: null };
       const vao = gl.createVertexArray();
       gl.bindVertexArray(vao);
@@ -479,13 +565,10 @@ export class MapCanvasRenderer {
       return { vao, buf };
     };
 
-    const triG = makeFloorVao(triData);
-    const fbTriG = makeFloorVao(fbTriData);
-    const slabG = makeSlabVao(slabData);
-    const lineG = makePosIdVao(lineData);
-    const detailLineG = makePosIdVao(detailLineData);
-    const cornerLineG = makePosIdVao(cornerLineData);
-    const rimG = makePosIdVao(rimData);
+    const triG = makeFloorVao(triRaw, triVertTotal);
+    const fbTriG = makeFloorVao(fbRaw, fbTriVertTotal);
+    const slabG = makeSlabVao(slabRaw, slabIndices);
+    const lineG = makeLineVao(lineData);
 
     return {
       triVao: triG.vao,
@@ -496,19 +579,19 @@ export class MapCanvasRenderer {
       fbTriVertCount: fbTriVertTotal,
       slabVao: slabG.vao,
       slabBuf: slabG.buf,
-      slabVertCount: slabVertTotal,
+      slabIbo: slabG.ibo,
+      slabIndexCount,
+      slabIndexType: slabUseU32 ? gl.UNSIGNED_INT : gl.UNSIGNED_SHORT,
       lineVao: lineG.vao,
       lineBuf: lineG.buf,
-      lineCount: lineVertTotal,
-      detailLineVao: detailLineG.vao,
-      detailLineBuf: detailLineG.buf,
-      detailLineCount: detailLineVertTotal,
-      cornerLineVao: cornerLineG.vao,
-      cornerLineBuf: cornerLineG.buf,
-      cornerLineCount: cornerLineVertTotal,
-      rimVao: rimG.vao,
-      rimBuf: rimG.buf,
+      rimStart,
       rimCount: rimVertTotal,
+      detailStart,
+      detailLineCount: detailLineVertTotal,
+      cornerStart,
+      cornerLineCount: cornerLineVertTotal,
+      majorStart,
+      lineCount: majorLineVertTotal,
     };
   }
 
@@ -527,9 +610,11 @@ export class MapCanvasRenderer {
           if (useClean) {
             gm.cleanPickTris = mesh.cleanPickTris;
             gm.cleanTriCount = mesh.cleanTriCount;
+            gm.cleanBvh = null;
           } else {
             gm.pickTris = mesh.pickTris;
             gm.triCount = mesh.triCount;
+            gm.rawBvh = null;
           }
         }
       } else if (it._fbRect) {
@@ -540,9 +625,11 @@ export class MapCanvasRenderer {
             if (useClean) {
               gm.cleanPickTris = mesh.cleanPickTris;
               gm.cleanTriCount = mesh.cleanTriCount;
+              gm.cleanBvh = null;
             } else {
               gm.pickTris = mesh.pickTris;
               gm.triCount = mesh.triCount;
+              gm.rawBvh = null;
             }
           }
         }
@@ -568,6 +655,8 @@ export class MapCanvasRenderer {
   _rebuildGpuScene() {
     this._disposeGpuMeshes();
     this._shadowDirty = true;
+    this._itemTexDirty = true;
+    this._itemBoundsDirty = true;
     if (!this.spatial) return;
 
     const useClean = Boolean(this.options.clean);
@@ -581,19 +670,23 @@ export class MapCanvasRenderer {
     const addItem = (key, meta, mesh, srcRef) => {
       if (!mesh || nextId >= MAX_BATCH_ITEMS) return;
       const itemId = nextId++;
-      this.gpuMeshes.set(key, {
+      const gm = {
         pickTris: mesh.pickTris,
         triCount: mesh.triCount,
         cleanPickTris: mesh.cleanPickTris,
         cleanTriCount: mesh.cleanTriCount,
+        cleanBvh: null,
+        rawBvh: null,
         bounds3d: mesh.bounds3d,
         meanCenter: mesh.meanCenter,
         meanY: mesh.meanY,
         isFallback: Boolean(mesh.isFallback),
-      });
+      };
+      this.gpuMeshes.set(key, gm);
       items.push({
         key,
         itemId,
+        mesh: gm,
         ...meta,
         isFallback: Boolean(mesh.isFallback),
         _nav: srcRef.nav || null,
@@ -800,12 +893,28 @@ export class MapCanvasRenderer {
 
     const testEntry = (kind, idx, obj, mesh) => {
       if (!mesh || !mesh.bounds3d) return;
-      const tris = (useClean && mesh.cleanPickTris) ? mesh.cleanPickTris : mesh.pickTris;
-      const count = (useClean && mesh.cleanPickTris) ? mesh.cleanTriCount : mesh.triCount;
+      const useCleanPick = Boolean(useClean && mesh.cleanPickTris);
+      const tris = useCleanPick ? mesh.cleanPickTris : mesh.pickTris;
+      const count = useCleanPick ? mesh.cleanTriCount : mesh.triCount;
       if (!tris || count === 0) return;
       const boxT = rayIntersectsAABB(ray.ox, ray.oy, ray.oz, ray.dx, ray.dy, ray.dz, mesh.bounds3d);
       if (boxT >= bestT) return;
-      const hitT = rayIntersectsMesh(ray.ox, ray.oy, ray.oz, ray.dx, ray.dy, ray.dz, tris, count, bestT);
+
+      let hitT;
+      if (count > 32) {
+        let bvh = useCleanPick ? mesh.cleanBvh : mesh.rawBvh;
+        if (!bvh) {
+          bvh = buildMeshBVH(tris, count);
+          if (useCleanPick) mesh.cleanBvh = bvh;
+          else mesh.rawBvh = bvh;
+        }
+        hitT = bvh
+          ? rayIntersectsBVH(ray.ox, ray.oy, ray.oz, ray.dx, ray.dy, ray.dz, tris, bvh, bestT)
+          : rayIntersectsMesh(ray.ox, ray.oy, ray.oz, ray.dx, ray.dy, ray.dz, tris, count, bestT);
+      } else {
+        hitT = rayIntersectsMesh(ray.ox, ray.oy, ray.oz, ray.dx, ray.dy, ray.dz, tris, count, bestT);
+      }
+
       if (hitT < bestT) {
         bestT = hitT;
         bestHit = {
@@ -823,14 +932,29 @@ export class MapCanvasRenderer {
       }
     };
 
-    for (const rm of this.spatial.rooms) {
-      testEntry("room", rm.idx, rm, this.gpuMeshes.get(`r:${rm.idx}`));
-    }
-    if (this.options.caps) {
-      for (let ci = 0; ci < this.spatial.caps.length; ci++) {
-        const cap = this.spatial.caps[ci];
-        if (cap.inaccessible) continue;
-        testEntry("cap", ci, cap, this.gpuMeshes.get(`c:${ci}`));
+    const items = this.sceneItems;
+    if (items.length > 0) {
+      const showCaps = Boolean(this.options.caps);
+      for (let i = 0; i < items.length; i++) {
+        const it = items[i];
+        if (it.isCap) {
+          if (!showCaps) continue;
+          const cap = this.spatial.caps[it.capIdx];
+          if (cap && !cap.inaccessible) testEntry("cap", it.capIdx, cap, it.mesh);
+        } else {
+          testEntry("room", it.idx, it.room, it.mesh);
+        }
+      }
+    } else {
+      for (const rm of this.spatial.rooms) {
+        testEntry("room", rm.idx, rm, this.gpuMeshes.get(`r:${rm.idx}`));
+      }
+      if (this.options.caps) {
+        for (let ci = 0; ci < this.spatial.caps.length; ci++) {
+          const cap = this.spatial.caps[ci];
+          if (cap.inaccessible) continue;
+          testEntry("cap", ci, cap, this.gpuMeshes.get(`c:${ci}`));
+        }
       }
     }
 
@@ -864,15 +988,29 @@ export class MapCanvasRenderer {
     }
   }
 
+  _setCursor(next) {
+    if (this._lastCursor !== next) {
+      this._lastCursor = next;
+      this.canvas.style.cursor = next;
+    }
+  }
+
+  _refreshCanvasRect() {
+    this._canvasRect = this.canvas.getBoundingClientRect();
+    return this._canvasRect;
+  }
+
   _bindEvents() {
     this.resizeObserver = new ResizeObserver(() => this.resize());
     this.resizeObserver.observe(this.canvas.parentElement || this.canvas);
     this._watchDevicePixelRatio();
 
     this.canvas.addEventListener("contextmenu", (e) => e.preventDefault());
+    this.canvas.addEventListener("pointerenter", () => this._refreshCanvasRect());
 
     this.canvas.addEventListener("pointerdown", (e) => {
       if (e.button !== 0 && e.button !== 2 && e.button !== 1) return;
+      this._refreshCanvasRect();
       this.canvas.focus({ preventScroll: true });
       this.canvas.setPointerCapture(e.pointerId);
       this.activePointers.set(e.pointerId, { x: e.clientX, y: e.clientY });
@@ -911,7 +1049,7 @@ export class MapCanvasRenderer {
         moved: false,
         button: e.button,
       };
-      this.canvas.style.cursor = mode === "orbit" ? "grabbing" : "move";
+      this._setCursor(mode === "orbit" ? "grabbing" : "move");
     });
 
     this.canvas.addEventListener("pointermove", (e) => {
@@ -964,7 +1102,7 @@ export class MapCanvasRenderer {
         return;
       }
 
-      const rect = this.canvas.getBoundingClientRect();
+      const rect = this._canvasRect || this._refreshCanvasRect();
       const sx = e.clientX - rect.left;
       const sy = e.clientY - rect.top;
 
@@ -979,8 +1117,11 @@ export class MapCanvasRenderer {
         (hit?.kind !== this.hoveredHit?.kind) ||
         (hit?.idx !== this.hoveredHit?.idx);
       this.hoveredHit = hit;
-      this.canvas.style.cursor = hit ? "pointer" : "grab";
-      if (changed) this.scheduleRender();
+      this._setCursor(hit ? "pointer" : "grab");
+      if (changed) {
+        this._itemTexDirty = true;
+        this.scheduleRender();
+      }
       if (this.callbacks.onHover) {
         this.callbacks.onHover(hit, e.clientX, e.clientY);
       }
@@ -993,12 +1134,12 @@ export class MapCanvasRenderer {
       if (!this.drag || this.drag.pointerId !== e.pointerId) return;
       const dragInfo = this.drag;
       this.drag = null;
-      this.canvas.style.cursor = this.hoveredHit ? "pointer" : "grab";
+      this._setCursor(this.hoveredHit ? "pointer" : "grab");
       if (e.type === "pointercancel") return;
 
       const wasClick = !dragInfo.moved && dragInfo.button === 0;
       if (wasClick) {
-        const rect = this.canvas.getBoundingClientRect();
+        const rect = this._refreshCanvasRect();
         const hit = this._pick3D(e.clientX - rect.left, e.clientY - rect.top);
         if (hit?.kind === "room") {
           this.selectedRoomIdx = hit.idx;
@@ -1013,6 +1154,7 @@ export class MapCanvasRenderer {
           this.selectedCapIdx = null;
           if (this.callbacks.onSelectRoom) this.callbacks.onSelectRoom(null);
         }
+        this._itemTexDirty = true;
         this.scheduleRender();
       }
     };
@@ -1023,7 +1165,7 @@ export class MapCanvasRenderer {
       this.activePointers.delete(e.pointerId);
       if (this.drag && this.drag.pointerId === e.pointerId) {
         this.drag = null;
-        this.canvas.style.cursor = "";
+        this._setCursor("");
       }
       if (this.activePointers.size < 2) this.pinchState = null;
     });
@@ -1039,27 +1181,32 @@ export class MapCanvasRenderer {
       this.resize(true);
       if (this.spatial) this._rebuildGpuScene();
       this._shadowDirty = true;
+      this._itemTexDirty = true;
+      this._itemBoundsDirty = true;
       this.scheduleRender();
     });
     this.canvas.addEventListener("pointerleave", () => {
       if (this.hoveredHit) {
         this.hoveredHit = null;
+        this._itemTexDirty = true;
         this.scheduleRender();
         if (this.callbacks.onHover) this.callbacks.onHover(null, 0, 0);
       }
     });
 
     this.canvas.addEventListener("dblclick", (e) => {
-      const rect = this.canvas.getBoundingClientRect();
+      const rect = this._refreshCanvasRect();
       const hit = this._pick3D(e.clientX - rect.left, e.clientY - rect.top);
       if (hit?.kind === "room") {
         this.selectedRoomIdx = hit.idx;
         this.selectedCapIdx = null;
+        this._itemTexDirty = true;
         if (this.callbacks.onSelectRoom) this.callbacks.onSelectRoom(hit.idx);
         this.focusRoom(hit.idx);
       } else if (hit?.kind === "cap") {
         this.selectedCapIdx = hit.idx;
         this.selectedRoomIdx = null;
+        this._itemTexDirty = true;
         if (this.callbacks.onSelectCap) this.callbacks.onSelectCap(hit.idx);
         this.focusCap(hit.idx);
       }
@@ -1075,7 +1222,7 @@ export class MapCanvasRenderer {
       const delta = clamp(rawDelta, -180, 180);
       if (!delta) return;
 
-      const rect = this.canvas.getBoundingClientRect();
+      const rect = this._refreshCanvasRect();
       const mx = e.clientX - rect.left;
       const my = e.clientY - rect.top;
       const sens = this.camSettings.zoomSensitivity * (e.ctrlKey ? 2.2 : 1.0);
@@ -1232,7 +1379,7 @@ export class MapCanvasRenderer {
     const w = parent ? parent.clientWidth : window.innerWidth;
     const h = parent ? parent.clientHeight : window.innerHeight;
     const nextDpr = Math.min(window.devicePixelRatio || 1, 2);
-    const nextGlDpr = Math.min(window.devicePixelRatio || 1, 1.5);
+    const nextGlDpr = Math.min(window.devicePixelRatio || 1, 2);
     const nextW = Math.max(1, w);
     const nextH = Math.max(1, h);
 
@@ -1257,6 +1404,7 @@ export class MapCanvasRenderer {
     this.glDpr = nextGlDpr;
     this.width = nextW;
     this.height = nextH;
+    this._canvasRect = null;
     this._clearZoomGesture(false);
 
     this.canvas.width = glW;
@@ -1319,9 +1467,11 @@ export class MapCanvasRenderer {
     this.selectedRoomIdx = null;
     this.selectedCapIdx = null;
     this.hoveredHit = null;
-    this.canvas.style.cursor = "";
+    this._setCursor("");
     this._disposeGpuMeshes();
     this._shadowDirty = true;
+    this._itemTexDirty = true;
+    this._itemBoundsDirty = true;
     this.gpuMeshes?.clear();
     this.sceneItems = [];
     this._overlayRenderer?.clearCache();
@@ -1329,6 +1479,7 @@ export class MapCanvasRenderer {
 
   updateSummary(summary) {
     this.summary = summary;
+    this._itemTexDirty = true;
     this._rebuildWorldExoSpawns();
     this.scheduleRender();
   }
@@ -1386,6 +1537,7 @@ export class MapCanvasRenderer {
       this.layoutBounds = [minX, minY, minZ, maxX, maxY, maxZ];
       this.layoutRadius = Math.max(40, Math.hypot(maxX - minX, maxY - minY, maxZ - minZ) * 0.5);
       this._shadowDirty = true;
+      this._itemBoundsDirty = true;
     }
     return sumY / this.spatial.rooms.length;
   }
@@ -1409,6 +1561,7 @@ export class MapCanvasRenderer {
     const prevCaps = this.options.caps;
     if (patch && ("clean" in patch || "caps" in patch)) {
       this._shadowDirty = true;
+      this._itemTexDirty = true;
     }
     Object.assign(this.options, patch);
     if (patch && "caps" in patch && patch.caps !== prevCaps) {
@@ -1419,7 +1572,7 @@ export class MapCanvasRenderer {
       if (!this.options.caps) {
         if (this.hoveredHit?.kind === "cap") {
           this.hoveredHit = null;
-          this.canvas.style.cursor = "";
+          this._setCursor("");
           if (this.callbacks.onHover) this.callbacks.onHover(null, 0, 0);
         }
         if (this.selectedCapIdx !== null) {
@@ -1434,6 +1587,7 @@ export class MapCanvasRenderer {
   selectRoom(idx, centerCamera = false) {
     this.selectedRoomIdx = idx;
     this.selectedCapIdx = null;
+    this._itemTexDirty = true;
     if (centerCamera && idx !== null) {
       this.focusRoom(idx);
       return;
@@ -1444,6 +1598,7 @@ export class MapCanvasRenderer {
   selectCap(capIdx, centerCamera = false) {
     this.selectedCapIdx = capIdx;
     this.selectedRoomIdx = null;
+    this._itemTexDirty = true;
     if (centerCamera && capIdx !== null) {
       this.focusCap(capIdx);
       return;
@@ -1627,6 +1782,7 @@ export class MapCanvasRenderer {
     this.layoutMeanY = sumY / this.spatial.rooms.length;
     this.layoutBounds = [minX, minY, minZ, maxX, maxY, maxZ];
     this.layoutRadius = Math.max(40, Math.hypot(maxX - minX, maxY - minY, maxZ - minZ) * 0.5);
+    this._itemBoundsDirty = true;
 
     const b = computeCameraBasis(this.goal.yaw, this.goal.pitch);
     const hudRect = typeof this.callbacks.getHudObstacleRect === "function"
@@ -1833,7 +1989,14 @@ export class MapCanvasRenderer {
 
   _updateItemTexture(gl) {
     const items = this.sceneItems;
-    if (!items.length) return;
+    const count = items.length;
+    if (!count) return;
+
+    const palVer = getCategoryColorsVersion();
+    const boundsDirty = this._itemBoundsDirty;
+    if (!this._itemTexDirty && !boundsDirty && palVer === this._lastPaletteVersion) {
+      return;
+    }
 
     const data = this.itemTexData;
     const rowStride = MAX_BATCH_ITEMS * 4;
@@ -1844,20 +2007,19 @@ export class MapCanvasRenderer {
     const toByte = (v) => clamp(Math.round(v * 255), 0, 255);
     const layoutMinY = this.layoutBounds ? this.layoutBounds[1] : this.layoutMeanY - 10;
     const layoutMaxY = this.layoutBounds ? this.layoutBounds[4] : this.layoutMeanY + 10;
-    const layoutSpanY = Math.max(1e-3, layoutMaxY - layoutMinY);
+    const invLayoutSpanY = 1 / Math.max(1e-3, layoutMaxY - layoutMinY);
 
-    for (let i = 0; i < items.length; i++) {
+    for (let i = 0; i < count; i++) {
       const it = items[i];
       const off0 = it.itemId * 4;
-      const off1 = rowStride + off0;
       const off2 = rowStride * 2 + off0;
 
-      let rgb, tint, hi, visible;
+      let tint, hi, visible;
       if (!it.isCap) {
         const info = roomInfos[it.roomPos] || null;
         const isSelected = this.selectedRoomIdx === it.idx;
         const isHovered = this.hoveredHit?.kind === "room" && this.hoveredHit?.idx === it.idx;
-        rgb = hexToRgb01(getRoomColorHex(it.room, info));
+        writeHexRgbBytes(getRoomColorHex(it.room, info), data, off0);
         const idleTint = getRoomIdleTint(it.room, info);
         tint = isSelected ? Math.max(0.34, idleTint) : (isHovered ? Math.max(0.28, idleTint) : idleTint);
         hi = isSelected ? 0.9 : (isHovered ? 0.5 : 0.0);
@@ -1866,39 +2028,48 @@ export class MapCanvasRenderer {
         const info = capInfos[it.capIdx] || null;
         const isSelected = this.selectedCapIdx === it.idx;
         const isHovered = this.hoveredHit?.kind === "cap" && this.hoveredHit?.idx === it.idx;
-        rgb = info?.color ? hexToRgb01(info.color) : [0.38, 0.45, 0.54];
+        if (info?.color) {
+          writeHexRgbBytes(info.color, data, off0);
+        } else {
+          data[off0] = 97;
+          data[off0 + 1] = 115;
+          data[off0 + 2] = 138;
+        }
         tint = isSelected ? 0.34 : (isHovered ? 0.28 : (info?.color ? 0.26 : 0.12));
         hi = isSelected ? 0.9 : (isHovered ? 0.5 : 0.0);
         visible = showCaps ? 1.0 : 0.0;
       }
-      const floorAlpha = it.isFallback ? 0.45 : 1.0;
-
-      // Pack per-room normalized [roomMinYNorm, roomMaxYNorm] at 16-bit precision in row 1
-      const b = this.gpuMeshes.get(it.key)?.bounds3d;
-      const rMinN = b ? clamp((b[1] - layoutMinY) / layoutSpanY, 0, 1) : 0;
-      const rMaxN = b ? clamp((b[4] - layoutMinY) / layoutSpanY, 0, 1) : 1;
-      const uMin = Math.round(rMinN * 65535);
-      const uMax = Math.round(rMaxN * 65535);
-
-      data[off0]     = toByte(rgb[0]);
-      data[off0 + 1] = toByte(rgb[1]);
-      data[off0 + 2] = toByte(rgb[2]);
       data[off0 + 3] = toByte(tint);
 
-      data[off1]     = (uMin >> 8) & 255;
-      data[off1 + 1] = uMin & 255;
-      data[off1 + 2] = (uMax >> 8) & 255;
-      data[off1 + 3] = uMax & 255;
+      if (boundsDirty) {
+        const off1 = rowStride + off0;
+        const b = it.mesh?.bounds3d;
+        const rMinN = b ? clamp((b[1] - layoutMinY) * invLayoutSpanY, 0, 1) : 0;
+        const rMaxN = b ? clamp((b[4] - layoutMinY) * invLayoutSpanY, 0, 1) : 1;
+        const uMin = Math.round(rMinN * 65535);
+        const uMax = Math.round(rMaxN * 65535);
+        data[off1]     = (uMin >> 8) & 255;
+        data[off1 + 1] = uMin & 255;
+        data[off1 + 2] = (uMax >> 8) & 255;
+        data[off1 + 3] = uMax & 255;
+      }
 
       data[off2]     = toByte(hi);
-      data[off2 + 1] = toByte(floorAlpha);
+      data[off2 + 1] = it.isFallback ? 115 : 255;
       data[off2 + 2] = 0;
       data[off2 + 3] = visible > 0.5 ? 255 : 0;
     }
 
+    // Upload only the active `count` columns via Core WebGL2 UNPACK_ROW_LENGTH (zero copy, ~90x fewer bytes)
     gl.activeTexture(gl.TEXTURE1);
     gl.bindTexture(gl.TEXTURE_2D, this.itemTex);
-    gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, 0, MAX_BATCH_ITEMS, 3, gl.RGBA, gl.UNSIGNED_BYTE, data);
+    gl.pixelStorei(gl.UNPACK_ROW_LENGTH, MAX_BATCH_ITEMS);
+    gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, 0, count, 3, gl.RGBA, gl.UNSIGNED_BYTE, data);
+    gl.pixelStorei(gl.UNPACK_ROW_LENGTH, 0);
+
+    this._itemTexDirty = false;
+    this._itemBoundsDirty = false;
+    this._lastPaletteVersion = palVer;
   }
 
   _bakeShadowMap(gl, batch) {
@@ -2009,122 +2180,66 @@ export class MapCanvasRenderer {
     const closeT = smooth01(clamp((zoom - 1.5) / 1.8, 0, 1));
     const shadowSize = this._shadowSize || 2048;
 
-    // 0. Crisp Warm Architectural Drafting Paper Backdrop (direct to MSAA default framebuffer)
+    // 1. Batched Shaded 3D Cutaway Slabs & Walkable Floors FIRST (opaque, hardware MSAA, populates depth buffer
+    //    so hardware early-Z rejects 100% of covered room pixels during backdrop & drafting grid passes)
     gl.disable(gl.BLEND);
+    if (batch && ((batch.slabVao && batch.slabIndexCount > 0) || (batch.triVao && batch.triVertCount > 0))) {
+      gl.useProgram(this.floorProg);
+      gl.uniformMatrix4fv(this.floorLoc.uMVP, false, mvp);
+      gl.uniform3f(this.floorLoc.uViewDir, viewDir[0], viewDir[1], viewDir[2]);
+      gl.uniform2f(
+        this.floorLoc.uLayoutY,
+        this.layoutBounds ? this.layoutBounds[1] : this.layoutMeanY - 10,
+        this.layoutBounds ? this.layoutBounds[4] : this.layoutMeanY + 10
+      );
+      gl.uniformMatrix4fv(this.floorLoc.uLightMVP, false, this._lightMVP);
+      gl.uniform4f(
+        this.floorLoc.uShadowParams,
+        shadowsEnabled ? 1.0 : 0.0,
+        this._shadowBias,
+        1.0 / shadowSize,
+        this._shadowSpanM
+      );
+
+      gl.activeTexture(gl.TEXTURE0);
+      gl.bindTexture(gl.TEXTURE_2D, this.shadowTex);
+      gl.activeTexture(gl.TEXTURE1);
+      gl.bindTexture(gl.TEXTURE_2D, this.itemTex);
+      gl.uniform1i(this.floorLoc.uShadowMap, 0);
+      gl.uniform1i(this.floorLoc.uItemTex, 1);
+
+      gl.enable(gl.POLYGON_OFFSET_FILL);
+      gl.depthFunc(gl.LEQUAL);
+      gl.depthMask(true);
+
+      // 1a. Indexed extruded cutaway slabs (clean 2-band shading, zero fake halo)
+      if (batch.slabVao && batch.slabIndexCount > 0) {
+        gl.polygonOffset(1.5, 1.5);
+        gl.uniform1f(this.floorLoc.uIsSlab, 1.0);
+        gl.bindVertexArray(batch.slabVao);
+        gl.drawElements(gl.TRIANGLES, batch.slabIndexCount, batch.slabIndexType, 0);
+      }
+
+      // 1b. Walkable 3D floors (pure gouache + exact edge pooling + per-room pit depth + silky static shadows)
+      if (batch.triVao && batch.triVertCount > 0) {
+        gl.polygonOffset(1.1, 1.1);
+        gl.uniform1f(this.floorLoc.uIsSlab, 0.0);
+        gl.bindVertexArray(batch.triVao);
+        gl.drawArrays(gl.TRIANGLES, 0, batch.triVertCount);
+      }
+      gl.disable(gl.POLYGON_OFFSET_FILL);
+    }
+
+    // 2. Crisp Warm Architectural Drafting Paper Backdrop (far plane + DEPTH_TEST = 0% room overdraw!)
     if (this.backdropProg && this.gridVao) {
       gl.useProgram(this.backdropProg);
       gl.depthMask(false);
-      gl.disable(gl.DEPTH_TEST);
+      gl.depthFunc(gl.LEQUAL);
       gl.bindVertexArray(this.gridVao);
       gl.drawArrays(gl.TRIANGLES, 0, 6);
-      gl.enable(gl.DEPTH_TEST);
-      gl.depthMask(true);
     }
 
-    if (batch) {
-      // 1. Batched Shaded 3D Cutaway Slabs & Walkable Floors (opaque, hardware MSAA, writes depth)
-      if ((batch.slabVao && batch.slabVertCount > 0) || (batch.triVao && batch.triVertCount > 0)) {
-        gl.useProgram(this.floorProg);
-        gl.uniformMatrix4fv(this.floorLoc.uMVP, false, mvp);
-        gl.uniform3f(this.floorLoc.uViewDir, viewDir[0], viewDir[1], viewDir[2]);
-        gl.uniform2f(
-          this.floorLoc.uLayoutY,
-          this.layoutBounds ? this.layoutBounds[1] : this.layoutMeanY - 10,
-          this.layoutBounds ? this.layoutBounds[4] : this.layoutMeanY + 10
-        );
-        gl.uniformMatrix4fv(this.floorLoc.uLightMVP, false, this._lightMVP);
-        gl.uniform4f(
-          this.floorLoc.uShadowParams,
-          shadowsEnabled ? 1.0 : 0.0,
-          this._shadowBias,
-          1.0 / shadowSize,
-          this._shadowSpanM
-        );
-
-        gl.activeTexture(gl.TEXTURE0);
-        gl.bindTexture(gl.TEXTURE_2D, this.shadowTex);
-        gl.activeTexture(gl.TEXTURE1);
-        gl.bindTexture(gl.TEXTURE_2D, this.itemTex);
-        gl.uniform1i(this.floorLoc.uShadowMap, 0);
-        gl.uniform1i(this.floorLoc.uItemTex, 1);
-
-        gl.enable(gl.POLYGON_OFFSET_FILL);
-        gl.depthFunc(gl.LEQUAL);
-        gl.depthMask(true);
-
-        // 1a. Extruded cutaway slabs (clean 2-band shading, zero fake halo)
-        if (batch.slabVao && batch.slabVertCount > 0) {
-          gl.polygonOffset(1.5, 1.5);
-          gl.uniform1f(this.floorLoc.uIsSlab, 1.0);
-          gl.bindVertexArray(batch.slabVao);
-          gl.drawArrays(gl.TRIANGLES, 0, batch.slabVertCount);
-        }
-
-        // 1b. Walkable 3D floors (pure gouache + exact edge pooling + per-room pit depth + silky static shadows)
-        if (batch.triVao && batch.triVertCount > 0) {
-          gl.polygonOffset(1.1, 1.1);
-          gl.uniform1f(this.floorLoc.uIsSlab, 0.0);
-          gl.bindVertexArray(batch.triVao);
-          gl.drawArrays(gl.TRIANGLES, 0, batch.triVertCount);
-        }
-        gl.disable(gl.POLYGON_OFFSET_FILL);
-      }
-
-      // 2. Zoom-Adaptive Architectural Ink Linework (hardware MSAA)
-      gl.enable(gl.BLEND);
-      gl.depthMask(false);
-      if ((batch.rimVao && batch.rimCount > 0) ||
-          (batch.lineVao && batch.lineCount > 0) ||
-          (batch.detailLineVao && batch.detailLineCount > 0) ||
-          (batch.cornerLineVao && batch.cornerLineCount > 0)) {
-        gl.useProgram(this.lineProg);
-        gl.uniformMatrix4fv(this.lineLoc.uMVP, false, mvp);
-        gl.activeTexture(gl.TEXTURE1);
-        gl.bindTexture(gl.TEXTURE_2D, this.itemTex);
-        gl.uniform1i(this.lineLoc.uItemTex, 1);
-        gl.depthFunc(gl.LEQUAL);
-
-        const detailAlpha = smooth01(clamp((zoom - 1.7) / 1.6, 0, 1)) * 0.92;
-        const cornerAlpha = smooth01(clamp((zoom - 2.0) / 1.6, 0, 1)) * 0.90;
-        const rimAlpha = lerp(0.30, 0.86, closeT);
-        const majorAlpha = lerp(0.76, 0.96, closeT);
-
-        // 2a. Major slab underside rim lines (soft at overview zoom so 2px slabs never double-ink)
-        if (batch.rimVao && batch.rimCount > 0) {
-          gl.uniform1f(this.lineLoc.uLineMode, 2.0);
-          gl.uniform1f(this.lineLoc.uLineAlpha, rimAlpha);
-          gl.bindVertexArray(batch.rimVao);
-          gl.drawArrays(gl.LINES, 0, batch.rimCount);
-        }
-
-        // 2b. Small interior pillar/prop cutout outlines (fade out completely at far overview zoom)
-        if (detailAlpha > 0.01 && batch.detailLineVao && batch.detailLineCount > 0) {
-          gl.uniform1f(this.lineLoc.uLineMode, 0.0);
-          gl.uniform1f(this.lineLoc.uLineAlpha, detailAlpha);
-          gl.bindVertexArray(batch.detailLineVao);
-          gl.drawArrays(gl.LINES, 0, batch.detailLineCount);
-        }
-
-        // 2c. Real vertical slab corner ink lines (fade in cleanly as slabs grow taller on screen)
-        if (cornerAlpha > 0.01 && batch.cornerLineVao && batch.cornerLineCount > 0) {
-          gl.uniform1f(this.lineLoc.uLineMode, 0.0);
-          gl.uniform1f(this.lineLoc.uLineAlpha, cornerAlpha);
-          gl.bindVertexArray(batch.cornerLineVao);
-          gl.drawArrays(gl.LINES, 0, batch.cornerLineCount);
-        }
-
-        // 2d. Primary outer silhouettes & major architectural openings
-        if (batch.lineVao && batch.lineCount > 0) {
-          gl.uniform1f(this.lineLoc.uLineMode, 0.0);
-          gl.uniform1f(this.lineLoc.uLineAlpha, majorAlpha);
-          gl.bindVertexArray(batch.lineVao);
-          gl.drawArrays(gl.LINES, 0, batch.lineCount);
-        }
-      }
-      gl.depthMask(true);
-    }
-
-    // 3. Continuous 4x geometric log-LOD drafting grid (strictly beneath lowest floor)
+    // 3. Continuous 4x geometric log-LOD drafting grid (early-Z skipped under opaque rooms)
     gl.enable(gl.BLEND);
     const pitchDeg = this.cam.pitch;
     const pitchT = clamp((pitchDeg - 4) / 14, 0, 1);
@@ -2166,10 +2281,54 @@ export class MapCanvasRenderer {
       gl.uniform1f(this.gridLoc.uAlphaScale, gridAlphaScale);
       gl.bindVertexArray(this.gridVao);
       gl.drawArrays(gl.TRIANGLES, 0, 6);
-      gl.depthMask(true);
     }
 
-    // 4. Translucent fallback room quads (no depth writes, no shadows)
+    // 4. Zoom-Adaptive Architectural Ink Linework (1 single unified VAO bind for all 4 tiers!)
+    if (batch && batch.lineVao) {
+      gl.useProgram(this.lineProg);
+      gl.uniformMatrix4fv(this.lineLoc.uMVP, false, mvp);
+      gl.activeTexture(gl.TEXTURE1);
+      gl.bindTexture(gl.TEXTURE_2D, this.itemTex);
+      gl.uniform1i(this.lineLoc.uItemTex, 1);
+      gl.depthMask(false);
+      gl.depthFunc(gl.LEQUAL);
+      gl.bindVertexArray(batch.lineVao);
+
+      const detailAlpha = smooth01(clamp((zoom - 1.7) / 1.6, 0, 1)) * 0.92;
+      const cornerAlpha = smooth01(clamp((zoom - 2.0) / 1.6, 0, 1)) * 0.90;
+      const rimAlpha = lerp(0.30, 0.86, closeT);
+      const majorAlpha = lerp(0.76, 0.96, closeT);
+
+      // 4a. Major slab underside rim lines (soft at overview zoom so 2px slabs never double-ink)
+      if (batch.rimCount > 0) {
+        gl.uniform1f(this.lineLoc.uLineMode, 2.0);
+        gl.uniform1f(this.lineLoc.uLineAlpha, rimAlpha);
+        gl.drawArrays(gl.LINES, batch.rimStart, batch.rimCount);
+      }
+
+      // 4b. Small interior pillar/prop cutout outlines (fade out completely at far overview zoom)
+      if (detailAlpha > 0.01 && batch.detailLineCount > 0) {
+        gl.uniform1f(this.lineLoc.uLineMode, 0.0);
+        gl.uniform1f(this.lineLoc.uLineAlpha, detailAlpha);
+        gl.drawArrays(gl.LINES, batch.detailStart, batch.detailLineCount);
+      }
+
+      // 4c. Real vertical slab corner ink lines (fade in cleanly as slabs grow taller on screen)
+      if (cornerAlpha > 0.01 && batch.cornerLineCount > 0) {
+        gl.uniform1f(this.lineLoc.uLineMode, 0.0);
+        gl.uniform1f(this.lineLoc.uLineAlpha, cornerAlpha);
+        gl.drawArrays(gl.LINES, batch.cornerStart, batch.cornerLineCount);
+      }
+
+      // 4d. Primary outer silhouettes & major architectural openings
+      if (batch.lineCount > 0) {
+        gl.uniform1f(this.lineLoc.uLineMode, 0.0);
+        gl.uniform1f(this.lineLoc.uLineAlpha, majorAlpha);
+        gl.drawArrays(gl.LINES, batch.majorStart, batch.lineCount);
+      }
+    }
+
+    // 5. Translucent fallback room quads (no depth writes, no shadows)
     if (batch && batch.fbTriVao && batch.fbTriVertCount > 0) {
       gl.useProgram(this.floorProg);
       gl.uniformMatrix4fv(this.floorLoc.uMVP, false, mvp);
@@ -2196,9 +2355,9 @@ export class MapCanvasRenderer {
       gl.bindVertexArray(batch.fbTriVao);
       gl.drawArrays(gl.TRIANGLES, 0, batch.fbTriVertCount);
       gl.disable(gl.POLYGON_OFFSET_FILL);
-      gl.depthMask(true);
     }
 
+    gl.depthMask(true);
     gl.bindVertexArray(null);
   }
 }

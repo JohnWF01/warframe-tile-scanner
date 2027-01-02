@@ -56,11 +56,18 @@ export const CATEGORY_TINT = {
   Lg: 0.22,
 };
 
+let _categoryColorsVersion = 0;
+
+export function getCategoryColorsVersion() {
+  return _categoryColorsVersion;
+}
+
 export function getCategoryColor(cat) {
   return (CATEGORY_COLORS[cat] || CATEGORY_COLORS.DEFAULT).stroke;
 }
 
 export function applyCategoryColors(customColors = {}) {
+  _categoryColorsVersion++;
   const get = (k) => (customColors && normalizeHexColor(customColors[k])) || DEFAULT_CATEGORY_COLORS[k];
   for (const key of ["S", "E", "O", "B"]) {
     const hex = get(key);
@@ -94,6 +101,39 @@ export function hexToRgb01(hex) {
   return Number.isFinite(r) && Number.isFinite(g) && Number.isFinite(b)
     ? [r, g, b]
     : [0.58, 0.64, 0.72];
+}
+
+function hexNib(code) {
+  if (code >= 48 && code <= 57) return code - 48;
+  if (code >= 65 && code <= 70) return code - 55;
+  if (code >= 97 && code <= 102) return code - 87;
+  return -1;
+}
+
+/**
+ * Zero-allocation hex color parser writing 3 RGB bytes directly into a Uint8Array.
+ */
+export function writeHexRgbBytes(hex, out, offset) {
+  if (typeof hex === "string") {
+    const start = hex.charCodeAt(0) === 35 ? 1 : 0;
+    if (hex.length - start === 6) {
+      const r0 = hexNib(hex.charCodeAt(start));
+      const r1 = hexNib(hex.charCodeAt(start + 1));
+      const g0 = hexNib(hex.charCodeAt(start + 2));
+      const g1 = hexNib(hex.charCodeAt(start + 3));
+      const b0 = hexNib(hex.charCodeAt(start + 4));
+      const b1 = hexNib(hex.charCodeAt(start + 5));
+      if ((r0 | r1 | g0 | g1 | b0 | b1) >= 0) {
+        out[offset] = (r0 << 4) | r1;
+        out[offset + 1] = (g0 << 4) | g1;
+        out[offset + 2] = (b0 << 4) | b1;
+        return;
+      }
+    }
+  }
+  out[offset] = 148;
+  out[offset + 1] = 163;
+  out[offset + 2] = 184;
 }
 
 export function getRoomColorHex(room, info) {

@@ -261,25 +261,36 @@ export function computeTightCameraFit(roomBoxes3D, basis, width, height, hudRect
 }
 
 /**
- * Projects a 3D world point through a column-major WebGL MVP matrix into CSS screen pixels.
- * Returns [sx, sy, clipW, ndcZ]. `clipW <= 0` means behind camera.
+ * Projects a 3D world point through a column-major WebGL MVP matrix into CSS screen pixels,
+ * writing [sx, sy, clipW, ndcZ] into caller-supplied `out` with zero heap allocations.
  */
-export function projectPoint3D(x, y, z, mvp, width, height) {
+export function projectPoint3DInto(x, y, z, mvp, width, height, out) {
   const cx = mvp[0] * x + mvp[4] * y + mvp[8] * z + mvp[12];
   const cy = mvp[1] * x + mvp[5] * y + mvp[9] * z + mvp[13];
   const cz = mvp[2] * x + mvp[6] * y + mvp[10] * z + mvp[14];
   const cw = mvp[3] * x + mvp[7] * y + mvp[11] * z + mvp[15];
-  if (cw <= 1e-4) return [NaN, NaN, cw, 2];
+  if (cw <= 1e-4) {
+    out[0] = NaN;
+    out[1] = NaN;
+    out[2] = cw;
+    out[3] = 2;
+    return out;
+  }
   const invW = 1 / cw;
-  const ndcX = cx * invW;
-  const ndcY = cy * invW;
-  const ndcZ = cz * invW;
-  return [
-    (ndcX * 0.5 + 0.5) * width,
-    (0.5 - ndcY * 0.5) * height,
-    cw,
-    ndcZ,
-  ];
+  out[0] = (cx * invW * 0.5 + 0.5) * width;
+  out[1] = (0.5 - cy * invW * 0.5) * height;
+  out[2] = cw;
+  out[3] = cz * invW;
+  return out;
+}
+
+/**
+ * Projects a 3D world point through a column-major WebGL MVP matrix into CSS screen pixels.
+ * Returns [sx, sy, clipW, ndcZ]. `clipW <= 0` means behind camera.
+ */
+export function projectPoint3D(x, y, z, mvp, width, height) {
+  const out = [0, 0, 0, 0];
+  return projectPoint3DInto(x, y, z, mvp, width, height, out);
 }
 
 export function transformNavVertex(lx, ly, lz, m) {
@@ -328,10 +339,11 @@ function smoothMeshNormals(triVerts, triIdx, nv) {
 
   const hasSmooth = new Uint8Array(nv);
   for (let v = 0; v < nv; v++) {
-    const len = Math.hypot(accX[v], accY[v], accZ[v]);
+    const ax = accX[v], ay = accY[v], az = accZ[v];
+    const len = Math.sqrt(ax * ax + ay * ay + az * az);
     if (len > 1e-6) {
       const inv = 1 / len;
-      accX[v] *= inv; accY[v] *= inv; accZ[v] *= inv;
+      accX[v] = ax * inv; accY[v] = ay * inv; accZ[v] = az * inv;
       hasSmooth[v] = 1;
     }
   }
@@ -353,7 +365,7 @@ function smoothMeshNormals(triVerts, triIdx, nv) {
       const nx = fnx * 0.14 + snx * 0.86;
       const ny = fny * 0.14 + sny * 0.86;
       const nz = fnz * 0.14 + snz * 0.86;
-      const len = Math.hypot(nx, ny, nz);
+      const len = Math.sqrt(nx * nx + ny * ny + nz * nz);
       if (len > 1e-6) {
         const inv = 1 / len;
         triVerts[off] = nx * inv;
@@ -373,7 +385,7 @@ function smoothMeshNormals(triVerts, triIdx, nv) {
  * 5. `rimLines`: major slab underside rims
  * 6. `triEdgeDist`: exact perpendicular world-meter distance to open boundary edges per triangle vertex
  */
-function buildTopologicalArchitecture(triIndices, wx, wy, wz, depth = SLAB_DEPTH, triCentroidsXZ = null) {
+function buildTopologicalArchitecture(triIndices, wx, wy, wz, nv, depth = SLAB_DEPTH, triCentroidsXZ = null) {
   const nIdx = triIndices.length;
   if (nIdx < 3) {
     return {
@@ -386,67 +398,130 @@ function buildTopologicalArchitecture(triIndices, wx, wy, wz, depth = SLAB_DEPTH
     };
   }
 
-  const edgeMap = new Map();
-  const edgeKey = (u, v) => (u < v ? u * 1048576 + v : v * 1048576 + u);
-  const addEdge = (u, v, ox, oz) => {
-    const key = edgeKey(u, v);
-    const cur = edgeMap.get(key);
-    if (!cur) {
-      edgeMap.set(key, { u, v, ox, oz, count: 1 });
-    } else {
-      cur.count++;
+  // Flat open-addressed power-of-2 edge hash table (load <= 0.5, zero JS objects, zero GC)
+  let cap = 16;
+  const minCap = nIdx * 2;
+  while (cap < minCap) cap <<= 1;
+  const mask = cap - 1;
+
+  const htU = new Int32Array(cap);
+  htU.fill(-1);
+  const htV = new Int32Array(cap);
+  const htOx = new Float32Array(cap);
+  const htOz = new Float32Array(cap);
+  const htCount = new Uint16Array(cap);
+  const triEdgeSlots = new Int32Array(nIdx);
+
+  const insertEdge = (a, b, ox, oz) => {
+    const u = a < b ? a : b;
+    const v = a < b ? b : a;
+    let slot = (Math.imul(u, 73856093) ^ Math.imul(v, 19349663)) & mask;
+    while (true) {
+      const eu = htU[slot];
+      if (eu === -1) {
+        htU[slot] = u;
+        htV[slot] = v;
+        htOx[slot] = ox;
+        htOz[slot] = oz;
+        htCount[slot] = 1;
+        return slot;
+      }
+      if (eu === u && htV[slot] === v) {
+        htCount[slot]++;
+        return slot;
+      }
+      slot = (slot + 1) & mask;
     }
   };
 
   for (let i = 0, ti = 0; i + 2 < nIdx; i += 3, ti += 2) {
     const a = triIndices[i], b = triIndices[i + 1], c = triIndices[i + 2];
-    const area2 = Math.abs(
-      (wx[b] - wx[a]) * (wz[c] - wz[a]) - (wz[b] - wz[a]) * (wx[c] - wx[a])
-    );
+    const wxa = wx[a], wza = wz[a];
+    const wxb = wx[b], wzb = wz[b];
+    const wxc = wx[c], wzc = wz[c];
+    const area2 = Math.abs((wxb - wxa) * (wzc - wza) - (wzb - wza) * (wxc - wxa));
     if (area2 > 1e-4 || !triCentroidsXZ) {
-      addEdge(a, b, wx[c], wz[c]);
-      addEdge(b, c, wx[a], wz[a]);
-      addEdge(c, a, wx[b], wz[b]);
+      triEdgeSlots[i]     = insertEdge(a, b, wxc, wzc);
+      triEdgeSlots[i + 1] = insertEdge(b, c, wxa, wza);
+      triEdgeSlots[i + 2] = insertEdge(c, a, wxb, wzb);
     } else {
       const cx = triCentroidsXZ[ti];
       const cz = triCentroidsXZ[ti + 1];
-      addEdge(a, b, cx, cz);
-      addEdge(b, c, cx, cz);
-      addEdge(c, a, cx, cz);
+      triEdgeSlots[i]     = insertEdge(a, b, cx, cz);
+      triEdgeSlots[i + 1] = insertEdge(b, c, cx, cz);
+      triEdgeSlots[i + 2] = insertEdge(c, a, cx, cz);
     }
   }
 
-  // Collect all valid open boundary edges and chain them into loops to classify small interior prop holes
-  const openEdges = [];
-  const vertAdj = new Map();
-  for (const e of edgeMap.values()) {
-    if (e.count !== 1) continue;
-    const len = Math.hypot(wx[e.v] - wx[e.u], wz[e.v] - wz[e.u]);
-    if (len < 0.04) continue;
-    const idx = openEdges.length;
-    openEdges.push({ e, len, isDetail: false });
-    let au = vertAdj.get(e.u);
-    if (!au) { au = []; vertAdj.set(e.u, au); }
-    au.push(idx);
-    let av = vertAdj.get(e.v);
-    if (!av) { av = []; vertAdj.set(e.v, av); }
-    av.push(idx);
+  // Count valid open boundary edges in one flat scan
+  let numOpen = 0;
+  for (let s = 0; s < cap; s++) {
+    if (htCount[s] !== 1) continue;
+    const u = htU[s], v = htV[s];
+    const dx = wx[v] - wx[u];
+    const dz = wz[v] - wz[u];
+    if (dx * dx + dz * dz >= 0.0016) numOpen++;
   }
 
-  // Trace closed boundary loops and compute XZ areas so tiny (< 14 m²) interior pillar/crate cutouts
-  // can fade out smoothly at far overview zoom without ever hiding a small room's outer silhouette.
-  const visited = new Uint8Array(openEdges.length);
-  const loops = [];
+  // Pack open edges & build flat linked-list vertex adjacency (zero Maps/Arrays)
+  const openU = new Int32Array(numOpen);
+  const openV = new Int32Array(numOpen);
+  const openOx = new Float32Array(numOpen);
+  const openOz = new Float32Array(numOpen);
+  const openLen = new Float32Array(numOpen);
+  const openDetail = new Uint8Array(numOpen);
+
+  const vertHead = new Int32Array(nv);
+  vertHead.fill(-1);
+  const adjEdge = new Int32Array(numOpen * 2);
+  const adjNext = new Int32Array(numOpen * 2);
+
+  let oe = 0;
+  let adjPtr = 0;
+  for (let s = 0; s < cap; s++) {
+    if (htCount[s] !== 1) continue;
+    const u = htU[s], v = htV[s];
+    const dx = wx[v] - wx[u];
+    const dz = wz[v] - wz[u];
+    const lenSq = dx * dx + dz * dz;
+    if (lenSq < 0.0016) continue;
+    openU[oe] = u;
+    openV[oe] = v;
+    openOx[oe] = htOx[s];
+    openOz[oe] = htOz[s];
+    openLen[oe] = Math.sqrt(lenSq);
+
+    adjEdge[adjPtr] = oe;
+    adjNext[adjPtr] = vertHead[u];
+    vertHead[u] = adjPtr++;
+
+    adjEdge[adjPtr] = oe;
+    adjNext[adjPtr] = vertHead[v];
+    vertHead[v] = adjPtr++;
+    oe++;
+  }
+
+  // Trace closed boundary loops using flat scratch buffers (zero heap objects)
+  const visited = new Uint8Array(numOpen);
+  const loopEdgePool = new Int32Array(numOpen);
+  const loopStarts = new Int32Array(numOpen);
+  const loopLens = new Int32Array(numOpen);
+  const loopAreas = new Float32Array(numOpen);
+  let poolPtr = 0;
+  let loopCount = 0;
   let maxLoopArea = 0;
 
-  for (let startIdx = 0; startIdx < openEdges.length; startIdx++) {
+  for (let startIdx = 0; startIdx < numOpen; startIdx++) {
     if (visited[startIdx]) continue;
     visited[startIdx] = 1;
-    const first = openEdges[startIdx].e;
-    const edgeIndices = [startIdx];
-    const verts = [first.u, first.v];
-    let curV = first.v;
-    const startV = first.u;
+    const startPool = poolPtr;
+    loopEdgePool[poolPtr++] = startIdx;
+
+    const startV = openU[startIdx];
+    let prevV = startV;
+    let curV = openV[startIdx];
+    let a2 = wx[prevV] * wz[curV] - wx[curV] * wz[prevV];
+    let segCount = 1;
     let closed = false;
 
     while (true) {
@@ -454,67 +529,75 @@ function buildTopologicalArchitecture(triIndices, wx, wy, wz, depth = SLAB_DEPTH
         closed = true;
         break;
       }
-      const adj = vertAdj.get(curV);
-      if (!adj) break;
       let nextIdx = -1;
-      for (let k = 0; k < adj.length; k++) {
-        if (!visited[adj[k]]) {
-          nextIdx = adj[k];
+      for (let p = vertHead[curV]; p !== -1; p = adjNext[p]) {
+        const cand = adjEdge[p];
+        if (!visited[cand]) {
+          nextIdx = cand;
           break;
         }
       }
       if (nextIdx === -1) break;
       visited[nextIdx] = 1;
-      edgeIndices.push(nextIdx);
-      const ne = openEdges[nextIdx].e;
-      curV = (ne.u === curV) ? ne.v : ne.u;
-      verts.push(curV);
+      loopEdgePool[poolPtr++] = nextIdx;
+      prevV = curV;
+      curV = openU[nextIdx] === curV ? openV[nextIdx] : openU[nextIdx];
+      a2 += wx[prevV] * wz[curV] - wx[curV] * wz[prevV];
+      segCount++;
     }
 
     let areaXZ = Infinity;
-    if (closed && verts.length >= 4) {
-      let a2 = 0;
-      const n = verts.length - 1;
-      for (let k = 0; k < n; k++) {
-        const va = verts[k], vb = verts[k + 1];
-        a2 += wx[va] * wz[vb] - wx[vb] * wz[va];
-      }
+    if (closed && segCount >= 3) {
       areaXZ = Math.abs(a2) * 0.5;
       if (areaXZ > maxLoopArea) maxLoopArea = areaXZ;
     }
-    loops.push({ edgeIndices, closed, areaXZ });
+    loopStarts[loopCount] = startPool;
+    loopLens[loopCount] = poolPtr - startPool;
+    loopAreas[loopCount] = areaXZ;
+    loopCount++;
   }
 
   const detailThresh = Math.min(DETAIL_HOLE_AREA_M2, maxLoopArea * 0.45);
-  for (let i = 0; i < loops.length; i++) {
-    const lp = loops[i];
-    if (lp.closed && lp.areaXZ < detailThresh) {
-      for (let k = 0; k < lp.edgeIndices.length; k++) {
-        openEdges[lp.edgeIndices[k]].isDetail = true;
+  let detailEdgeCount = 0;
+  for (let i = 0; i < loopCount; i++) {
+    const area = loopAreas[i];
+    if (area < detailThresh) {
+      const start = loopStarts[i];
+      const end = start + loopLens[i];
+      for (let k = start; k < end; k++) {
+        openDetail[loopEdgePool[k]] = 1;
       }
+      detailEdgeCount += end - start;
     }
   }
+  const majorEdgeCount = numOpen - detailEdgeCount;
 
-  const slabOut = new Float32Array(openEdges.length * 36);
-  const majorLineList = [];
-  const detailLineList = [];
-  const cornerLineList = [];
-  const rimLineList = [];
-  const vertNormals = new Map(); // vertexIdx -> flat array [nx0, nz0, nx1, nz1, ...]
+  // Exact-sized output buffers (zero dynamic JS Array resizing/copying)
+  const slabOut = new Float32Array(numOpen * 36);
+  const majorLines = new Float32Array(majorEdgeCount * 6);
+  const rimLines = new Float32Array(majorEdgeCount * 6);
+  const detailLines = new Float32Array(detailEdgeCount * 12);
 
-  let sPtr = 0;
+  // Flat corner detection arrays (zero Maps/Arrays)
+  const vNormCount = new Uint8Array(nv);
+  const vNorm0x = new Float32Array(nv);
+  const vNorm0z = new Float32Array(nv);
+  const vIsCorner = new Uint8Array(nv);
+  let cornerCount = 0;
 
-  for (let i = 0; i < openEdges.length; i++) {
-    const { e, len, isDetail } = openEdges[i];
-    const x0 = wx[e.u], y0 = wy[e.u], z0 = wz[e.u];
-    const x1 = wx[e.v], y1 = wy[e.v], z1 = wz[e.v];
+  let sPtr = 0, mPtr = 0, rPtr = 0, dPtr = 0;
+  for (let i = 0; i < numOpen; i++) {
+    const u = openU[i], v = openV[i];
+    const len = openLen[i];
+    const x0 = wx[u], y0 = wy[u], z0 = wz[u];
+    const x1 = wx[v], y1 = wy[v], z1 = wz[v];
     const ex = x1 - x0;
     const ez = z1 - z0;
 
     let nx = ez / len;
     let nz = -ex / len;
-    const ix = e.ox - (x0 + x1) * 0.5;
-    const iz = e.oz - (z0 + z1) * 0.5;
+    const ix = openOx[i] - (x0 + x1) * 0.5;
+    const iz = openOz[i] - (z0 + z1) * 0.5;
     if (nx * ix + nz * iz > 0) {
       nx = -nx;
       nz = -nz;
@@ -532,50 +615,64 @@ function buildTopologicalArchitecture(triIndices, wx, wy, wz, depth = SLAB_DEPTH
     slabOut[sPtr++] = x1; slabOut[sPtr++] = y1b; slabOut[sPtr++] = z1; slabOut[sPtr++] = nx; slabOut[sPtr++] = 1; slabOut[sPtr++] = nz;
     slabOut[sPtr++] = x0; slabOut[sPtr++] = y0b; slabOut[sPtr++] = z0; slabOut[sPtr++] = nx; slabOut[sPtr++] = 1; slabOut[sPtr++] = nz;
 
-    if (isDetail) {
-      // Small interior prop/pillar hole: top & underside lines fade in smoothly on zoom-in
-      detailLineList.push(x0, y0, z0, x1, y1, z1);
-      detailLineList.push(x0, y0b, z0, x1, y1b, z1);
+    if (openDetail[i]) {
+      detailLines[dPtr++] = x0; detailLines[dPtr++] = y0;  detailLines[dPtr++] = z0;
+      detailLines[dPtr++] = x1; detailLines[dPtr++] = y1;  detailLines[dPtr++] = z1;
+      detailLines[dPtr++] = x0; detailLines[dPtr++] = y0b; detailLines[dPtr++] = z0;
+      detailLines[dPtr++] = x1; detailLines[dPtr++] = y1b; detailLines[dPtr++] = z1;
     } else {
-      // Major silhouette/opening: crisp at all zoom levels
-      majorLineList.push(x0, y0, z0, x1, y1, z1);
-      rimLineList.push(x0, y0b, z0, x1, y1b, z1);
+      majorLines[mPtr++] = x0; majorLines[mPtr++] = y0;  majorLines[mPtr++] = z0;
+      majorLines[mPtr++] = x1; majorLines[mPtr++] = y1;  majorLines[mPtr++] = z1;
+      rimLines[rPtr++] = x0;   rimLines[rPtr++] = y0b;   rimLines[rPtr++] = z0;
+      rimLines[rPtr++] = x1;   rimLines[rPtr++] = y1b;   rimLines[rPtr++] = z1;
     }
 
-    // Only track real architectural wall segments (>= 0.35m) for vertical corner ink lines
     if (len >= CORNER_MIN_EDGE_LEN) {
-      let nu = vertNormals.get(e.u);
-      if (!nu) { nu = []; vertNormals.set(e.u, nu); }
-      nu.push(nx, nz);
+      const cu = vNormCount[u];
+      if (cu === 0) {
+        vNorm0x[u] = nx;
+        vNorm0z[u] = nz;
+        vNormCount[u] = 1;
+      } else {
+        if (!vIsCorner[u] && (cu >= 2 || (vNorm0x[u] * nx + vNorm0z[u] * nz) < CORNER_DOT_THRESHOLD)) {
+          vIsCorner[u] = 1;
+          cornerCount++;
+        }
+        if (cu < 255) vNormCount[u] = cu + 1;
+      }
 
-      let nvList = vertNormals.get(e.v);
-      if (!nvList) { nvList = []; vertNormals.set(e.v, nvList); }
-      nvList.push(nx, nz);
+      const cv = vNormCount[v];
+      if (cv === 0) {
+        vNorm0x[v] = nx;
+        vNorm0z[v] = nz;
+        vNormCount[v] = 1;
+      } else {
+        if (!vIsCorner[v] && (cv >= 2 || (vNorm0x[v] * nx + vNorm0z[v] * nz) < CORNER_DOT_THRESHOLD)) {
+          vIsCorner[v] = 1;
+          cornerCount++;
+        }
+        if (cv < 255) vNormCount[v] = cv + 1;
+      }
     }
   }
 
-  // Emit crisp vertical architectural ink lines only at real sharp slab corners (> ~55 deg)
-  for (const [vIdx, nList] of vertNormals.entries()) {
-    const count = nList.length >> 1;
-    if (count < 2) continue;
-    let isCorner = count > 2;
-    if (!isCorner) {
-      const dot = nList[0] * nList[2] + nList[1] * nList[3];
-      isCorner = dot < CORNER_DOT_THRESHOLD;
-    }
-    if (isCorner) {
+  const cornerLines = new Float32Array(cornerCount * 6);
+  let cPtr = 0;
+  if (cornerCount > 0) {
+    for (let vIdx = 0; vIdx < nv; vIdx++) {
+      if (!vIsCorner[vIdx]) continue;
       const vx = wx[vIdx], vy = wy[vIdx], vz = wz[vIdx];
-      cornerLineList.push(vx, vy, vz, vx, vy - depth, vz);
+      cornerLines[cPtr++] = vx; cornerLines[cPtr++] = vy;         cornerLines[cPtr++] = vz;
+      cornerLines[cPtr++] = vx; cornerLines[cPtr++] = vy - depth; cornerLines[cPtr++] = vz;
     }
   }
 
-  // Exact per-triangle barycentric altitudes to open boundary edges (3 floats per triangle vertex)
+  // Exact per-triangle barycentric altitudes using cached edge slots (ZERO hash lookups!)
   const triEdgeDist = new Float32Array(nIdx * 3);
   for (let i = 0, dp = 0; i + 2 < nIdx; i += 3, dp += 9) {
-    const i0 = triIndices[i], i1 = triIndices[i + 1], i2 = triIndices[i + 2];
-    const b01 = edgeMap.get(edgeKey(i0, i1))?.count === 1;
-    const b12 = edgeMap.get(edgeKey(i1, i2))?.count === 1;
-    const b20 = edgeMap.get(edgeKey(i2, i0))?.count === 1;
+    const b01 = htCount[triEdgeSlots[i]] === 1;
+    const b12 = htCount[triEdgeSlots[i + 1]] === 1;
+    const b20 = htCount[triEdgeSlots[i + 2]] === 1;
 
     if (!b01 && !b12 && !b20) {
       triEdgeDist[dp]     = NO_EDGE_DIST; triEdgeDist[dp + 1] = NO_EDGE_DIST; triEdgeDist[dp + 2] = NO_EDGE_DIST;
@@ -584,6 +681,7 @@ function buildTopologicalArchitecture(triIndices, wx, wy, wz, depth = SLAB_DEPTH
       continue;
     }
 
+    const i0 = triIndices[i], i1 = triIndices[i + 1], i2 = triIndices[i + 2];
     const x0 = wx[i0], y0 = wy[i0], z0 = wz[i0];
     const x1 = wx[i1], y1 = wy[i1], z1 = wz[i1];
     const x2 = wx[i2], y2 = wy[i2], z2 = wz[i2];
@@ -593,32 +691,42 @@ function buildTopologicalArchitecture(triIndices, wx, wy, wz, depth = SLAB_DEPTH
     const cx = e01y * e02z - e01z * e02y;
     const cy = e01z * e02x - e01x * e02z;
     const cz = e01x * e02y - e01y * e02x;
-    const area2 = Math.hypot(cx, cy, cz);
+    const area2 = Math.sqrt(cx * cx + cy * cy + cz * cz);
 
-    const h2 = b01 ? area2 / Math.max(1e-4, Math.hypot(e01x, e01y, e01z)) : NO_EDGE_DIST;
-    const h0 = b12 ? area2 / Math.max(1e-4, Math.hypot(x2 - x1, y2 - y1, z2 - z1)) : NO_EDGE_DIST;
-    const h1 = b20 ? area2 / Math.max(1e-4, Math.hypot(e02x, e02y, e02z)) : NO_EDGE_DIST;
+    let h2 = NO_EDGE_DIST;
+    if (b01) {
+      const l = Math.sqrt(e01x * e01x + e01y * e01y + e01z * e01z);
+      h2 = area2 / (l > 1e-4 ? l : 1e-4);
+    }
+    let h0 = NO_EDGE_DIST;
+    if (b12) {
+      const dx12 = x2 - x1, dy12 = y2 - y1, dz12 = z2 - z1;
+      const l = Math.sqrt(dx12 * dx12 + dy12 * dy12 + dz12 * dz12);
+      h0 = area2 / (l > 1e-4 ? l : 1e-4);
+    }
+    let h1 = NO_EDGE_DIST;
+    if (b20) {
+      const l = Math.sqrt(e02x * e02x + e02y * e02y + e02z * e02z);
+      h1 = area2 / (l > 1e-4 ? l : 1e-4);
+    }
 
-    // Vertex 0: on e01 and e20, distance h0 to opposite e12
     triEdgeDist[dp]     = b01 ? 0 : NO_EDGE_DIST;
     triEdgeDist[dp + 1] = b12 ? h0 : NO_EDGE_DIST;
     triEdgeDist[dp + 2] = b20 ? 0 : NO_EDGE_DIST;
-    // Vertex 1: on e01 and e12, distance h1 to opposite e20
     triEdgeDist[dp + 3] = b01 ? 0 : NO_EDGE_DIST;
     triEdgeDist[dp + 4] = b12 ? 0 : NO_EDGE_DIST;
     triEdgeDist[dp + 5] = b20 ? h1 : NO_EDGE_DIST;
-    // Vertex 2: on e12 and e20, distance h2 to opposite e01
     triEdgeDist[dp + 6] = b01 ? h2 : NO_EDGE_DIST;
     triEdgeDist[dp + 7] = b12 ? 0 : NO_EDGE_DIST;
     triEdgeDist[dp + 8] = b20 ? 0 : NO_EDGE_DIST;
   }
 
   return {
-    slabVerts: sPtr === slabOut.length ? slabOut : slabOut.subarray(0, sPtr),
-    lines: new Float32Array(majorLineList),
-    detailLines: new Float32Array(detailLineList),
-    cornerLines: new Float32Array(cornerLineList),
-    rimLines: new Float32Array(rimLineList),
+    slabVerts: slabOut,
+    lines: majorLines,
+    detailLines,
+    cornerLines,
+    rimLines,
     triEdgeDist,
   };
 }
@@ -646,12 +754,18 @@ export function buildWorldMesh(nav, xform3d, mode = "both") {
   let minX = Infinity, minY = Infinity, minZ = Infinity;
   let maxX = -Infinity, maxY = -Infinity, maxZ = -Infinity;
 
+  const m0 = xform3d[0], m1 = xform3d[1], m2 = xform3d[2];
+  const m4 = xform3d[4], m5 = xform3d[5], m6 = xform3d[6];
+  const m8 = xform3d[8], m9 = xform3d[9], m10 = xform3d[10];
+  const m12 = xform3d[12], m13 = xform3d[13], m14 = xform3d[14];
+
   for (let i = 0; i < nv; i++) {
     const lx = v[i * 2];
     const lz = v[i * 2 + 1];
     const ly = hasVy ? vy[i] : 0;
-    const p = transformNavVertex(lx, ly, lz, xform3d);
-    const x = p[0], y = p[1], z = p[2];
+    const x = lx * m0 + ly * m4 + lz * m8 + m12;
+    const y = lx * m1 + ly * m5 + lz * m9 + m13;
+    const z = lx * m2 + ly * m6 + lz * m10 + m14;
     wx[i] = x;
     wy[i] = y;
     wz[i] = z;
@@ -709,14 +823,13 @@ export function buildWorldMesh(nav, xform3d, mode = "both") {
       for (let k = 1; k < len; k++) ufUnion(p0, poly[k]);
     }
 
-    compArea = new Map();
+    compArea = new Float32Array(nv);
     if (flatTris) {
       for (let i = 0; i < flatTriEnd; i += 3) {
         const i0 = flatTris[i], i1 = flatTris[i + 1], i2 = flatTris[i + 2];
         const root = ufFind(i0);
         const x0 = wx[i0], z0 = wz[i0];
-        const area = Math.abs((wx[i1] - x0) * (wz[i2] - z0) - (wx[i2] - x0) * (wz[i1] - z0)) * 0.5;
-        compArea.set(root, (compArea.get(root) || 0) + area);
+        compArea[root] += Math.abs((wx[i1] - x0) * (wz[i2] - z0) - (wx[i2] - x0) * (wz[i1] - z0)) * 0.5;
       }
     }
     for (let i = 0; i < polys.length; i++) {
@@ -730,12 +843,12 @@ export function buildWorldMesh(nav, xform3d, mode = "both") {
         const i1 = poly[k], i2 = poly[k + 1];
         polyArea += Math.abs((wx[i1] - x0) * (wz[i2] - z0) - (wx[i2] - x0) * (wz[i1] - z0)) * 0.5;
       }
-      compArea.set(root, (compArea.get(root) || 0) + polyArea);
+      compArea[root] += polyArea;
     }
 
     let maxCompArea = 0;
-    for (const a of compArea.values()) {
-      if (a > maxCompArea) maxCompArea = a;
+    for (let i = 0; i < nv; i++) {
+      if (compArea[i] > maxCompArea) maxCompArea = compArea[i];
     }
     cleanIslandThresh = Math.min(8.0, maxCompArea * 0.25);
   } else {
@@ -749,12 +862,12 @@ export function buildWorldMesh(nav, xform3d, mode = "both") {
   if (wantClean && !wantRaw && triCount > 0) {
     if (flatTris) {
       for (let i = 0; i < flatTriEnd; i += 3) {
-        if ((compArea.get(ufFind(flatTris[i])) || 0) >= cleanIslandThresh) cleanKeptCount++;
+        if (compArea[ufFind(flatTris[i])] >= cleanIslandThresh) cleanKeptCount++;
       }
     }
     for (let i = 0; i < polys.length; i++) {
       const poly = polys[i];
-      if (poly.length >= 3 && (compArea.get(ufFind(poly[0])) || 0) >= cleanIslandThresh) {
+      if (poly.length >= 3 && compArea[ufFind(poly[0])] >= cleanIslandThresh) {
         cleanKeptCount += poly.length - 2;
       }
     }
@@ -791,7 +904,7 @@ export function buildWorldMesh(nav, xform3d, mode = "both") {
     let nx = e1y * e2z - e1z * e2y;
     let ny = e1z * e2x - e1x * e2z;
     let nz = e1x * e2y - e1y * e2x;
-    const len = Math.hypot(nx, ny, nz);
+    const len = Math.sqrt(nx * nx + ny * ny + nz * nz);
     if (len > 1e-6) {
       const inv = (ny < 0 ? -1 : 1) / len;
       nx *= inv; ny *= inv; nz *= inv;
@@ -842,7 +955,7 @@ export function buildWorldMesh(nav, xform3d, mode = "both") {
   if (flatTris) {
     for (let i = 0; i < flatTriEnd; i += 3) {
       const i0 = flatTris[i], i1 = flatTris[i + 1], i2 = flatTris[i + 2];
-      const keepInClean = wantClean && (cleanKeepAll || (compArea.get(ufFind(i0)) || 0) >= cleanIslandThresh);
+      const keepInClean = wantClean && (cleanKeepAll || compArea[ufFind(i0)] >= cleanIslandThresh);
       if (!wantRaw && !keepInClean) continue;
       const polyCx = (wx[i0] + wx[i1] + wx[i2]) / 3;
       const polyCz = (wz[i0] + wz[i1] + wz[i2]) / 3;
@@ -854,7 +967,7 @@ export function buildWorldMesh(nav, xform3d, mode = "both") {
     const poly = polys[i];
     if (poly.length < 3) continue;
     const i0 = poly[0];
-    const keepInClean = wantClean && (cleanKeepAll || (compArea.get(ufFind(i0)) || 0) >= cleanIslandThresh);
+    const keepInClean = wantClean && (cleanKeepAll || compArea[ufFind(i0)] >= cleanIslandThresh);
     if (!wantRaw && !keepInClean) continue;
     let polySumX = 0, polySumZ = 0;
     for (let m = 0; m < poly.length; m++) {
@@ -894,7 +1007,7 @@ export function buildWorldMesh(nav, xform3d, mode = "both") {
     }
 
     // Extract topology from kept triangles before slope normal smoothing
-    cleanArch = buildTopologicalArchitecture(cleanTriIdx, wx, wy, wz, SLAB_DEPTH, cleanTriCentroidsXZ);
+    cleanArch = buildTopologicalArchitecture(cleanTriIdx, wx, wy, wz, nv, SLAB_DEPTH, cleanTriCentroidsXZ);
     smoothMeshNormals(cleanTriVerts, cleanTriIdx, nv);
 
     cleanRes = {
@@ -915,7 +1028,7 @@ export function buildWorldMesh(nav, xform3d, mode = "both") {
     if (wantClean && !hasCleanDiff && cleanArch) {
       rawArch = cleanArch;
     } else {
-      rawArch = buildTopologicalArchitecture(rawTriIdx, wx, wy, wz, SLAB_DEPTH, rawTriCentroidsXZ);
+      rawArch = buildTopologicalArchitecture(rawTriIdx, wx, wy, wz, nv, SLAB_DEPTH, rawTriCentroidsXZ);
       smoothMeshNormals(rawTriVerts, rawTriIdx, nv);
     }
     rawRes = {
@@ -1087,6 +1200,260 @@ export function rayIntersectsMesh(ox, oy, oz, dx, dy, dz, pickTris, triCount, ma
 
     const t = (e2x * qx + e2y * qy + e2z * qz) * invDet;
     if (t > 0.1 && t < bestT) bestT = t;
+  }
+  return bestT;
+}
+
+const BVH_LEAF_MAX = 8;
+const _bvhStack = new Int32Array(128);
+
+/**
+ * Builds a compact flat-array binary BVH for O(log N) 3D ray picking.
+ * Reorders `pickTris` in-place so every leaf's triangles occupy a contiguous cache-friendly slice.
+ */
+export function buildMeshBVH(pickTris, triCount) {
+  if (!pickTris || triCount <= 32) return null;
+
+  const centroids = new Float32Array(triCount * 3);
+  const triBounds = new Float32Array(triCount * 6);
+  const order = new Int32Array(triCount);
+  for (let i = 0; i < triCount; i++) {
+    order[i] = i;
+    const b = i * 9;
+    const x0 = pickTris[b], y0 = pickTris[b + 1], z0 = pickTris[b + 2];
+    const x1 = pickTris[b + 3], y1 = pickTris[b + 4], z1 = pickTris[b + 5];
+    const x2 = pickTris[b + 6], y2 = pickTris[b + 7], z2 = pickTris[b + 8];
+    const c = i * 3;
+    centroids[c]     = (x0 + x1 + x2) * (1 / 3);
+    centroids[c + 1] = (y0 + y1 + y2) * (1 / 3);
+    centroids[c + 2] = (z0 + z1 + z2) * (1 / 3);
+    const tb = i * 6;
+    triBounds[tb]     = x0 < x1 ? (x0 < x2 ? x0 : x2) : (x1 < x2 ? x1 : x2);
+    triBounds[tb + 1] = y0 < y1 ? (y0 < y2 ? y0 : y2) : (y1 < y2 ? y1 : y2);
+    triBounds[tb + 2] = z0 < z1 ? (z0 < z2 ? z0 : z2) : (z1 < z2 ? z1 : z2);
+    triBounds[tb + 3] = x0 > x1 ? (x0 > x2 ? x0 : x2) : (x1 > x2 ? x1 : x2);
+    triBounds[tb + 4] = y0 > y1 ? (y0 > y2 ? y0 : y2) : (y1 > y2 ? y1 : y2);
+    triBounds[tb + 5] = z0 > z1 ? (z0 > z2 ? z0 : z2) : (z1 > z2 ? z1 : z2);
+  }
+
+  const maxNodes = Math.max(4, triCount * 2);
+  const bounds = new Float32Array(maxNodes * 6);
+  const meta = new Int32Array(maxNodes * 2); // internal: [left, right]; leaf: [-(start+1), count]
+  let nodeCount = 0;
+
+  const buildNode = (start, end) => {
+    const idx = nodeCount++;
+    const count = end - start;
+    let minX = Infinity, minY = Infinity, minZ = Infinity;
+    let maxX = -Infinity, maxY = -Infinity, maxZ = -Infinity;
+    let cMinX = Infinity, cMinY = Infinity, cMinZ = Infinity;
+    let cMaxX = -Infinity, cMaxY = -Infinity, cMaxZ = -Infinity;
+
+    for (let i = start; i < end; i++) {
+      const ti = order[i];
+      const tb = ti * 6;
+      if (triBounds[tb] < minX) minX = triBounds[tb];
+      if (triBounds[tb + 1] < minY) minY = triBounds[tb + 1];
+      if (triBounds[tb + 2] < minZ) minZ = triBounds[tb + 2];
+      if (triBounds[tb + 3] > maxX) maxX = triBounds[tb + 3];
+      if (triBounds[tb + 4] > maxY) maxY = triBounds[tb + 4];
+      if (triBounds[tb + 5] > maxZ) maxZ = triBounds[tb + 5];
+      const c = ti * 3;
+      const cx = centroids[c], cy = centroids[c + 1], cz = centroids[c + 2];
+      if (cx < cMinX) cMinX = cx; if (cx > cMaxX) cMaxX = cx;
+      if (cy < cMinY) cMinY = cy; if (cy > cMaxY) cMaxY = cy;
+      if (cz < cMinZ) cMinZ = cz; if (cz > cMaxZ) cMaxZ = cz;
+    }
+
+    const nb = idx * 6;
+    bounds[nb] = minX; bounds[nb + 1] = minY; bounds[nb + 2] = minZ;
+    bounds[nb + 3] = maxX; bounds[nb + 4] = maxY; bounds[nb + 5] = maxZ;
+
+    if (count <= BVH_LEAF_MAX) {
+      meta[idx * 2] = -(start + 1);
+      meta[idx * 2 + 1] = count;
+      return idx;
+    }
+
+    const ex = cMaxX - cMinX;
+    const ey = cMaxY - cMinY;
+    const ez = cMaxZ - cMinZ;
+    let axis = 0;
+    let split = (cMinX + cMaxX) * 0.5;
+    if (ey > ex && ey >= ez) {
+      axis = 1;
+      split = (cMinY + cMaxY) * 0.5;
+    } else if (ez > ex && ez > ey) {
+      axis = 2;
+      split = (cMinZ + cMaxZ) * 0.5;
+    }
+
+    let lo = start;
+    let hi = end - 1;
+    while (lo <= hi) {
+      if (centroids[order[lo] * 3 + axis] < split) {
+        lo++;
+      } else {
+        const tmp = order[lo];
+        order[lo] = order[hi];
+        order[hi] = tmp;
+        hi--;
+      }
+    }
+
+    let mid = lo;
+    if (mid <= start || mid >= end) {
+      mid = (start + end) >> 1;
+    }
+
+    const left = buildNode(start, mid);
+    const right = buildNode(mid, end);
+    meta[idx * 2] = left;
+    meta[idx * 2 + 1] = right;
+    return idx;
+  };
+
+  buildNode(0, triCount);
+
+  // Reorder pickTris in-place into BVH leaf order so every leaf is a linear L1-cache sweep
+  const reordered = new Float32Array(triCount * 9);
+  for (let i = 0; i < triCount; i++) {
+    const src = order[i] * 9;
+    const dst = i * 9;
+    reordered[dst]     = pickTris[src];
+    reordered[dst + 1] = pickTris[src + 1];
+    reordered[dst + 2] = pickTris[src + 2];
+    reordered[dst + 3] = pickTris[src + 3];
+    reordered[dst + 4] = pickTris[src + 4];
+    reordered[dst + 5] = pickTris[src + 5];
+    reordered[dst + 6] = pickTris[src + 6];
+    reordered[dst + 7] = pickTris[src + 7];
+    reordered[dst + 8] = pickTris[src + 8];
+  }
+  pickTris.set(reordered);
+
+  return {
+    bounds: bounds.subarray(0, nodeCount * 6),
+    meta: meta.subarray(0, nodeCount * 2),
+  };
+}
+
+function slabHitDist(ox, oy, oz, invDx, invDy, invDz, dxZero, dyZero, dzZero, bounds, nb, maxT) {
+  let tmin = -Infinity;
+  let tmax = maxT;
+
+  if (!dxZero) {
+    let t1 = (bounds[nb] - ox) * invDx;
+    let t2 = (bounds[nb + 3] - ox) * invDx;
+    if (t1 > t2) { const tmp = t1; t1 = t2; t2 = tmp; }
+    if (t1 > tmin) tmin = t1;
+    if (t2 < tmax) tmax = t2;
+  } else if (ox < bounds[nb] || ox > bounds[nb + 3]) {
+    return Infinity;
+  }
+
+  if (!dyZero) {
+    let t1 = (bounds[nb + 1] - oy) * invDy;
+    let t2 = (bounds[nb + 4] - oy) * invDy;
+    if (t1 > t2) { const tmp = t1; t1 = t2; t2 = tmp; }
+    if (t1 > tmin) tmin = t1;
+    if (t2 < tmax) tmax = t2;
+  } else if (oy < bounds[nb + 1] || oy > bounds[nb + 4]) {
+    return Infinity;
+  }
+
+  if (!dzZero) {
+    let t1 = (bounds[nb + 2] - oz) * invDz;
+    let t2 = (bounds[nb + 5] - oz) * invDz;
+    if (t1 > t2) { const tmp = t1; t1 = t2; t2 = tmp; }
+    if (t1 > tmin) tmin = t1;
+    if (t2 < tmax) tmax = t2;
+  } else if (oz < bounds[nb + 2] || oz > bounds[nb + 5]) {
+    return Infinity;
+  }
+
+  if (tmax < 0 || tmin > tmax) return Infinity;
+  return tmin >= 0 ? tmin : 0;
+}
+
+/**
+ * Iterative front-to-back BVH ray-mesh intersection (zero allocations per ray).
+ */
+export function rayIntersectsBVH(ox, oy, oz, dx, dy, dz, pickTris, bvh, maxT) {
+  const { bounds, meta } = bvh;
+  const dxZero = Math.abs(dx) <= 1e-8;
+  const dyZero = Math.abs(dy) <= 1e-8;
+  const dzZero = Math.abs(dz) <= 1e-8;
+  const invDx = dxZero ? 0 : 1 / dx;
+  const invDy = dyZero ? 0 : 1 / dy;
+  const invDz = dzZero ? 0 : 1 / dz;
+
+  let bestT = maxT;
+  const rootT = slabHitDist(ox, oy, oz, invDx, invDy, invDz, dxZero, dyZero, dzZero, bounds, 0, bestT);
+  if (rootT >= bestT) return bestT;
+
+  const EPS = 1e-6;
+  let sp = 0;
+  _bvhStack[sp++] = 0;
+
+  while (sp > 0) {
+    const nodeIdx = _bvhStack[--sp];
+    const m0 = meta[nodeIdx * 2];
+    const m1 = meta[nodeIdx * 2 + 1];
+
+    if (m0 < 0) {
+      const start = -m0 - 1;
+      const end = start + m1;
+      for (let i = start; i < end; i++) {
+        const base = i * 9;
+        const x0 = pickTris[base], y0 = pickTris[base + 1], z0 = pickTris[base + 2];
+        const e1x = pickTris[base + 3] - x0;
+        const e1y = pickTris[base + 4] - y0;
+        const e1z = pickTris[base + 5] - z0;
+        const e2x = pickTris[base + 6] - x0;
+        const e2y = pickTris[base + 7] - y0;
+        const e2z = pickTris[base + 8] - z0;
+
+        const px = dy * e2z - dz * e2y;
+        const py = dz * e2x - dx * e2z;
+        const pz = dx * e2y - dy * e2x;
+        const det = e1x * px + e1y * py + e1z * pz;
+        if (det > -EPS && det < EPS) continue;
+
+        const invDet = 1 / det;
+        const tx = ox - x0, ty = oy - y0, tz = oz - z0;
+        const u = (tx * px + ty * py + tz * pz) * invDet;
+        if (u < 0 || u > 1) continue;
+
+        const qx = ty * e1z - tz * e1y;
+        const qy = tz * e1x - tx * e1z;
+        const qz = tx * e1y - ty * e1x;
+        const v = (dx * qx + dy * qy + dz * qz) * invDet;
+        if (v < 0 || u + v > 1) continue;
+
+        const t = (e2x * qx + e2y * qy + e2z * qz) * invDet;
+        if (t > 0.1 && t < bestT) bestT = t;
+      }
+      continue;
+    }
+
+    const tL = slabHitDist(ox, oy, oz, invDx, invDy, invDz, dxZero, dyZero, dzZero, bounds, m0 * 6, bestT);
+    const tR = slabHitDist(ox, oy, oz, invDx, invDy, invDz, dxZero, dyZero, dzZero, bounds, m1 * 6, bestT);
+    if (tL < bestT) {
+      if (tR < bestT) {
+        if (tL < tR) {
+          _bvhStack[sp++] = m1;
+          _bvhStack[sp++] = m0;
+        } else {
+          _bvhStack[sp++] = m0;
+          _bvhStack[sp++] = m1;
+        }
+      } else {
+        _bvhStack[sp++] = m0;
+      }
+    } else if (tR < bestT) {
+      _bvhStack[sp++] = m1;
+    }
   }
   return bestT;
 }
