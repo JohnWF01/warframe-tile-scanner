@@ -77,7 +77,7 @@ const ZOOM_ANCHOR_DEADZONE_PX = 32; // Absorbs human hand micro-shakes while rol
 const ZOOM_GESTURE_HOLD_MS = 450;   // Keeps the same anchor across brief pauses when scrolling in & out
 const ZOOM_HOVER_SUPPRESS_MS = 160; // Prevents 1000Hz micro-shake hover raycasts & tooltip flicker mid-scroll
 
-const SHADOW_SIZE = 2048;
+const SHADOW_SIZE_MAX = 4096;
 const MAX_BATCH_ITEMS = 1024;
 // Slightly angled overhead sun (~24 deg off vertical) so overhanging decks cast clear architectural shadows
 const SUN_LEN = Math.hypot(0.28, 0.91, 0.31);
@@ -127,8 +127,9 @@ export class MapCanvasRenderer {
     this.camSettings = { ...DEFAULT_CAMERA_SETTINGS };
     this.visualSettings = { ...DEFAULT_VISUAL_SETTINGS };
 
-    // Baked overhead GPU shadow map state (re-rendered only when geometry changes; 0ms while idle/moving)
+    // Baked overhead GPU shadow map state (baked once per layout; 0ms while zooming/panning/orbiting)
     this._shadowDirty = true;
+    this._shadowSize = 2048;
     this._lightMVP = new Float32Array(16);
     this._shadowBias = 0.015;
     this._shadowSpanM = 40;
@@ -210,10 +211,12 @@ export class MapCanvasRenderer {
       uItemTex: gl.getUniformLocation(this.shadowProg, "uItemTex"),
     };
 
-    // 2048x2048 hardware-bilinear depth comparison texture FBO (baked once per layout in 1 draw call)
+    // Static high-res hardware-bilinear depth comparison FBO (baked once per layout in 1 draw call)
+    const maxTexSize = gl.getParameter(gl.MAX_TEXTURE_SIZE) || 2048;
+    this._shadowSize = maxTexSize >= SHADOW_SIZE_MAX ? SHADOW_SIZE_MAX : Math.min(2048, maxTexSize);
     this.shadowTex = gl.createTexture();
     gl.bindTexture(gl.TEXTURE_2D, this.shadowTex);
-    gl.texImage2D(gl.TEXTURE_2D, 0, gl.DEPTH_COMPONENT24, SHADOW_SIZE, SHADOW_SIZE, 0, gl.DEPTH_COMPONENT, gl.UNSIGNED_INT, null);
+    gl.texImage2D(gl.TEXTURE_2D, 0, gl.DEPTH_COMPONENT24, this._shadowSize, this._shadowSize, 0, gl.DEPTH_COMPONENT, gl.UNSIGNED_INT, null);
     gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
     gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
     gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_COMPARE_MODE, gl.COMPARE_REF_TO_TEXTURE);
@@ -1839,9 +1842,9 @@ export class MapCanvasRenderer {
     const showCaps = Boolean(this.options.caps);
 
     const toByte = (v) => clamp(Math.round(v * 255), 0, 255);
-    const zoomT = clamp((this.cam.zoom - 2.0) / 7.0, 0, 1);
-    const roomIdleEdgeAlpha = lerp(0.50, 0.72, zoomT);
-    const capIdleEdgeAlpha = lerp(0.32, 0.44, zoomT);
+    const layoutMinY = this.layoutBounds ? this.layoutBounds[1] : this.layoutMeanY - 10;
+    const layoutMaxY = this.layoutBounds ? this.layoutBounds[4] : this.layoutMeanY + 10;
+    const layoutSpanY = Math.max(1e-3, layoutMaxY - layoutMinY);
 
     for (let i = 0; i < items.length; i++) {
       const it = items[i];
@@ -1849,40 +1852,43 @@ export class MapCanvasRenderer {
       const off1 = rowStride + off0;
       const off2 = rowStride * 2 + off0;
 
-      let rgb, edgeRgb, tint, hi, edgeAlpha, visible;
+      let rgb, tint, hi, visible;
       if (!it.isCap) {
         const info = roomInfos[it.roomPos] || null;
         const isSelected = this.selectedRoomIdx === it.idx;
         const isHovered = this.hoveredHit?.kind === "room" && this.hoveredHit?.idx === it.idx;
         rgb = hexToRgb01(getRoomColorHex(it.room, info));
-        edgeRgb = isSelected ? [0.404, 0.910, 0.875] : (isHovered ? [0.97, 0.98, 0.99] : rgb);
         const idleTint = getRoomIdleTint(it.room, info);
         tint = isSelected ? Math.max(0.34, idleTint) : (isHovered ? Math.max(0.28, idleTint) : idleTint);
         hi = isSelected ? 0.9 : (isHovered ? 0.5 : 0.0);
-        edgeAlpha = isSelected || isHovered ? 1.0 : roomIdleEdgeAlpha;
         visible = 1.0;
       } else {
         const info = capInfos[it.capIdx] || null;
         const isSelected = this.selectedCapIdx === it.idx;
         const isHovered = this.hoveredHit?.kind === "cap" && this.hoveredHit?.idx === it.idx;
         rgb = info?.color ? hexToRgb01(info.color) : [0.38, 0.45, 0.54];
-        edgeRgb = isSelected ? [0.404, 0.910, 0.875] : (isHovered ? [0.95, 0.97, 0.99] : rgb);
         tint = isSelected ? 0.34 : (isHovered ? 0.28 : (info?.color ? 0.26 : 0.12));
         hi = isSelected ? 0.9 : (isHovered ? 0.5 : 0.0);
-        edgeAlpha = isSelected || isHovered ? 1.0 : capIdleEdgeAlpha;
         visible = showCaps ? 1.0 : 0.0;
       }
       const floorAlpha = it.isFallback ? 0.45 : 1.0;
+
+      // Pack per-room normalized [roomMinYNorm, roomMaxYNorm] at 16-bit precision in row 1
+      const b = this.gpuMeshes.get(it.key)?.bounds3d;
+      const rMinN = b ? clamp((b[1] - layoutMinY) / layoutSpanY, 0, 1) : 0;
+      const rMaxN = b ? clamp((b[4] - layoutMinY) / layoutSpanY, 0, 1) : 1;
+      const uMin = Math.round(rMinN * 65535);
+      const uMax = Math.round(rMaxN * 65535);
 
       data[off0]     = toByte(rgb[0]);
       data[off0 + 1] = toByte(rgb[1]);
       data[off0 + 2] = toByte(rgb[2]);
       data[off0 + 3] = toByte(tint);
 
-      data[off1]     = toByte(edgeRgb[0]);
-      data[off1 + 1] = toByte(edgeRgb[1]);
-      data[off1 + 2] = toByte(edgeRgb[2]);
-      data[off1 + 3] = toByte(edgeAlpha);
+      data[off1]     = (uMin >> 8) & 255;
+      data[off1 + 1] = uMin & 255;
+      data[off1 + 2] = (uMax >> 8) & 255;
+      data[off1 + 3] = uMax & 255;
 
       data[off2]     = toByte(hi);
       data[off2 + 1] = toByte(floorAlpha);
@@ -1898,6 +1904,7 @@ export class MapCanvasRenderer {
   _bakeShadowMap(gl, batch) {
     if (!this._shadowReady || !this.layoutBounds || !batch || !batch.triVao || batch.triVertCount === 0) return;
     const b = this.layoutBounds;
+    const shadowSize = this._shadowSize || 2048;
 
     const lx = SUN_DIR[0], ly = SUN_DIR[1], lz = SUN_DIR[2];
     const rLen = Math.hypot(ly, lx);
@@ -1951,7 +1958,7 @@ export class MapCanvasRenderer {
     this._shadowBias = clamp(1.45 / spanF, 0.004, 0.055);
 
     gl.bindFramebuffer(gl.FRAMEBUFFER, this.shadowFbo);
-    gl.viewport(0, 0, SHADOW_SIZE, SHADOW_SIZE);
+    gl.viewport(0, 0, shadowSize, shadowSize);
     gl.colorMask(false, false, false, false);
     gl.depthMask(true);
     gl.depthFunc(gl.LEQUAL);
@@ -1961,6 +1968,8 @@ export class MapCanvasRenderer {
 
     gl.useProgram(this.shadowProg);
     gl.uniformMatrix4fv(this.shadowLoc.uLightMVP, false, this._lightMVP);
+    gl.activeTexture(gl.TEXTURE1);
+    gl.bindTexture(gl.TEXTURE_2D, this.itemTex);
     gl.uniform1i(this.shadowLoc.uItemTex, 1);
 
     gl.bindVertexArray(batch.triVao);
@@ -1978,11 +1987,12 @@ export class MapCanvasRenderer {
     if (this._contextLost || gl.isContextLost()) return;
     const { mvp, viewDir, zoom } = vp;
 
-    if (!this.spatial) {
-      gl.clearColor(0.945, 0.916, 0.844, 1.0);
-      gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT);
-      return;
-    }
+    gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+    gl.viewport(0, 0, this.canvas.width, this.canvas.height);
+    gl.clearColor(0.945, 0.916, 0.844, 1.0);
+    gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT);
+
+    if (!this.spatial) return;
 
     const vis = this.visualSettings;
     const useClean = this.options.clean;
@@ -1995,10 +2005,11 @@ export class MapCanvasRenderer {
       this._bakeShadowMap(gl, batch);
     }
 
-    gl.clearColor(0.945, 0.916, 0.844, 1.0);
-    gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT);
+    const smooth01 = (t) => t * t * (3 - 2 * t);
+    const closeT = smooth01(clamp((zoom - 1.5) / 1.8, 0, 1));
+    const shadowSize = this._shadowSize || 2048;
 
-    // 0. Crisp Warm Architectural Drafting Paper Backdrop (opaque, 1 quad)
+    // 0. Crisp Warm Architectural Drafting Paper Backdrop (direct to MSAA default framebuffer)
     gl.disable(gl.BLEND);
     if (this.backdropProg && this.gridVao) {
       gl.useProgram(this.backdropProg);
@@ -2011,7 +2022,7 @@ export class MapCanvasRenderer {
     }
 
     if (batch) {
-      // 1. Batched Shaded 3D Cutaway Slabs & Walkable Floors (opaque, writes depth)
+      // 1. Batched Shaded 3D Cutaway Slabs & Walkable Floors (opaque, hardware MSAA, writes depth)
       if ((batch.slabVao && batch.slabVertCount > 0) || (batch.triVao && batch.triVertCount > 0)) {
         gl.useProgram(this.floorProg);
         gl.uniformMatrix4fv(this.floorLoc.uMVP, false, mvp);
@@ -2026,12 +2037,14 @@ export class MapCanvasRenderer {
           this.floorLoc.uShadowParams,
           shadowsEnabled ? 1.0 : 0.0,
           this._shadowBias,
-          1.0 / SHADOW_SIZE,
+          1.0 / shadowSize,
           this._shadowSpanM
         );
 
         gl.activeTexture(gl.TEXTURE0);
         gl.bindTexture(gl.TEXTURE_2D, this.shadowTex);
+        gl.activeTexture(gl.TEXTURE1);
+        gl.bindTexture(gl.TEXTURE_2D, this.itemTex);
         gl.uniform1i(this.floorLoc.uShadowMap, 0);
         gl.uniform1i(this.floorLoc.uItemTex, 1);
 
@@ -2047,7 +2060,7 @@ export class MapCanvasRenderer {
           gl.drawArrays(gl.TRIANGLES, 0, batch.slabVertCount);
         }
 
-        // 1b. Walkable 3D floors (pure gouache + exact edge pooling + crisp cel cast shadows)
+        // 1b. Walkable 3D floors (pure gouache + exact edge pooling + per-room pit depth + silky static shadows)
         if (batch.triVao && batch.triVertCount > 0) {
           gl.polygonOffset(1.1, 1.1);
           gl.uniform1f(this.floorLoc.uIsSlab, 0.0);
@@ -2057,20 +2070,20 @@ export class MapCanvasRenderer {
         gl.disable(gl.POLYGON_OFFSET_FILL);
       }
 
-      // 2. Zoom-Adaptive Architectural Ink Linework:
-      //    Far overview stays airy and collision-free; close-up reveals full pillar cutouts, slab rims, & vertical corners.
+      // 2. Zoom-Adaptive Architectural Ink Linework (hardware MSAA)
       gl.enable(gl.BLEND);
+      gl.depthMask(false);
       if ((batch.rimVao && batch.rimCount > 0) ||
           (batch.lineVao && batch.lineCount > 0) ||
           (batch.detailLineVao && batch.detailLineCount > 0) ||
           (batch.cornerLineVao && batch.cornerLineCount > 0)) {
         gl.useProgram(this.lineProg);
         gl.uniformMatrix4fv(this.lineLoc.uMVP, false, mvp);
+        gl.activeTexture(gl.TEXTURE1);
+        gl.bindTexture(gl.TEXTURE_2D, this.itemTex);
         gl.uniform1i(this.lineLoc.uItemTex, 1);
         gl.depthFunc(gl.LEQUAL);
 
-        const smooth01 = (t) => t * t * (3 - 2 * t);
-        const closeT = smooth01(clamp((zoom - 1.5) / 1.8, 0, 1));
         const detailAlpha = smooth01(clamp((zoom - 1.7) / 1.6, 0, 1)) * 0.92;
         const cornerAlpha = smooth01(clamp((zoom - 2.0) / 1.6, 0, 1)) * 0.90;
         const rimAlpha = lerp(0.30, 0.86, closeT);
@@ -2108,9 +2121,10 @@ export class MapCanvasRenderer {
           gl.drawArrays(gl.LINES, 0, batch.lineCount);
         }
       }
+      gl.depthMask(true);
     }
 
-    // 3. Continuous 4x geometric log-LOD drafting grid (sits strictly beneath the lowest floor)
+    // 3. Continuous 4x geometric log-LOD drafting grid (strictly beneath lowest floor)
     gl.enable(gl.BLEND);
     const pitchDeg = this.cam.pitch;
     const pitchT = clamp((pitchDeg - 4) / 14, 0, 1);
@@ -2166,9 +2180,11 @@ export class MapCanvasRenderer {
         this.layoutBounds ? this.layoutBounds[4] : this.layoutMeanY + 10
       );
       gl.uniformMatrix4fv(this.floorLoc.uLightMVP, false, this._lightMVP);
-      gl.uniform4f(this.floorLoc.uShadowParams, 0.0, this._shadowBias, 1.0 / SHADOW_SIZE, this._shadowSpanM);
+      gl.uniform4f(this.floorLoc.uShadowParams, 0.0, this._shadowBias, 1.0 / shadowSize, this._shadowSpanM);
       gl.activeTexture(gl.TEXTURE0);
       gl.bindTexture(gl.TEXTURE_2D, this.shadowTex);
+      gl.activeTexture(gl.TEXTURE1);
+      gl.bindTexture(gl.TEXTURE_2D, this.itemTex);
       gl.uniform1i(this.floorLoc.uShadowMap, 0);
       gl.uniform1i(this.floorLoc.uItemTex, 1);
 

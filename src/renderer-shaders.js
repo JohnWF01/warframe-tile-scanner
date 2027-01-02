@@ -69,9 +69,11 @@ out vec3 vNormal;
 out vec3 vColor;
 out vec3 vStyle;    // x: tint, y: highlight, z: alpha
 out vec3 vEdgeDist;
+out vec2 vRoomYNorm;
 void main() {
   int id = int(aItemId + 0.5);
   vec4 row0 = texelFetch(uItemTex, ivec2(id, 0), 0); // rgb, tint
+  vec4 row1 = texelFetch(uItemTex, ivec2(id, 1), 0); // 16-bit packed [roomMinYNorm, roomMaxYNorm]
   vec4 row2 = texelFetch(uItemTex, ivec2(id, 2), 0); // hi, floorAlpha, unused, visible
   if (row2.a < 0.5) {
     gl_Position = vec4(2.0, 2.0, 2.0, 1.0);
@@ -80,13 +82,17 @@ void main() {
     vColor = row0.rgb;
     vStyle = vec3(0.0);
     vEdgeDist = vec3(99.0);
+    vRoomYNorm = vec2(0.0, 1.0);
     return;
   }
+  float rMinN = (row1.r * 255.0 * 256.0 + row1.g * 255.0) / 65535.0;
+  float rMaxN = (row1.b * 255.0 * 256.0 + row1.a * 255.0) / 65535.0;
   vWorldPos = aPos;
   vNormal = aNormal;
   vColor = row0.rgb;
   vStyle = vec3(row0.a, row2.r, uIsSlab > 0.5 ? 1.0 : row2.g);
   vEdgeDist = aEdgeDist;
+  vRoomYNorm = vec2(rMinN, rMaxN);
   gl_Position = uMVP * vec4(aPos, 1.0);
 }
 `;
@@ -98,6 +104,7 @@ in vec3 vNormal;
 in vec3 vColor;
 in vec3 vStyle;    // x: tintStrength, y: highlight, z: alpha
 in vec3 vEdgeDist; // Exact perpendicular distances (m) to open boundary edges of this triangle
+in vec2 vRoomYNorm;
 uniform vec3 uViewDir;
 uniform float uIsSlab;      // 0 = floor, 1 = topological extruded cutaway slab
 uniform vec2 uLayoutY;      // x: minY, y: maxY for multi-deck elevation hierarchy
@@ -106,8 +113,8 @@ uniform vec4 uShadowParams; // x: enabled (0 or 1), y: depthBias, z: invShadowSi
 uniform highp sampler2DShadow uShadowMap;
 out vec4 outColor;
 
-// Crisp graphic architectural cast shadow using hardware-bilinear 2x2 PCF (sampler2DShadow).
-// 4 rotated bilinear taps + tight cel smoothstep = silky anti-aliased silhouettes, zero blurry puddles!
+// Silky anti-aliased architectural cast shadow using 8-tap rotated Poisson hardware-bilinear PCF
+// on a single static high-res shadow map (zero zoom popping, zero blocky staircase teeth, zero muddy blur).
 float computeCastShadow(vec3 worldPos) {
   if (uShadowParams.x < 0.5) return 1.0;
   vec4 lc = uLightMVP * vec4(worldPos, 1.0);
@@ -117,15 +124,18 @@ float computeCastShadow(vec3 worldPos) {
   }
   // Ignore tiny navmesh slope bumps (<1.45m); only true upper overhangs cast crisp deck shadows
   float refZ = uv.z - uShadowParams.y;
-  float r = 0.65 * uShadowParams.z;
+  float r = 0.85 * uShadowParams.z;
   float lit = 0.0;
-  lit += texture(uShadowMap, vec3(uv.xy + vec2( r,  r * 0.42), refZ));
-  lit += texture(uShadowMap, vec3(uv.xy + vec2(-r, -r * 0.42), refZ));
-  lit += texture(uShadowMap, vec3(uv.xy + vec2(-r * 0.42,  r), refZ));
-  lit += texture(uShadowMap, vec3(uv.xy + vec2( r * 0.42, -r), refZ));
-  lit *= 0.25;
-  // Crisp cel-illustrated edge (anti-aliased without looking like fuzzy gray clouds)
-  return smoothstep(0.28, 0.72, lit);
+  lit += texture(uShadowMap, vec3(uv.xy + vec2( 0.9239,  0.3827) * r, refZ));
+  lit += texture(uShadowMap, vec3(uv.xy + vec2(-0.3827,  0.9239) * r, refZ));
+  lit += texture(uShadowMap, vec3(uv.xy + vec2(-0.9239, -0.3827) * r, refZ));
+  lit += texture(uShadowMap, vec3(uv.xy + vec2( 0.3827, -0.9239) * r, refZ));
+  lit += texture(uShadowMap, vec3(uv.xy + vec2( 0.4243, -0.4243) * r, refZ));
+  lit += texture(uShadowMap, vec3(uv.xy + vec2(-0.4243,  0.4243) * r, refZ));
+  lit += texture(uShadowMap, vec3(uv.xy + vec2( 0.4243,  0.4243) * r, refZ));
+  lit += texture(uShadowMap, vec3(uv.xy + vec2(-0.4243, -0.4243) * r, refZ));
+  lit *= 0.125;
+  return smoothstep(0.18, 0.82, lit);
 }
 
 void main() {
@@ -133,10 +143,20 @@ void main() {
   vec3 V = normalize(uViewDir);
   vec3 keyDir = normalize(vec3(0.32, 0.88, 0.35));
 
-  // Clear multi-deck vertical elevation hierarchy so upper decks pop cleanly over lower pits
+  // Subtle global height harmony (keeps flat rooms & connectors true to palette)
+  // paired with per-room downward depth darkening inside multi-deck rooms (Park, Amphi, Brig)
   float ySpan = max(5.0, uLayoutY.y - uLayoutY.x);
-  float elevT = clamp((vWorldPos.y - uLayoutY.x) / ySpan, 0.0, 1.0);
-  vec3 elevTint = mix(vec3(0.86, 0.89, 0.94), vec3(1.05, 1.04, 1.00), elevT);
+  float globalElev = clamp((vWorldPos.y - uLayoutY.x) / ySpan, 0.0, 1.0);
+  float roomMinY = mix(uLayoutY.x, uLayoutY.y, vRoomYNorm.x);
+  float roomMaxY = mix(uLayoutY.x, uLayoutY.y, vRoomYNorm.y);
+  float roomSpan = max(0.0, roomMaxY - roomMinY);
+  float localElev = clamp((vWorldPos.y - roomMinY) / max(4.0, roomSpan), 0.0, 1.0);
+  float multiDeck = smoothstep(2.5, 7.0, roomSpan);
+
+  vec3 globalTint = mix(vec3(0.92, 0.94, 0.97), vec3(1.03, 1.02, 1.00), globalElev);
+  float pitDepth = (1.0 - localElev) * multiDeck;
+  vec3 depthTint = mix(vec3(1.0), vec3(0.75, 0.80, 0.89), pitDepth * 0.88);
+  vec3 elevTint = globalTint * depthTint;
 
   // Pure clean architectural gouache albedo
   vec3 basePaper = vec3(0.910, 0.882, 0.826);
