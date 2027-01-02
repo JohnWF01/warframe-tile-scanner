@@ -7,6 +7,14 @@ import { fileURLToPath } from "node:url";
 
 import { normalizeHexColor } from "../src/room-labels.js";
 import { LATEST_WATCHER_VERSION, MIN_WATCHER_VERSION } from "../src/live-bridge.js";
+import { CATEGORY_CODES } from "../src/lp-decoder.js";
+import {
+  CATEGORY_TINT,
+  DEFAULT_CATEGORY_COLORS,
+  getCategoryColor,
+  getRoomColorHex,
+  getRoomIdleTint,
+} from "../src/renderer-palette.js";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const ROOT = path.resolve(__dirname, "..");
@@ -277,4 +285,54 @@ test("Renderer ink invariant: architectural outlines use anti-aliased instanced 
     /drawArraysInstanced\s*\(\s*gl\.TRIANGLE_STRIP/.test(rendererSrc),
     "src/renderer.js should render architectural ink lines via instanced anti-aliased TRIANGLE_STRIP quads"
   );
+});
+
+test("Renderer palette invariant: non-connector rooms always receive full gouache tint regardless of callout/exo metadata", () => {
+  const CONNECTOR_CATS = new Set(["C", "L", "Lg"]);
+  // Every placed room category emitted by decodeLpCode (CATEGORY_CODES[0..7]) plus Lg and fallbacks
+  const placedCats = [...CATEGORY_CODES.slice(0, 8), "Lg"];
+
+  for (const cat of placedCats) {
+    const bareTint = getRoomIdleTint({ cat }, null);
+    const namedTint = getRoomIdleTint({ cat }, { callout: "Named Room" });
+    const exoTint = getRoomIdleTint({ cat }, { callout: "Named Room", exos: 3 });
+    const coloredTint = getRoomIdleTint({ cat }, { color: "#38bdf8" });
+
+    assert.equal(
+      bareTint,
+      namedTint,
+      `Category "${cat}" idle tint must not drop when unnamed (got bare=${bareTint}, named=${namedTint})`
+    );
+    assert.equal(
+      bareTint,
+      exoTint,
+      `Category "${cat}" idle tint must not depend on Exolizer counts (got bare=${bareTint}, exo=${exoTint})`
+    );
+    assert.ok(
+      coloredTint >= 0.76,
+      `Category "${cat}" with a custom per-room color must keep high tint (>= 0.76), got ${coloredTint}`
+    );
+
+    if (CONNECTOR_CATS.has(cat)) {
+      assert.ok(
+        bareTint <= 0.30,
+        `Connector category "${cat}" should stay subtly tinted (<= 0.30), got ${bareTint}`
+      );
+    } else {
+      assert.ok(
+        bareTint >= 0.70,
+        `Non-connector room category "${cat}" must render with full gouache tint (>= 0.70), got ${bareTint}`
+      );
+    }
+  }
+
+  // Intermediate ("I") rooms across non-Cascade tilesets must match DEFAULT room color & tint
+  assert.equal(getRoomColorHex({ cat: "I" }, null), getCategoryColor("DEFAULT"));
+  assert.equal(getRoomIdleTint({ cat: "I" }, null), CATEGORY_TINT.DEFAULT);
+
+  // Prototype-pollution / missing category keys safely fall back to DEFAULT
+  for (const badCat of [undefined, null, "", "DEFAULT", "__proto__", "constructor", "toString"]) {
+    assert.equal(getCategoryColor(badCat), DEFAULT_CATEGORY_COLORS.DEFAULT);
+    assert.equal(getRoomIdleTint({ cat: badCat }, null), CATEGORY_TINT.DEFAULT);
+  }
 });

@@ -50,6 +50,7 @@ export const CATEGORY_TINT = {
   O: 0.84,
   B: 0.84,
   D: 0.72,
+  I: 0.80,
   DEFAULT: 0.80,
   C: 0.22,
   L: 0.22,
@@ -58,12 +59,16 @@ export const CATEGORY_TINT = {
 
 let _categoryColorsVersion = 0;
 
+function own(obj, key) {
+  return typeof key === "string" && Object.prototype.hasOwnProperty.call(obj, key);
+}
+
 export function getCategoryColorsVersion() {
   return _categoryColorsVersion;
 }
 
 export function getCategoryColor(cat) {
-  return (CATEGORY_COLORS[cat] || CATEGORY_COLORS.DEFAULT).stroke;
+  return (own(CATEGORY_COLORS, cat) ? CATEGORY_COLORS[cat] : CATEGORY_COLORS.DEFAULT).stroke;
 }
 
 export function applyCategoryColors(customColors = {}) {
@@ -127,17 +132,14 @@ export function writeHexRgbBytes(hex, out, offset) {
 
 export function getRoomColorHex(room, info) {
   if (info?.color) return info.color;
-  return (CATEGORY_COLORS[room.cat] || CATEGORY_COLORS.DEFAULT).stroke;
+  return getCategoryColor(room?.cat);
 }
 
-// Idle floor tint strength by importance: Spawn/Extraction & named landmarks show crisp gouache washes;
-// ordinary connectors recede into warm architectural drafting stone.
+// Idle floor tint strength by room category: Spawn, Extraction, Objective, Boss, Dead End,
+// and Intermediate/Room tiles always show crisp gouache washes (regardless of callouts or
+// Exolizer data); only connectors (C/L/Lg) recede into warm drafting stone unless customized.
 export function getRoomIdleTint(room, info) {
-  const catTint = CATEGORY_TINT[room?.cat] ?? CATEGORY_TINT.DEFAULT;
+  const catTint = own(CATEGORY_TINT, room?.cat) ? CATEGORY_TINT[room.cat] : CATEGORY_TINT.DEFAULT;
   if (info?.color) return Math.max(0.76, catTint);
-  const isDefaultCat = !room?.cat || room.cat === "DEFAULT" || !CATEGORY_COLORS[room.cat];
-  if (isDefaultCat && !info?.callout && (info?.exos === null || info?.exos === undefined)) {
-    return 0.22;
-  }
   return catTint;
 }
